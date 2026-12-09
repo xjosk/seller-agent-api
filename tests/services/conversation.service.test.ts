@@ -110,6 +110,93 @@ describe('ConversationService', () => {
     );
   });
 
+  it('returns a FAQ answer without calling the conversational model', async () => {
+    const model = fakeModel().respond(new AIMessage('Respuesta general'));
+    const service = await ConversationService.create(
+      { apiKey: 'test-key', model: 'test-model', sqlitePath: await sqlitePath() },
+      model,
+      { findAnswer: () => Promise.resolve('Respuesta exacta de FAQ') },
+    );
+
+    await expect(service.generateReply('whatsapp:sender', 'Pregunta frecuente')).resolves.toBe(
+      'Respuesta exacta de FAQ',
+    );
+    expect(model.callCount).toBe(0);
+  });
+
+  it('preserves the general response when no FAQ matches', async () => {
+    const model = fakeModel().respond(new AIMessage('Respuesta general'));
+    const service = await ConversationService.create(
+      { apiKey: 'test-key', model: 'test-model', sqlitePath: await sqlitePath() },
+      model,
+      { findAnswer: () => Promise.resolve(null) },
+    );
+
+    await expect(service.generateReply('whatsapp:sender', 'Otra consulta')).resolves.toBe(
+      'Respuesta general',
+    );
+    expect(model.callCount).toBe(1);
+  });
+
+  it('persists FAQ answers in SQLite across service restarts', async () => {
+    const path = await sqlitePath();
+    const config = { apiKey: 'test-key', model: 'test-model', sqlitePath: path };
+    const knowledgeBase = { findAnswer: () => Promise.resolve('Respuesta persistida de FAQ') };
+    const firstService = await ConversationService.create(config, fakeModel(), knowledgeBase);
+    await firstService.generateReply('whatsapp:sender', 'Pregunta frecuente');
+
+    const restartedModel = fakeModel().respond(
+      (messages) =>
+        new AIMessage(
+          messages.some((message) => message.content === 'Respuesta persistida de FAQ')
+            ? 'FAQ recuperada.'
+            : 'FAQ ausente.',
+        ),
+    );
+    const restartedService = await ConversationService.create(config, restartedModel, {
+      findAnswer: () => Promise.resolve(null),
+    });
+
+    await expect(restartedService.generateReply('whatsapp:sender', 'Otra consulta')).resolves.toBe(
+      'FAQ recuperada.',
+    );
+  });
+
+  it('keeps FAQ history isolated between senders', async () => {
+    const path = await sqlitePath();
+    const config = { apiKey: 'test-key', model: 'test-model', sqlitePath: path };
+    const service = await ConversationService.create(config, fakeModel(), {
+      findAnswer: () => Promise.resolve('Respuesta privada de FAQ'),
+    });
+    await service.generateReply('whatsapp:first', 'Pregunta frecuente');
+
+    const model = fakeModel().respond(new AIMessage('Respuesta general'));
+    const restartedService = await ConversationService.create(config, model, {
+      findAnswer: () => Promise.resolve(null),
+    });
+    await restartedService.generateReply('whatsapp:second', 'Otra consulta');
+
+    expect(model.calls[0]?.messages).not.toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ content: 'Respuesta privada de FAQ' }),
+      ]),
+    );
+  });
+
+  it('does not replace embedding errors with a general model response', async () => {
+    const model = fakeModel().respond(new AIMessage('Respuesta inventada'));
+    const service = await ConversationService.create(
+      { apiKey: 'test-key', model: 'test-model', sqlitePath: await sqlitePath() },
+      model,
+      { findAnswer: async () => Promise.reject(new Error('Embedding provider failed')) },
+    );
+
+    await expect(service.generateReply('whatsapp:sender', 'Consulta')).rejects.toThrow(
+      'Embedding provider failed',
+    );
+    expect(model.callCount).toBe(0);
+  });
+
   it('sends only the latest 20 messages to the model', async () => {
     let model = fakeModel();
     for (let index = 0; index < 11; index += 1) {

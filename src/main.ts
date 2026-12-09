@@ -1,7 +1,14 @@
 import { mkdir } from 'node:fs/promises';
 import { dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createApp } from './app.js';
 import { ConversationService } from './services/conversation.service.js';
+import {
+  parseFaqSimilarityThreshold,
+  SemanticFaqKnowledgeBase,
+} from './services/faq-knowledge-base.service.js';
+import { JsonFaqRepository } from './services/json-faq-repository.js';
+import { OpenAIFaqEmbeddingModel } from './services/openai-faq-embedding-model.js';
 import { WhatsAppConversationService } from './services/whatsapp-conversation.service.js';
 import { WhatsAppMessageService } from './services/whatsapp-message.service.js';
 
@@ -26,11 +33,21 @@ function serverPort(): number {
 const port = serverPort();
 const sqlitePath = process.env['LANGGRAPH_SQLITE_PATH'] ?? './data/langgraph.sqlite';
 await mkdir(dirname(sqlitePath), { recursive: true });
-const conversationService = await ConversationService.create({
-  apiKey: requiredEnvironmentVariable('OPENAI_API_KEY'),
-  model: requiredEnvironmentVariable('OPENAI_MODEL'),
-  sqlitePath,
-});
+const apiKey = requiredEnvironmentVariable('OPENAI_API_KEY');
+const knowledgeBase = await SemanticFaqKnowledgeBase.create(
+  new JsonFaqRepository(fileURLToPath(new URL('./data/faqs.json', import.meta.url))),
+  new OpenAIFaqEmbeddingModel(apiKey, requiredEnvironmentVariable('OPENAI_EMBEDDING_MODEL')),
+  parseFaqSimilarityThreshold(process.env['FAQ_SIMILARITY_THRESHOLD']),
+);
+const conversationService = await ConversationService.create(
+  {
+    apiKey,
+    model: requiredEnvironmentVariable('OPENAI_MODEL'),
+    sqlitePath,
+  },
+  undefined,
+  knowledgeBase,
+);
 const messageService = new WhatsAppMessageService({
   accessToken: requiredEnvironmentVariable('WHATSAPP_ACCESS_TOKEN'),
   phoneNumberId: requiredEnvironmentVariable('WHATSAPP_PHONE_NUMBER_ID'),

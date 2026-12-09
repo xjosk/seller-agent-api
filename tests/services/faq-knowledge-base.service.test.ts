@@ -1,0 +1,176 @@
+import { describe, expect, it, vi } from 'vitest';
+import type { Faq } from '../../src/models/faq.model.js';
+import type { FaqRepository } from '../../src/services/faq-repository.js';
+import {
+  parseFaqSimilarityThreshold,
+  SemanticFaqKnowledgeBase,
+  type FaqEmbeddingModel,
+} from '../../src/services/faq-knowledge-base.service.js';
+
+function faq(id: string, question: string, alternativeQuestions: string[] = []): Faq {
+  return {
+    id,
+    question,
+    answer: `Respuesta de ${id}`,
+    alternativeQuestions,
+    uploadedAt: '2026-12-09T10:00:00.000Z',
+    enabled: true,
+  };
+}
+
+function repository(faqs: readonly Faq[]): FaqRepository {
+  return { listActive: vi.fn().mockResolvedValue(faqs) };
+}
+
+function embeddings(vectors: Readonly<Record<string, readonly number[]>>) {
+  const embedDocuments = vi.fn((texts: readonly string[]) =>
+    Promise.resolve(texts.map((text) => [...(vectors[text] ?? [0, 0])])),
+  );
+  const embedQuery = vi.fn((text: string) => Promise.resolve(vectors[text] ?? [0, 0]));
+  const model: FaqEmbeddingModel = { embedDocuments, embedQuery };
+  return { model, embedDocuments, embedQuery };
+}
+
+function embeddingModel(vectors: Readonly<Record<string, readonly number[]>>): FaqEmbeddingModel {
+  return embeddings(vectors).model;
+}
+
+describe('parseFaqSimilarityThreshold', () => {
+  it('uses 0.80 by default and accepts values between zero and one', () => {
+    expect(parseFaqSimilarityThreshold(undefined)).toBe(0.8);
+    expect(parseFaqSimilarityThreshold('0')).toBe(0);
+    expect(parseFaqSimilarityThreshold('0.85')).toBe(0.85);
+    expect(parseFaqSimilarityThreshold('1')).toBe(1);
+  });
+
+  it.each(['', 'not-a-number', '-0.1', '1.1', 'Infinity'])(
+    'rejects invalid threshold %s',
+    (value) => {
+      expect(() => parseFaqSimilarityThreshold(value)).toThrow(
+        'FAQ_SIMILARITY_THRESHOLD must be a number between 0 and 1',
+      );
+    },
+  );
+});
+
+describe('SemanticFaqKnowledgeBase', () => {
+  it('indexes the main and alternative questions once during initialization', async () => {
+    const { model, embedDocuments } = embeddings({
+      'Pregunta principal': [1, 0],
+      'Pregunta alternativa': [0, 1],
+    });
+    const knowledgeBase = await SemanticFaqKnowledgeBase.create(
+      repository([faq('shipping', 'Pregunta principal', ['Pregunta alternativa'])]),
+      model,
+    );
+
+    expect(embedDocuments).toHaveBeenCalledExactlyOnceWith([
+      'Pregunta principal',
+      'Pregunta alternativa',
+    ]);
+    await knowledgeBase.findAnswer('Sin coincidencia');
+    await knowledgeBase.findAnswer('Sin coincidencia');
+    expect(embedDocuments).toHaveBeenCalledTimes(1);
+  });
+
+  it('returns exactly the answer for the best matching FAQ', async () => {
+    const knowledgeBase = await SemanticFaqKnowledgeBase.create(
+      repository([faq('shipping', 'Pregunta principal')]),
+      embeddingModel({ 'Pregunta principal': [1, 0], 'Consulta equivalente': [1, 0] }),
+    );
+
+    await expect(knowledgeBase.findAnswer('  Consulta equivalente  ')).resolves.toBe(
+      'Respuesta de shipping',
+    );
+  });
+
+  it('allows an alternative question to produce the best match', async () => {
+    const knowledgeBase = await SemanticFaqKnowledgeBase.create(
+      repository([
+        faq('shipping', 'Pregunta principal', ['Pregunta alternativa']),
+        faq('returns', 'Otra pregunta'),
+      ]),
+      embeddingModel({
+        'Pregunta principal': [0, 1],
+        'Pregunta alternativa': [1, 0],
+        'Otra pregunta': [-1, 0],
+        Consulta: [1, 0],
+      }),
+    );
+
+    await expect(knowledgeBase.findAnswer('Consulta')).resolves.toBe('Respuesta de shipping');
+  });
+
+  it('accepts a score equal to the threshold and rejects a lower score', async () => {
+    const { model } = embeddings({
+      Pregunta: [1, 0],
+      Igual: [0.8, 0.6],
+      Inferior: [0.79, Math.sqrt(1 - 0.79 ** 2)],
+    });
+    const knowledgeBase = await SemanticFaqKnowledgeBase.create(
+      repository([faq('shipping', 'Pregunta')]),
+      model,
+      0.8,
+    );
+
+    await expect(knowledgeBase.findAnswer('Igual')).resolves.toBe('Respuesta de shipping');
+    await expect(knowledgeBase.findAnswer('Inferior')).resolves.toBeNull();
+  });
+
+  it('returns null for an exact tie between different FAQs', async () => {
+    const knowledgeBase = await SemanticFaqKnowledgeBase.create(
+      repository([faq('shipping', 'Primera'), faq('returns', 'Segunda')]),
+      embeddingModel({ Primera: [1, 0], Segunda: [1, 0], Consulta: [1, 0] }),
+    );
+
+    await expect(knowledgeBase.findAnswer('Consulta')).resolves.toBeNull();
+  });
+
+  it('does not treat variants of the same FAQ as an ambiguous tie', async () => {
+    const knowledgeBase = await SemanticFaqKnowledgeBase.create(
+      repository([faq('shipping', 'Principal', ['Alternativa'])]),
+      embeddingModel({ Principal: [1, 0], Alternativa: [1, 0], Consulta: [1, 0] }),
+    );
+
+    await expect(knowledgeBase.findAnswer('Consulta')).resolves.toBe('Respuesta de shipping');
+  });
+
+  it('uses the initial threshold to separate representative rephrasing from counterexamples', async () => {
+    const shipping = {
+      ...faq('shipping', '¿Cuánto tarda en llegar mi pedido?', [
+        '¿En cuántos días recibo mi compra?',
+      ]),
+      answer: 'Los pedidos llegan entre 3 y 5 días hábiles después de su confirmación.',
+    };
+    const returns = faq('returns', '¿Cómo puedo devolver un producto?');
+    const model = embeddingModel({
+      '¿Cuánto tarda en llegar mi pedido?': [1, 0, 0],
+      '¿En cuántos días recibo mi compra?': [0.95, 0.05, 0],
+      '¿Cómo puedo devolver un producto?': [0, 1, 0],
+      '¿Cuándo recibiré lo que compré?': [0.9, 0.1, 0],
+      '¿Cuál es el plazo para devoluciones?': [0, 1, 0],
+      '¿Tienen tienda física?': [0, 0, 1],
+    });
+    const knowledgeBase = await SemanticFaqKnowledgeBase.create(
+      repository([shipping, returns]),
+      model,
+    );
+
+    await expect(knowledgeBase.findAnswer('¿Cuándo recibiré lo que compré?')).resolves.toBe(
+      'Los pedidos llegan entre 3 y 5 días hábiles después de su confirmación.',
+    );
+    await expect(knowledgeBase.findAnswer('¿Cuál es el plazo para devoluciones?')).resolves.toBe(
+      'Respuesta de returns',
+    );
+    await expect(knowledgeBase.findAnswer('¿Tienen tienda física?')).resolves.toBeNull();
+  });
+
+  it('falls back without requesting query embeddings when the index is empty', async () => {
+    const { model, embedDocuments, embedQuery } = embeddings({});
+    const knowledgeBase = await SemanticFaqKnowledgeBase.create(repository([]), model);
+
+    await expect(knowledgeBase.findAnswer('Consulta')).resolves.toBeNull();
+    expect(embedDocuments).not.toHaveBeenCalled();
+    expect(embedQuery).not.toHaveBeenCalled();
+  });
+});

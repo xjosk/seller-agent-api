@@ -1,6 +1,6 @@
 # SPEC 01 — Conversación de WhatsApp con LangChain y LangGraph
 
-> **Estado:** Aprobado  
+> **Estado:** Implementado
 > **Depende de:** Ninguna  
 > **Fecha:** 2026-12-09  
 > **Objetivo:** Integrar respuestas conversacionales de OpenAI en el webhook de WhatsApp usando LangChain y memoria persistente de LangGraph en SQLite, con un hilo independiente por remitente.

@@ -1,8 +1,9 @@
 import { ChatOpenAI } from '@langchain/openai';
 import { SqliteSaver } from '@langchain/langgraph-checkpoint-sqlite';
 import type { BaseChatModel } from '@langchain/core/language_models/chat_models';
-import type { BaseMessage } from '@langchain/core/messages';
+import { AIMessage, type BaseMessage } from '@langchain/core/messages';
 import { createAgent, createMiddleware } from 'langchain';
+import type { KnowledgeBase } from './faq-knowledge-base.service.js';
 
 export interface ConversationServiceConfig {
   readonly apiKey: string;
@@ -28,6 +29,25 @@ function responseText(content: BaseMessage['content']): string {
     .join('');
 }
 
+const emptyKnowledgeBase: KnowledgeBase = {
+  findAnswer: () => Promise.resolve(null),
+};
+
+function faqMiddleware(knowledgeBase: KnowledgeBase) {
+  return createMiddleware({
+    name: 'FaqMiddleware',
+    wrapModelCall: async (request, handler) => {
+      const lastHumanMessage = request.messages.findLast((message) => message.type === 'human');
+      if (!lastHumanMessage) {
+        return handler(request);
+      }
+
+      const answer = await knowledgeBase.findAnswer(responseText(lastHumanMessage.content));
+      return answer === null ? handler(request) : new AIMessage(answer);
+    },
+  });
+}
+
 const recentMessagesMiddleware = createMiddleware({
   name: 'RecentMessagesMiddleware',
   wrapModelCall: (request, handler) =>
@@ -40,6 +60,7 @@ export class ConversationService {
   static async create(
     config: ConversationServiceConfig,
     model: BaseChatModel = new ChatOpenAI({ apiKey: config.apiKey, model: config.model }),
+    knowledgeBase: KnowledgeBase = emptyKnowledgeBase,
   ): Promise<ConversationService> {
     const checkpointer = SqliteSaver.fromConnString(config.sqlitePath);
     await (checkpointer as unknown as { setup(): void | Promise<void> }).setup();
@@ -49,7 +70,7 @@ export class ConversationService {
       systemPrompt:
         'You are a helpful and concise general assistant. Respond in the user\'s language with brief messages suitable for WhatsApp.',
       checkpointer,
-      middleware: [recentMessagesMiddleware],
+      middleware: [faqMiddleware(knowledgeBase), recentMessagesMiddleware],
     });
 
     return new ConversationService(agent);
