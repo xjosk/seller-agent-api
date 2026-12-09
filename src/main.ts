@@ -1,4 +1,8 @@
+import { mkdir } from 'node:fs/promises';
+import { dirname } from 'node:path';
 import { createApp } from './app.js';
+import { ConversationService } from './services/conversation.service.js';
+import { WhatsAppConversationService } from './services/whatsapp-conversation.service.js';
 import { WhatsAppMessageService } from './services/whatsapp-message.service.js';
 
 function requiredEnvironmentVariable(name: string): string {
@@ -20,11 +24,22 @@ function serverPort(): number {
 }
 
 const port = serverPort();
+const sqlitePath = process.env['LANGGRAPH_SQLITE_PATH'] ?? './data/langgraph.sqlite';
+await mkdir(dirname(sqlitePath), { recursive: true });
+const conversationService = await ConversationService.create({
+  apiKey: requiredEnvironmentVariable('OPENAI_API_KEY'),
+  model: requiredEnvironmentVariable('OPENAI_MODEL'),
+  sqlitePath,
+});
 const messageService = new WhatsAppMessageService({
   accessToken: requiredEnvironmentVariable('WHATSAPP_ACCESS_TOKEN'),
   phoneNumberId: requiredEnvironmentVariable('WHATSAPP_PHONE_NUMBER_ID'),
   graphApiVersion: process.env['WHATSAPP_GRAPH_API_VERSION'] ?? 'v25.0',
 });
+const whatsAppConversationService = new WhatsAppConversationService(
+  conversationService,
+  messageService,
+);
 const app = createApp({
   whatsApp: {
     verifyToken: requiredEnvironmentVariable('WHATSAPP_VERIFY_TOKEN'),
@@ -41,7 +56,7 @@ const app = createApp({
     );
 
     try {
-      await messageService.sendTextReply(message, 'Hola bienvenido');
+      await whatsAppConversationService.handleMessage(message);
       console.info(
         JSON.stringify({
           event: 'whatsapp.message.reply.sent',
@@ -53,7 +68,7 @@ const app = createApp({
         JSON.stringify({
           event: 'whatsapp.message.reply.failed',
           replyTo: message.id,
-          error: error instanceof Error ? error.message : String(error),
+          error: error instanceof Error ? error.name : 'UnknownError',
         }),
       );
     }

@@ -131,9 +131,15 @@ Edita `.env`:
 PORT=3000
 WHATSAPP_VERIFY_TOKEN=el-token-que-acabas-de-generar
 WHATSAPP_APP_SECRET=el-app-secret-de-tu-aplicacion
+WHATSAPP_ACCESS_TOKEN=el-token-de-acceso-de-la-consola-de-meta
+WHATSAPP_PHONE_NUMBER_ID=el-phone-number-id-de-tu-numero-de-pruebas
+WHATSAPP_GRAPH_API_VERSION=v25.0
+OPENAI_API_KEY=tu-clave-de-openai
+OPENAI_MODEL=el-modelo-de-openai
+LANGGRAPH_SQLITE_PATH=./data/langgraph.sqlite
 ```
 
-No necesitas el token temporal de envío para arrancar este webhook.
+El servidor valida todas las credenciales necesarias durante el arranque, incluidos el token de acceso de WhatsApp y las variables de OpenAI.
 
 ## Paso 6. Arranca la aplicación y obtén una URL HTTPS
 
@@ -265,7 +271,9 @@ El ejemplo actual:
 - Valida su estructura.
 - Registra identificadores y tipo de mensaje, no su contenido.
 - Reconoce los estados de entrega con HTTP 200.
-- **Contesta automáticamente `Hola bienvenido` mediante Cloud API.**
+- **Contesta automáticamente mediante OpenAI y LangChain cuando recibe texto.**
+- Responde con un mensaje fijo a contenido no textual, sin llamar a OpenAI.
+- Conserva el historial por remitente en SQLite y limita el contexto del modelo a los últimos 20 mensajes.
 
 Para probar la respuesta, escribe desde WhatsApp al número de prueba. El envío requiere configurar un token de acceso y el `phone_number_id`; una notificación genérica del panel puede no representar un mensaje entrante real al que se pueda contestar.
 
@@ -302,6 +310,9 @@ WHATSAPP_APP_SECRET=el-app-secret-real-de-meta
 WHATSAPP_ACCESS_TOKEN=el-token-de-acceso-de-la-consola-de-meta
 WHATSAPP_PHONE_NUMBER_ID=el-phone-number-id-de-tu-numero-de-pruebas
 WHATSAPP_GRAPH_API_VERSION=v25.0
+OPENAI_API_KEY=tu-clave-de-openai
+OPENAI_MODEL=el-modelo-de-openai
+LANGGRAPH_SQLITE_PATH=./data/langgraph.sqlite
 ```
 
 - `WHATSAPP_VERIFY_TOKEN`: lo inventas tú. Debe ser aleatorio y se copiará después en el panel de Meta.
@@ -309,6 +320,9 @@ WHATSAPP_GRAPH_API_VERSION=v25.0
 - `WHATSAPP_ACCESS_TOKEN`: token mostrado en la consola de API de WhatsApp. El token temporal de pruebas caduca y deberás reemplazarlo cuando ocurra.
 - `WHATSAPP_PHONE_NUMBER_ID`: identificador del número remitente, no su número telefónico visible.
 - `WHATSAPP_GRAPH_API_VERSION`: versión de Graph API utilizada para el envío; el valor predeterminado es `v25.0`.
+- `OPENAI_API_KEY`: clave obligatoria para autenticar las solicitudes a OpenAI.
+- `OPENAI_MODEL`: identificador obligatorio del modelo utilizado por `ChatOpenAI`.
+- `LANGGRAPH_SQLITE_PATH`: archivo de checkpoints; el valor predeterminado es `./data/langgraph.sqlite`, relativo al directorio de trabajo del proceso.
 
 No confirmes `.env` en Git. El repositorio ya lo excluye mediante `.gitignore`.
 
@@ -475,6 +489,16 @@ Un evento con `statuses`, por ejemplo un mensaje saliente entregado, se acepta c
 ```
 
 Así se evita confundir una actualización de estado con un nuevo mensaje de cliente.
+
+### Flujo conversacional
+
+Para cada mensaje de texto, `WhatsAppConversationService` deriva un hilo `whatsapp:${from_user_id ?? from}` y solicita una respuesta a un agente de LangChain construido con `ChatOpenAI`, sin herramientas externas. La respuesta se envía mediante WhatsApp Cloud API. Los mensajes sin texto procesable reciben exactamente `Por ahora solo puedo responder mensajes de texto.` y no modifican el historial.
+
+LangGraph guarda los checkpoints en el archivo configurado por `LANGGRAPH_SQLITE_PATH`. El directorio y las tablas se inicializan antes de aceptar tráfico, y una nueva instancia puede recuperar las conversaciones usando el mismo archivo. Cada llamada al modelo incluye como máximo los últimos 20 mensajes del hilo; la instrucción del sistema no cuenta dentro del límite.
+
+Los turnos del mismo remitente se serializan en memoria, mientras que remitentes diferentes pueden procesarse en paralelo. Esta coordinación y el archivo SQLite limitan la solución a **una sola instancia** de la aplicación. El directorio `data/` está excluido de Git y debe almacenarse de forma persistente y segura.
+
+Los errores de generación o envío se registran sin contenido del mensaje ni detalles técnicos para el usuario, y el webhook se reconoce. **Los webhooks duplicados todavía pueden producir respuestas duplicadas y añadir turnos repetidos al historial**, ya que no se deduplica por `messages[].id`.
 
 ## 9. Ejecutar las pruebas TDD
 

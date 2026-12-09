@@ -24,6 +24,9 @@ WHATSAPP_APP_SECRET=el-app-secret-de-tu-aplicacion-de-meta
 WHATSAPP_ACCESS_TOKEN=el-token-de-acceso-de-la-consola-de-meta
 WHATSAPP_PHONE_NUMBER_ID=el-phone-number-id-de-tu-numero-de-pruebas
 WHATSAPP_GRAPH_API_VERSION=v25.0
+OPENAI_API_KEY=tu-clave-de-openai
+OPENAI_MODEL=el-modelo-de-openai
+LANGGRAPH_SQLITE_PATH=./data/langgraph.sqlite
 ```
 
 Después ejecuta:
@@ -65,6 +68,8 @@ src/
 ├── routes/
 │   └── whatsapp-webhook.routes.ts       # GET de verificación y POST firmado
 └── services/
+    ├── conversation.service.ts          # Agente LangChain y memoria LangGraph
+    ├── whatsapp-conversation.service.ts # Adaptador y cola por remitente
     ├── whatsapp-message.service.ts      # Envío de respuestas por Cloud API
     ├── whatsapp-signature.service.ts    # HMAC-SHA256 y comparación segura
     └── whatsapp-webhook.service.ts      # Procesamiento de eventos
@@ -96,6 +101,10 @@ El flujo TDD seguido fue: escribir pruebas, comprobar su fallo (`Red`), implemen
 
 ## Alcance actual
 
-El servicio reenvía cada mensaje entrante al manejador `onWhatsAppMessage`. El manejador registra únicamente identificadores y tipo de mensaje, no el contenido, y contesta automáticamente `Hola bienvenido` mediante Cloud API. Los estados `sent`, `delivered`, `read`, etc. se reconocen con HTTP 200, pero todavía no ejecutan lógica comercial.
+El servicio genera respuestas con OpenAI mediante LangChain y LangGraph. Cada remitente tiene un hilo independiente (`whatsapp:${from_user_id ?? from}`), y los turnos simultáneos del mismo remitente se procesan en orden. Los mensajes que no contienen texto reciben una respuesta fija sin llamar a OpenAI.
 
-Antes de producción se debe sustituir el manejador en memoria por una cola y añadir persistencia para deduplicar por `messages[].id`. Meta puede reintentar una notificación durante un máximo de 7 días si no recibe HTTP 200.
+El historial se conserva en SQLite y sobrevive a los reinicios del proceso. `LANGGRAPH_SQLITE_PATH` define su ubicación; el valor predeterminado es `./data/langgraph.sqlite`, resuelto desde el directorio de trabajo del proceso. El directorio y las tablas se crean durante el arranque. Solo los últimos 20 mensajes se envían al modelo, sin contar la instrucción del sistema.
+
+Esta memoria está limitada a una única instancia de la aplicación: varias réplicas no comparten ni coordinan el archivo SQLite. El directorio `data/` está excluido de Git y debe residir en almacenamiento persistente y protegido.
+
+Los webhooks duplicados todavía pueden producir respuestas duplicadas y turnos repetidos en el historial, porque la deduplicación por `messages[].id` no está implementada. Los estados `sent`, `delivered`, `read`, etc. se reconocen con HTTP 200 sin ejecutar lógica conversacional.

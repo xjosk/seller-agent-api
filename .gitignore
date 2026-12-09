@@ -1,8 +1,12 @@
 node_modules/
 dist/
 coverage/
+data/
 .env
 .env.*
 !.env.example
 *.log
 .DS_Store
+.agents/
+docs/
+skills-lock.json
