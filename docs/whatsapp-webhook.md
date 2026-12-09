@@ -265,9 +265,9 @@ El ejemplo actual:
 - Valida su estructura.
 - Registra identificadores y tipo de mensaje, no su contenido.
 - Reconoce los estados de entrega con HTTP 200.
-- **No contesta automáticamente por WhatsApp todavía.**
+- **Contesta automáticamente `Hola bienvenido` mediante Cloud API.**
 
-Para enviar respuestas se deberá implementar una llamada aparte a Cloud API con un token de acceso y el `phone_number_id`.
+Para probar la respuesta, escribe desde WhatsApp al número de prueba. El envío requiere configurar un token de acceso y el `phone_number_id`; una notificación genérica del panel puede no representar un mensaje entrante real al que se pueda contestar.
 
 ---
 
@@ -282,7 +282,7 @@ Meta utiliza el mismo callback de dos maneras:
 
 Para mensajes entrantes se debe suscribir el campo **`messages`**. La aplicación necesita el permiso `whatsapp_business_messaging` para webhooks de mensajes.
 
-> Recibir webhooks no requiere enviar mensajes. Para responder mediante Cloud API se necesitarán además un token de acceso, `phone_number_id` y una petición aparte a la API de mensajes; ese envío no forma parte de este boilerplate.
+> Recibir webhooks y enviar mensajes son operaciones distintas. Después de validar el evento, este ejemplo realiza una petición aparte a la API de mensajes usando un token de acceso y el `phone_number_id`.
 
 ## 2. Instalar y configurar el proyecto
 
@@ -299,10 +299,16 @@ Configura `.env`:
 PORT=3000
 WHATSAPP_VERIFY_TOKEN=un-token-largo-aleatorio-elegido-por-ti
 WHATSAPP_APP_SECRET=el-app-secret-real-de-meta
+WHATSAPP_ACCESS_TOKEN=el-token-de-acceso-de-la-consola-de-meta
+WHATSAPP_PHONE_NUMBER_ID=el-phone-number-id-de-tu-numero-de-pruebas
+WHATSAPP_GRAPH_API_VERSION=v25.0
 ```
 
 - `WHATSAPP_VERIFY_TOKEN`: lo inventas tú. Debe ser aleatorio y se copiará después en el panel de Meta.
 - `WHATSAPP_APP_SECRET`: se obtiene de la configuración básica de tu aplicación en Meta. No es el token de acceso de WhatsApp.
+- `WHATSAPP_ACCESS_TOKEN`: token mostrado en la consola de API de WhatsApp. El token temporal de pruebas caduca y deberás reemplazarlo cuando ocurra.
+- `WHATSAPP_PHONE_NUMBER_ID`: identificador del número remitente, no su número telefónico visible.
+- `WHATSAPP_GRAPH_API_VERSION`: versión de Graph API utilizada para el envío; el valor predeterminado es `v25.0`.
 
 No confirmes `.env` en Git. El repositorio ya lo excluye mediante `.gitignore`.
 
@@ -510,7 +516,7 @@ El orden TDD utilizado fue:
 | No ves ningún evento en la terminal | Estás generando un mensaje entrante desde WhatsApp; una llamada a `/health` no crea un evento de WhatsApp |
 | ngrok cambió de dominio | Actualiza la **Callback URL** en Meta y vuelve a verificarla |
 | Todo funcionaba y dejó de llegar | `pnpm dev` y ngrok siguen abiertos, el túnel apunta al puerto `3000` y el modo de la aplicación permite el evento |
-| No recibes una respuesta automática en WhatsApp | Es el comportamiento actual del boilerplate: recibe y registra eventos, pero todavía no envía mensajes mediante Cloud API |
+| No recibes una respuesta automática en WhatsApp | Revisa el evento `whatsapp.message.reply.failed` en la terminal, el token de acceso, el `phone_number_id` y que el destinatario esté autorizado en el modo de pruebas |
 
 ## 11. Consideraciones antes de producción
 

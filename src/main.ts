@@ -1,4 +1,5 @@
 import { createApp } from './app.js';
+import { WhatsAppMessageService } from './services/whatsapp-message.service.js';
 
 function requiredEnvironmentVariable(name: string): string {
   const value = process.env[name];
@@ -19,12 +20,17 @@ function serverPort(): number {
 }
 
 const port = serverPort();
+const messageService = new WhatsAppMessageService({
+  accessToken: requiredEnvironmentVariable('WHATSAPP_ACCESS_TOKEN'),
+  phoneNumberId: requiredEnvironmentVariable('WHATSAPP_PHONE_NUMBER_ID'),
+  graphApiVersion: process.env['WHATSAPP_GRAPH_API_VERSION'] ?? 'v25.0',
+});
 const app = createApp({
   whatsApp: {
     verifyToken: requiredEnvironmentVariable('WHATSAPP_VERIFY_TOKEN'),
     appSecret: requiredEnvironmentVariable('WHATSAPP_APP_SECRET'),
   },
-  onWhatsAppMessage: (message) => {
+  onWhatsAppMessage: async (message) => {
     console.info(
       JSON.stringify({
         event: 'whatsapp.message.received',
@@ -33,6 +39,24 @@ const app = createApp({
         senderId: message.from_user_id ?? message.from ?? null,
       }),
     );
+
+    try {
+      await messageService.sendTextReply(message, 'Hola bienvenido');
+      console.info(
+        JSON.stringify({
+          event: 'whatsapp.message.reply.sent',
+          replyTo: message.id,
+        }),
+      );
+    } catch (error) {
+      console.error(
+        JSON.stringify({
+          event: 'whatsapp.message.reply.failed',
+          replyTo: message.id,
+          error: error instanceof Error ? error.message : String(error),
+        }),
+      );
+    }
   },
 });
 
