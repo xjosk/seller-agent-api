@@ -1,6 +1,11 @@
 import { cosineSimilarity } from '@langchain/core/utils/math';
 import type { Faq } from '../models/faq.model.js';
-import type { FaqRepository } from './faq-repository.js';
+import type {
+  FaqIndexCoordinator,
+  FaqRepository,
+  PreparedFaqIndex,
+} from './faq-repository.js';
+import { FaqIndexPreparationError } from './faq-repository.js';
 
 export interface KnowledgeBase {
   findAnswer(question: string): Promise<string | null>;
@@ -13,6 +18,7 @@ export interface FaqEmbeddingModel {
 
 interface IndexedQuestion {
   readonly faq: Faq;
+  readonly question: string;
   readonly vector: readonly number[];
 }
 
@@ -29,9 +35,9 @@ export function parseFaqSimilarityThreshold(value: string | undefined): number {
   return threshold;
 }
 
-export class SemanticFaqKnowledgeBase implements KnowledgeBase {
+export class SemanticFaqKnowledgeBase implements KnowledgeBase, FaqIndexCoordinator {
   private constructor(
-    private readonly index: readonly IndexedQuestion[],
+    private index: readonly IndexedQuestion[],
     private readonly embeddings: FaqEmbeddingModel,
     private readonly threshold: number,
   ) {}
@@ -48,22 +54,59 @@ export class SemanticFaqKnowledgeBase implements KnowledgeBase {
     const vectors = documents.length > 0
       ? await embeddings.embedDocuments(documents.map(({ question }) => question))
       : [];
-    const index = documents.map(({ faq }, position) => ({
+    const index = documents.map(({ faq, question }, position) => ({
       faq,
+      question,
       vector: vectors[position] ?? [],
     }));
 
     return new SemanticFaqKnowledgeBase(index, embeddings, threshold);
   }
 
+  async prepare(faqs: readonly Faq[]): Promise<PreparedFaqIndex> {
+    try {
+      const existingVectors = new Map<string, readonly number[]>();
+      for (const { faq, question, vector } of this.index) {
+        existingVectors.set(`${faq.id}\0${question}`, vector);
+      }
+
+      const documents = faqs.filter((faq) => faq.enabled).flatMap((faq) =>
+        [faq.question, ...faq.alternativeQuestions].map((question) => ({ faq, question })),
+      );
+      const missing = documents.filter(
+        ({ faq, question }) => !existingVectors.has(`${faq.id}\0${question}`),
+      );
+      const vectors = missing.length > 0
+        ? await this.embeddings.embedDocuments(missing.map(({ question }) => question))
+        : [];
+      missing.forEach(({ faq, question }, position) => {
+        existingVectors.set(`${faq.id}\0${question}`, vectors[position] ?? []);
+      });
+
+      const nextIndex = Object.freeze(documents.map(({ faq, question }) => Object.freeze({
+        faq,
+        question,
+        vector: existingVectors.get(`${faq.id}\0${question}`) ?? [],
+      })));
+      return {
+        publish: () => {
+          this.index = nextIndex;
+        },
+      };
+    } catch (error) {
+      throw new FaqIndexPreparationError(error);
+    }
+  }
+
   async findAnswer(question: string): Promise<string | null> {
-    if (this.index.length === 0) {
+    const index = this.index;
+    if (index.length === 0) {
       return null;
     }
 
     const queryVector = await this.embeddings.embedQuery(question.trim());
     const bestByFaq = new Map<string, { answer: string; score: number }>();
-    for (const { faq, vector } of this.index) {
+    for (const { faq, vector } of index) {
       const score = cosineSimilarity([[...queryVector]], [[...vector]])[0]?.[0] ?? 0;
       const current = bestByFaq.get(faq.id);
       if (!current || score > current.score) {

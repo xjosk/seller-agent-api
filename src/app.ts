@@ -5,11 +5,18 @@ import {
   createWhatsAppWebhookRouter,
   type WhatsAppWebhookConfig,
 } from './routes/whatsapp-webhook.routes.js';
+import { createFaqAdminRouter } from './routes/faq-admin.routes.js';
+import type { AdminAuthService } from './services/admin-auth.service.js';
+import type { FaqAdministrationService } from './services/faq-administration.service.js';
 import { WhatsAppWebhookService } from './services/whatsapp-webhook.service.js';
 
 export interface CreateAppOptions {
   readonly whatsApp: WhatsAppWebhookConfig;
   readonly onWhatsAppMessage?: WhatsAppMessageHandler;
+  readonly faqAdmin?: {
+    readonly administration: FaqAdministrationService;
+    readonly authentication: AdminAuthService;
+  };
 }
 
 function errorStatus(error: unknown): number {
@@ -34,6 +41,15 @@ export function createApp(options: CreateAppOptions): Express {
     '/webhooks/whatsapp',
     createWhatsAppWebhookRouter(options.whatsApp, webhookService),
   );
+  if (options.faqAdmin) {
+    app.use(
+      '/api/admin/faqs',
+      createFaqAdminRouter(
+        options.faqAdmin.administration,
+        options.faqAdmin.authentication,
+      ),
+    );
+  }
 
   app.use((_request, response) => {
     response.status(404).json({ error: 'Not found' });

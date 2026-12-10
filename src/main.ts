@@ -1,14 +1,15 @@
 import { mkdir } from 'node:fs/promises';
 import { dirname } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { createApp } from './app.js';
+import { AdminAuthService } from './services/admin-auth.service.js';
 import { ConversationService } from './services/conversation.service.js';
+import { FaqAdministrationService } from './services/faq-administration.service.js';
 import {
   parseFaqSimilarityThreshold,
   SemanticFaqKnowledgeBase,
 } from './services/faq-knowledge-base.service.js';
-import { JsonFaqRepository } from './services/json-faq-repository.js';
 import { OpenAIFaqEmbeddingModel } from './services/openai-faq-embedding-model.js';
+import { SqliteFaqRepository } from './services/sqlite-faq-repository.js';
 import { WhatsAppConversationService } from './services/whatsapp-conversation.service.js';
 import { WhatsAppMessageService } from './services/whatsapp-message.service.js';
 
@@ -34,10 +35,22 @@ const port = serverPort();
 const sqlitePath = process.env['LANGGRAPH_SQLITE_PATH'] ?? './data/langgraph.sqlite';
 await mkdir(dirname(sqlitePath), { recursive: true });
 const apiKey = requiredEnvironmentVariable('OPENAI_API_KEY');
+const faqRepository = new SqliteFaqRepository(
+  process.env['FAQ_SQLITE_PATH'] ?? './data/knowledge.sqlite',
+);
+const adminAuthService = new AdminAuthService(process.env['ADMIN_API_KEYS']);
 const knowledgeBase = await SemanticFaqKnowledgeBase.create(
-  new JsonFaqRepository(fileURLToPath(new URL('./data/faqs.json', import.meta.url))),
+  faqRepository,
   new OpenAIFaqEmbeddingModel(apiKey, requiredEnvironmentVariable('OPENAI_EMBEDDING_MODEL')),
   parseFaqSimilarityThreshold(process.env['FAQ_SIMILARITY_THRESHOLD']),
+);
+const faqAdministrationService = new FaqAdministrationService(
+  faqRepository,
+  knowledgeBase,
+  () => new Date(),
+  (event) => {
+    console.info(JSON.stringify({ event: 'faq.administration.mutation', ...event }));
+  },
 );
 const conversationService = await ConversationService.create(
   {
@@ -61,6 +74,10 @@ const app = createApp({
   whatsApp: {
     verifyToken: requiredEnvironmentVariable('WHATSAPP_VERIFY_TOKEN'),
     appSecret: requiredEnvironmentVariable('WHATSAPP_APP_SECRET'),
+  },
+  faqAdmin: {
+    administration: faqAdministrationService,
+    authentication: adminAuthService,
   },
   onWhatsAppMessage: async (message) => {
     console.info(

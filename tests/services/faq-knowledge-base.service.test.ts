@@ -14,6 +14,7 @@ function faq(id: string, question: string, alternativeQuestions: string[] = []):
     answer: `Respuesta de ${id}`,
     alternativeQuestions,
     uploadedAt: '2026-12-09T10:00:00.000Z',
+    updatedAt: '2026-12-09T10:00:00.000Z',
     enabled: true,
   };
 }
@@ -172,5 +173,72 @@ describe('SemanticFaqKnowledgeBase', () => {
     await expect(knowledgeBase.findAnswer('Consulta')).resolves.toBeNull();
     expect(embedDocuments).not.toHaveBeenCalled();
     expect(embedQuery).not.toHaveBeenCalled();
+  });
+
+  it('prepares a replacement without publishing it and reuses unchanged question vectors', async () => {
+    const original = faq('shipping', 'Principal', ['Alternativa']);
+    const { model, embedDocuments } = embeddings({
+      Principal: [1, 0],
+      Alternativa: [0, 1],
+      Nueva: [0, -1],
+      Consulta: [1, 0],
+    });
+    const knowledgeBase = await SemanticFaqKnowledgeBase.create(repository([original]), model);
+    embedDocuments.mockClear();
+
+    const prepared = await knowledgeBase.prepare([
+      { ...original, answer: 'Respuesta nueva', alternativeQuestions: ['Nueva'] },
+    ]);
+
+    expect(embedDocuments).toHaveBeenCalledExactlyOnceWith(['Nueva']);
+    await expect(knowledgeBase.findAnswer('Consulta')).resolves.toBe('Respuesta de shipping');
+    prepared.publish();
+    await expect(knowledgeBase.findAnswer('Consulta')).resolves.toBe('Respuesta nueva');
+    expect(embedDocuments).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not request embeddings when all FAQs are disabled or removed', async () => {
+    const original = faq('shipping', 'Principal');
+    const { model, embedDocuments } = embeddings({ Principal: [1, 0] });
+    const knowledgeBase = await SemanticFaqKnowledgeBase.create(repository([original]), model);
+    embedDocuments.mockClear();
+
+    const disabled = await knowledgeBase.prepare([{ ...original, enabled: false }]);
+    const removed = await knowledgeBase.prepare([]);
+
+    expect(embedDocuments).not.toHaveBeenCalled();
+    disabled.publish();
+    await expect(knowledgeBase.findAnswer('Principal')).resolves.toBeNull();
+    removed.publish();
+    await expect(knowledgeBase.findAnswer('Principal')).resolves.toBeNull();
+  });
+
+  it('keeps serving the previous snapshot when preparing embeddings fails', async () => {
+    const original = faq('shipping', 'Principal');
+    const { model, embedDocuments } = embeddings({ Principal: [1, 0], Consulta: [1, 0] });
+    const knowledgeBase = await SemanticFaqKnowledgeBase.create(repository([original]), model);
+    embedDocuments.mockRejectedValueOnce(new Error('Provider unavailable'));
+
+    await expect(knowledgeBase.prepare([faq('returns', 'Nueva')])).rejects.toThrow(
+      'FAQ index could not be prepared',
+    );
+    await expect(knowledgeBase.findAnswer('Consulta')).resolves.toBe('Respuesta de shipping');
+  });
+
+  it('finishes an in-flight read with the snapshot captured before publication', async () => {
+    const original = faq('shipping', 'Principal');
+    const { model, embedQuery } = embeddings({ Principal: [1, 0], Consulta: [1, 0] });
+    const knowledgeBase = await SemanticFaqKnowledgeBase.create(repository([original]), model);
+    let releaseQuery: ((vector: number[]) => void) | undefined;
+    embedQuery.mockImplementationOnce(() => new Promise<number[]>((resolve) => {
+      releaseQuery = resolve;
+    }));
+
+    const pendingAnswer = knowledgeBase.findAnswer('Consulta');
+    const prepared = await knowledgeBase.prepare([{ ...original, answer: 'Respuesta nueva' }]);
+    prepared.publish();
+    releaseQuery?.([1, 0]);
+
+    await expect(pendingAnswer).resolves.toBe('Respuesta de shipping');
   });
 });

@@ -1,6 +1,6 @@
 # SPEC 02 — Base de conocimiento FAQ con búsqueda semántica
 
-> **Estado:** Aprobado
+> **Estado:** Implementado
 > **Depende de:** Ninguna, ignora @01-conversacion-whatsapp-langgraph.md
 > **Fecha:** 2026-12-09  
 > **Objetivo:** Detectar semánticamente cuándo la consulta de un usuario corresponde a una FAQ administrada y devolver únicamente la respuesta almacenada, sin exponer identificadores, puntuaciones ni metadatos.

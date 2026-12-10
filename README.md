@@ -28,6 +28,8 @@ OPENAI_API_KEY=tu-clave-de-openai
 OPENAI_MODEL=el-modelo-de-openai
 OPENAI_EMBEDDING_MODEL=el-modelo-de-embeddings-de-openai
 FAQ_SIMILARITY_THRESHOLD=0.80
+FAQ_SQLITE_PATH=./data/knowledge.sqlite
+ADMIN_API_KEYS=brandon=replace-with-a-base64url-token-of-at-least-32-bytes
 LANGGRAPH_SQLITE_PATH=./data/langgraph.sqlite
 ```
 
@@ -51,44 +53,86 @@ Respuesta:
 
 ## Base de conocimiento FAQ
 
-El archivo `src/data/faqs.json` contiene las preguntas frecuentes. Se valida con Zod durante el arranque y se copia a `dist/data/faqs.json` durante el build. Un JSON inválido, IDs duplicados, textos vacíos o fechas que no sean ISO 8601 impiden iniciar el servidor.
+Las FAQs se almacenan exclusivamente en `./data/knowledge.sqlite`, configurable mediante `FAQ_SQLITE_PATH`. La base empieza vacía, crea su esquema durante el arranque y solo se modifica mediante el CRUD administrativo. Las preguntas alternativas conservan su orden y se eliminan en cascada junto con su FAQ.
 
-```json
-{
-  "faqs": [
-    {
-      "id": "shipping-delivery-time",
-      "question": "¿Cuánto tarda en llegar mi pedido?",
-      "answer": "Los pedidos llegan entre 3 y 5 días hábiles después de su confirmación.",
-      "alternativeQuestions": [
-        "¿En cuántos días recibo mi compra?",
-        "¿Cuál es el tiempo de entrega?"
-      ],
-      "uploadedAt": "2026-12-09T10:00:00.000Z",
-      "enabled": true
-    }
-  ]
-}
-```
+`knowledge.sqlite` es independiente de `langgraph.sqlite`: la primera contiene conocimiento administrado y la segunda los checkpoints conversacionales de LangGraph. Cada conexión administra únicamente sus propias tablas. Ambos directorios se crean automáticamente y deben residir en almacenamiento persistente y protegido.
 
-- `id` es interno, único y estable; nunca se envía al cliente.
-- `question` y `answer` son obligatorios y no pueden estar vacíos.
-- `alternativeQuestions` contiene reformulaciones y puede ser un array vacío.
-- `uploadedAt` es una fecha ISO 8601 informativa.
-- `enabled` permite excluir una FAQ del índice sin eliminarla.
+Al arrancar se calculan los embeddings de las FAQs activas. Las mutaciones preparan un nuevo índice antes de escribir en SQLite y lo publican antes de responder, sin reiniciar el proceso. Los cambios de respuesta reutilizan los vectores existentes; desactivar o eliminar no llama al proveedor de embeddings. Si falla la preparación o SQLite, se conserva el estado anterior. Las escrituras directas en SQLite no se recargan automáticamente.
 
-Al arrancar, se calculan una sola vez los embeddings de la pregunta principal y sus alternativas. Para cada mensaje se busca únicamente con el texto actual, sin incorporar el historial. Si la mejor similitud de coseno alcanza el umbral, se devuelve exactamente `answer` y no se llama al modelo conversacional. Un empate exacto entre FAQs distintas o una puntuación inferior al umbral deriva la consulta al agente general. Las respuestas FAQ se guardan en el mismo historial SQLite que las demás respuestas.
-
-Configuración:
+Para cada mensaje se busca únicamente con el texto actual. Si la mejor similitud de coseno alcanza el umbral, WhatsApp recibe exactamente `answer`, sin IDs ni metadatos. Un empate exacto entre FAQs distintas o una puntuación inferior al umbral deriva la consulta al agente general.
 
 | Variable | Obligatoria | Descripción |
 |---|---|---|
 | `OPENAI_EMBEDDING_MODEL` | Sí | Modelo de OpenAI para embeddings de FAQs y consultas |
 | `FAQ_SIMILARITY_THRESHOLD` | No | Umbral entre `0` y `1`; valor inicial `0.80` |
+| `FAQ_SQLITE_PATH` | No | Base de conocimiento; valor inicial `./data/knowledge.sqlite` |
+| `ADMIN_API_KEYS` | Sí | Actores y tokens independientes, separados por comas |
+| `LANGGRAPH_SQLITE_PATH` | No | Checkpoints; valor inicial `./data/langgraph.sqlite` |
 
-El valor `0.80` es un punto de partida, no un umbral universal. Para calibrarlo, evalúa con el modelo configurado tanto preguntas equivalentes como consultas que deben llegar al agente general. Por ejemplo, «¿Cuándo recibiré lo que compré?» debería reconocer la FAQ de entrega, mientras que «¿Tienen tienda física?» no debería producir una coincidencia con el catálogo inicial. Ajusta el umbral con datos representativos y añade preguntas alternativas cuando sea necesario; no configures umbrales particulares por FAQ.
+### Actores y API keys
 
-Los cambios en el JSON requieren reiniciar el proceso. No hay recarga en caliente, API de administración ni base vectorial.
+Genera un token aleatorio de 32 bytes en Base64URL para cada actor:
+
+```bash
+node -e "console.log(require('node:crypto').randomBytes(32).toString('base64url'))"
+```
+
+Configura pares `actor=token`, separados por comas:
+
+```dotenv
+ADMIN_API_KEYS=brandon=<token-generado>,operaciones=<otro-token-generado>
+```
+
+Los identificadores admiten minúsculas, números, puntos, guiones y guiones bajos. No se permiten actores duplicados, tokens duplicados ni secretos de menos de 32 bytes. Una configuración ausente o inválida impide el arranque. Para revocar un actor, elimina o sustituye su entrada y reinicia el proceso.
+
+Todos los endpoints administrativos exigen `Authorization: Bearer <token>`. Usa HTTPS en despliegue, no envíes tokens en query strings y no los incluyas en logs. Todos los actores tienen los mismos permisos; no existen roles, cuentas, sesiones ni JWT.
+
+### CRUD administrativo
+
+| Método | Ruta | Resultado |
+|---|---|---|
+| `GET` | `/api/admin/faqs` | Lista FAQs activas y desactivadas |
+| `POST` | `/api/admin/faqs` | Crea una FAQ |
+| `GET` | `/api/admin/faqs/:id` | Consulta una FAQ |
+| `PATCH` | `/api/admin/faqs/:id` | Modifica campos permitidos |
+| `DELETE` | `/api/admin/faqs/:id` | Elimina definitivamente una FAQ |
+
+Ejemplos, sustituyendo `$ADMIN_TOKEN` por el secreto del actor:
+
+```bash
+curl -X POST http://localhost:3000/api/admin/faqs \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "id": "shipping-delivery-time",
+    "question": "¿Cuánto tarda en llegar mi pedido?",
+    "answer": "Los pedidos llegan entre 3 y 5 días hábiles.",
+    "alternativeQuestions": ["¿En cuántos días recibo mi compra?"]
+  }'
+
+curl http://localhost:3000/api/admin/faqs \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
+
+curl http://localhost:3000/api/admin/faqs/shipping-delivery-time \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
+
+curl -X PATCH http://localhost:3000/api/admin/faqs/shipping-delivery-time \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"answer":"Los pedidos llegan entre 2 y 4 días hábiles."}'
+
+curl -X PATCH http://localhost:3000/api/admin/faqs/shipping-delivery-time \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"enabled":false}'
+
+curl -X DELETE http://localhost:3000/api/admin/faqs/shipping-delivery-time \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
+```
+
+`enabled` y `alternativeQuestions` son opcionales al crear y tienen como valores predeterminados `true` y `[]`. Un `PATCH` reemplaza completamente las alternativas cuando las incluye. `id` y `uploadedAt` son inmutables; `updatedAt` se renueva en cada modificación. Se rechazan propiedades desconocidas, textos vacíos y alternativas duplicadas.
+
+Los errores usan `401` para credenciales inválidas, `400` para JSON o payloads inválidos, `404` para FAQs inexistentes, `409` para IDs duplicados, `413` para cuerpos mayores de 64 KiB y `503` cuando no puede prepararse el índice.
 
 ## Endpoints
 
@@ -97,6 +141,8 @@ Los cambios en el JSON requieren reiniciar el proceso. No hay recarga en calient
 | `GET` | `/webhooks/whatsapp` | Verificación inicial del webhook con Meta |
 | `POST` | `/webhooks/whatsapp` | Recepción de mensajes y estados firmados por Meta |
 | `GET` | `/health` | Comprobación de disponibilidad |
+| `GET, POST` | `/api/admin/faqs` | Listado y creación protegidos de FAQs |
+| `GET, PATCH, DELETE` | `/api/admin/faqs/:id` | Consulta, modificación y eliminación protegidas |
 
 La guía completa, incluidos los ejemplos cURL y la configuración en Meta, está en **[docs/whatsapp-webhook.md](docs/whatsapp-webhook.md)**.
 
@@ -106,18 +152,20 @@ La guía completa, incluidos los ejemplos cURL y la configuración en Meta, est�
 src/
 ├── main.ts                              # Arranque y variables de entorno
 ├── app.ts                               # Composición de Express
-├── data/
-│   └── faqs.json                        # Catálogo local de preguntas frecuentes
 ├── models/
-│   ├── faq.model.ts                     # Esquema y tipo de FAQ
+│   ├── faq.model.ts                     # Entidad y entradas administrativas
 │   └── whatsapp-webhook.model.ts        # Contratos y esquemas de Meta
 ├── routes/
+│   ├── faq-admin.routes.ts              # CRUD HTTP protegido
 │   └── whatsapp-webhook.routes.ts       # GET de verificación y POST firmado
 └── services/
+    ├── admin-auth.service.ts            # Actores y autorización Bearer agnóstica
     ├── conversation.service.ts          # Agente, middleware FAQ y memoria LangGraph
-    ├── faq-knowledge-base.service.ts    # Índice y búsqueda semántica
-    ├── faq-repository.ts                # Puerto de persistencia de FAQs
-    ├── json-faq-repository.ts           # Carga y validación del JSON
+    ├── faq-administration.service.ts    # Mutaciones, auditoría y coordinación
+    ├── faq-knowledge-base.service.ts    # Snapshots y búsqueda semántica
+    ├── faq-repository.ts                # Puertos de persistencia e índice
+    ├── sqlite-database.ts               # Apertura y esquema SQLite
+    ├── sqlite-faq-repository.ts         # Persistencia transaccional de FAQs
     ├── openai-faq-embedding-model.ts    # Adaptador de OpenAI Embeddings
     ├── whatsapp-conversation.service.ts # Adaptador y cola por remitente
     ├── whatsapp-message.service.ts      # Envío de respuestas por Cloud API

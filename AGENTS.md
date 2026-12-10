@@ -1,3 +1,11 @@
+## Prioridad de soluciones y algoritmos existentes
+
+**Siempre prioriza implementaciones existentes antes de escribir una solución desde cero.** Busca primero en los paquetes ya instalados y en el framework actual; si no ofrecen una solución adecuada, evalúa una fuente externa reconocida, mantenida y compatible con el proyecto.
+
+Esto es obligatorio para cálculos comunes de la industria, algoritmos de machine learning, algoritmos de ordenamiento y problemas similares ya resueltos: **no los reinventes ni los implementes manualmente si existe una alternativa reutilizable**.
+
+Las reglas de negocio muy específicas pueden evaluarse caso por caso para una implementación propia. Esta excepción no justifica crear versiones propias de algoritmos o cálculos estándar.
+
 <!-- context7 -->
 Use Context7 MCP to fetch current documentation whenever the user asks about a library, framework, SDK, API, CLI tool, or cloud service — even well-known ones like React, Next.js, Prisma, Express, Tailwind, Django, or Spring Boot. This includes API syntax, configuration, version migration, porting code between libraries, platforms, or SQL dialects, library-specific debugging, setup instructions, and CLI tool usage. Use even when you think you know the answer — your training data may not reflect recent changes. Prefer this over web search for library docs.
 
