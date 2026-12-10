@@ -2,7 +2,7 @@ import Database from 'better-sqlite3';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 
-export const FAQ_SCHEMA_VERSION = 1;
+export const FAQ_SCHEMA_VERSION = 2;
 
 export function openSqliteDatabase(path: string): Database.Database {
   mkdirSync(dirname(path), { recursive: true });
@@ -27,7 +27,8 @@ export function openSqliteDatabase(path: string): Database.Database {
             answer TEXT NOT NULL,
             uploaded_at TEXT NOT NULL,
             updated_at TEXT NOT NULL,
-            enabled INTEGER NOT NULL CHECK (enabled IN (0, 1))
+            enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+            record_version INTEGER NOT NULL DEFAULT 1
           );
 
           CREATE TABLE faq_alternative_questions (
@@ -38,6 +39,11 @@ export function openSqliteDatabase(path: string): Database.Database {
             FOREIGN KEY (faq_id) REFERENCES faqs(id) ON DELETE CASCADE
           );
         `);
+        database.pragma(`user_version = ${String(FAQ_SCHEMA_VERSION)}`);
+      })();
+    } else if (version === 1) {
+      database.transaction(() => {
+        database.exec('ALTER TABLE faqs ADD COLUMN record_version INTEGER NOT NULL DEFAULT 1');
         database.pragma(`user_version = ${String(FAQ_SCHEMA_VERSION)}`);
       })();
     }

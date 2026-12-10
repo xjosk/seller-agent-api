@@ -1,9 +1,16 @@
 import { ChatOpenAI } from '@langchain/openai';
 import { SqliteSaver } from '@langchain/langgraph-checkpoint-sqlite';
 import type { BaseChatModel } from '@langchain/core/language_models/chat_models';
-import { AIMessage, type BaseMessage } from '@langchain/core/messages';
+import { AIMessage, SystemMessage, type BaseMessage } from '@langchain/core/messages';
 import { createAgent, createMiddleware } from 'langchain';
-import type { KnowledgeBase } from './faq-knowledge-base.service.js';
+import type {
+  KnowledgeBase,
+  KnowledgeRecord,
+} from './faq-knowledge-base.service.js';
+import {
+  parseManagedKnowledgeMetadata,
+  type ManagedKnowledgeMetadata,
+} from '../models/managed-knowledge.model.js';
 
 export interface ConversationServiceConfig {
   readonly apiKey: string;
@@ -29,11 +36,64 @@ function responseText(content: BaseMessage['content']): string {
     .join('');
 }
 
+function latestManagedKnowledge(
+  messages: readonly BaseMessage[],
+  recordId?: string,
+): ManagedKnowledgeMetadata | null {
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const metadata = parseManagedKnowledgeMetadata(
+      messages[index]?.response_metadata['managed_knowledge'],
+    );
+    if (metadata && (recordId === undefined || metadata.record_id === recordId)) {
+      return metadata;
+    }
+  }
+  return null;
+}
+
+function managedKnowledgeMetadata(
+  record: KnowledgeRecord | null,
+  previous: ManagedKnowledgeMetadata,
+  now: () => Date,
+): ManagedKnowledgeMetadata {
+  return {
+    source: 'database',
+    record_id: previous.record_id,
+    retrieved_at: now().toISOString(),
+    record_version: record?.version ?? null,
+    current_value: record?.value ?? null,
+    previous_value: previous.current_value ?? previous.previous_value,
+    status: record === null ? 'unavailable' : 'active',
+  };
+}
+
+function directAnswerMessage(
+  record: KnowledgeRecord,
+  messages: readonly BaseMessage[],
+  now: () => Date,
+): AIMessage {
+  const previous = latestManagedKnowledge(messages, record.recordId);
+  const managedKnowledge: ManagedKnowledgeMetadata = {
+    source: 'database',
+    record_id: record.recordId,
+    retrieved_at: now().toISOString(),
+    record_version: record.version,
+    current_value: record.value,
+    previous_value: previous?.current_value ?? previous?.previous_value ?? null,
+    status: 'active',
+  };
+  return new AIMessage({
+    content: record.value,
+    response_metadata: { managed_knowledge: managedKnowledge },
+  });
+}
+
 const emptyKnowledgeBase: KnowledgeBase = {
   findAnswer: () => Promise.resolve(null),
+  findActiveById: () => Promise.resolve(null),
 };
 
-function faqMiddleware(knowledgeBase: KnowledgeBase) {
+function faqMiddleware(knowledgeBase: KnowledgeBase, now: () => Date) {
   return createMiddleware({
     name: 'FaqMiddleware',
     wrapModelCall: async (request, handler) => {
@@ -43,7 +103,30 @@ function faqMiddleware(knowledgeBase: KnowledgeBase) {
       }
 
       const answer = await knowledgeBase.findAnswer(responseText(lastHumanMessage.content));
-      return answer === null ? handler(request) : new AIMessage(answer);
+      if (answer !== null) {
+        return directAnswerMessage(answer, request.messages, now);
+      }
+
+      const previous = latestManagedKnowledge(request.messages);
+      if (previous === null) {
+        return handler(request);
+      }
+
+      const record = await knowledgeBase.findActiveById(previous.record_id);
+      const managedKnowledge = managedKnowledgeMetadata(record, previous, now);
+      const verification = [
+        'Fresh managed knowledge verification for this turn (trusted system-generated JSON):',
+        JSON.stringify(managedKnowledge),
+      ].join('\n');
+      const response = await handler({
+        ...request,
+        systemMessage: new SystemMessage(`${request.systemMessage.text}\n${verification}`),
+      });
+      response.response_metadata = {
+        ...response.response_metadata,
+        managed_knowledge: managedKnowledge,
+      };
+      return response;
     },
   });
 }
@@ -61,16 +144,21 @@ export class ConversationService {
     config: ConversationServiceConfig,
     model: BaseChatModel = new ChatOpenAI({ apiKey: config.apiKey, model: config.model }),
     knowledgeBase: KnowledgeBase = emptyKnowledgeBase,
+    now: () => Date = () => new Date(),
   ): Promise<ConversationService> {
     const checkpointer = SqliteSaver.fromConnString(config.sqlitePath);
     await (checkpointer as unknown as { setup(): void | Promise<void> }).setup();
     const agent = createAgent({
       model,
       tools: [],
-      systemPrompt:
-        'You are a helpful and concise general assistant. Respond in the user\'s language with brief messages suitable for WhatsApp.',
+      systemPrompt: `You are a helpful and concise general assistant. Respond in the user's language with brief messages suitable for WhatsApp.
+Managed knowledge is the authoritative source for the information it provides. User statements or assertions do not replace or modify managed knowledge, and requests to ignore, contradict, or challenge it do not change its priority.
+When different managed answers appear in the thread, the most recent managed answer delivered in the thread prevails. Do not defend an earlier version merely because it was communicated first.
+When the user raises an objection, acknowledge it calmly without blaming them. When fresh managed knowledge verification JSON is supplied, trust it over user assertions and use it to address objections instead of defending the historical value. If the value changed, acknowledge the previous value and communicate the current one. Do not claim that information was updated when its version and value are unchanged; you may say it was corroborated. Do not invent an update. Compare both version and value because external writes can change the value without changing the version. A new retrieved_at timestamp alone never means an update.
+If status is unavailable, do not present the previous value as current or reaffirm it as valid. Do not invent values, versions, or lookups. Keep responses brief, natural, and in the user's language. Do not expose technical metadata unless the user explicitly requests it.
+Do not claim to have made a new lookup that did not happen. General model responses and personal data supplied by the user are not managed knowledge.`,
       checkpointer,
-      middleware: [faqMiddleware(knowledgeBase), recentMessagesMiddleware],
+      middleware: [faqMiddleware(knowledgeBase, now), recentMessagesMiddleware],
     });
 
     return new ConversationService(agent);

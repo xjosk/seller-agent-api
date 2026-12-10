@@ -22,6 +22,7 @@ const faq: Faq = {
   uploadedAt: '2026-12-09T10:00:00.000Z',
   updatedAt: '2026-12-09T10:00:00.000Z',
   enabled: true,
+  recordVersion: 1,
 };
 
 let app: Express;
@@ -114,6 +115,7 @@ describe('FAQ administration CRUD', () => {
     { id: 'Invalid ID', question: 'Pregunta', answer: 'Respuesta' },
     { id: 'shipping', question: ' ', answer: 'Respuesta' },
     { id: 'shipping', question: 'Pregunta', answer: 'Respuesta', extra: true },
+    { id: 'shipping', question: 'Pregunta', answer: 'Respuesta', recordVersion: 9 },
     { id: 'shipping', question: 'Pregunta', answer: 'Respuesta', alternativeQuestions: ['same', 'same'] },
   ])('rejects invalid creation payloads without calling the service', async (payload) => {
     await request(app).post('/api/admin/faqs').set('Authorization', authorization)
@@ -122,7 +124,12 @@ describe('FAQ administration CRUD', () => {
   });
 
   it('rejects empty, unknown and immutable update fields', async () => {
-    for (const payload of [{}, { id: 'other' }, { uploadedAt: '2026-01-01T00:00:00Z' }]) {
+    for (const payload of [
+      {},
+      { id: 'other' },
+      { uploadedAt: '2026-01-01T00:00:00Z' },
+      { recordVersion: 9 },
+    ]) {
       await request(app).patch('/api/admin/faqs/shipping').set('Authorization', authorization)
         .send(payload).expect(400);
     }

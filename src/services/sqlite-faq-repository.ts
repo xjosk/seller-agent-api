@@ -10,6 +10,7 @@ interface FaqRow {
   uploaded_at: string;
   updated_at: string;
   enabled: number;
+  record_version: number;
 }
 
 interface AlternativeQuestionRow {
@@ -35,6 +36,13 @@ export class SqliteFaqRepository implements FaqAdministrationRepository {
       .prepare('SELECT * FROM faqs WHERE enabled = 1 ORDER BY id')
       .all() as FaqRow[];
     return Promise.resolve(rows.map((row) => this.mapFaq(row)));
+  }
+
+  findActiveById(id: string): Promise<Faq | null> {
+    const row = this.database
+      .prepare('SELECT * FROM faqs WHERE id = ? AND enabled = 1')
+      .get(id) as FaqRow | undefined;
+    return Promise.resolve(row ? this.mapFaq(row) : null);
   }
 
   findById(id: string): Promise<Faq | null> {
@@ -64,10 +72,17 @@ export class SqliteFaqRepository implements FaqAdministrationRepository {
         this.database
           .prepare(`
             UPDATE faqs
-            SET question = ?, answer = ?, updated_at = ?, enabled = ?
+            SET question = ?, answer = ?, updated_at = ?, enabled = ?, record_version = ?
             WHERE id = ?
           `)
-          .run(faq.question, faq.answer, faq.updatedAt, Number(faq.enabled), faq.id);
+          .run(
+            faq.question,
+            faq.answer,
+            faq.updatedAt,
+            Number(faq.enabled),
+            faq.recordVersion,
+            faq.id,
+          );
         this.database
           .prepare('DELETE FROM faq_alternative_questions WHERE faq_id = ?')
           .run(faq.id);
@@ -105,14 +120,17 @@ export class SqliteFaqRepository implements FaqAdministrationRepository {
       uploadedAt: row.uploaded_at,
       updatedAt: row.updated_at,
       enabled: row.enabled === 1,
+      recordVersion: row.record_version,
     };
   }
 
   private insertFaq(faq: Faq): void {
     this.database
       .prepare(`
-        INSERT INTO faqs (id, question, answer, uploaded_at, updated_at, enabled)
-        VALUES (?, ?, ?, ?, ?, ?)
+        INSERT INTO faqs (
+          id, question, answer, uploaded_at, updated_at, enabled, record_version
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?)
       `)
       .run(
         faq.id,
@@ -121,6 +139,7 @@ export class SqliteFaqRepository implements FaqAdministrationRepository {
         faq.uploadedAt,
         faq.updatedAt,
         Number(faq.enabled),
+        faq.recordVersion,
       );
   }
 

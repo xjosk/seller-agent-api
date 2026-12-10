@@ -68,6 +68,7 @@ export class FaqAdministrationService {
       enabled: input.enabled ?? true,
       uploadedAt: timestamp,
       updatedAt: timestamp,
+      recordVersion: 1,
     };
     const prepared = await this.prepareCandidate(faq);
     await this.repository.create(faq);
@@ -94,6 +95,7 @@ export class FaqAdministrationService {
       enabled: input.enabled ?? current.enabled,
       uploadedAt: current.uploadedAt,
       updatedAt: this.now().toISOString(),
+      recordVersion: current.recordVersion + 1,
     };
     const prepared = await this.prepareCandidate(faq, current.id);
     await this.repository.update(faq);

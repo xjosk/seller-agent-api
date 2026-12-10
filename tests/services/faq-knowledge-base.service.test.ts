@@ -16,11 +16,20 @@ function faq(id: string, question: string, alternativeQuestions: string[] = []):
     uploadedAt: '2026-12-09T10:00:00.000Z',
     updatedAt: '2026-12-09T10:00:00.000Z',
     enabled: true,
+    recordVersion: 1,
   };
 }
 
+function knowledgeRecord(id: string, value = `Respuesta de ${id}`, version = 1) {
+  return { recordId: id, value, version };
+}
+
 function repository(faqs: readonly Faq[]): FaqRepository {
-  return { listActive: vi.fn().mockResolvedValue(faqs) };
+  return {
+    listActive: vi.fn().mockResolvedValue(faqs),
+    findActiveById: vi.fn((id: string) =>
+      Promise.resolve(faqs.find((faq) => faq.id === id && faq.enabled) ?? null)),
+  };
 }
 
 function embeddings(vectors: Readonly<Record<string, readonly number[]>>) {
@@ -80,8 +89,8 @@ describe('SemanticFaqKnowledgeBase', () => {
       embeddingModel({ 'Pregunta principal': [1, 0], 'Consulta equivalente': [1, 0] }),
     );
 
-    await expect(knowledgeBase.findAnswer('  Consulta equivalente  ')).resolves.toBe(
-      'Respuesta de shipping',
+    await expect(knowledgeBase.findAnswer('  Consulta equivalente  ')).resolves.toEqual(
+      knowledgeRecord('shipping'),
     );
   });
 
@@ -99,7 +108,7 @@ describe('SemanticFaqKnowledgeBase', () => {
       }),
     );
 
-    await expect(knowledgeBase.findAnswer('Consulta')).resolves.toBe('Respuesta de shipping');
+    await expect(knowledgeBase.findAnswer('Consulta')).resolves.toEqual(knowledgeRecord('shipping'));
   });
 
   it('accepts a score equal to the threshold and rejects a lower score', async () => {
@@ -114,7 +123,7 @@ describe('SemanticFaqKnowledgeBase', () => {
       0.8,
     );
 
-    await expect(knowledgeBase.findAnswer('Igual')).resolves.toBe('Respuesta de shipping');
+    await expect(knowledgeBase.findAnswer('Igual')).resolves.toEqual(knowledgeRecord('shipping'));
     await expect(knowledgeBase.findAnswer('Inferior')).resolves.toBeNull();
   });
 
@@ -133,7 +142,7 @@ describe('SemanticFaqKnowledgeBase', () => {
       embeddingModel({ Principal: [1, 0], Alternativa: [1, 0], Consulta: [1, 0] }),
     );
 
-    await expect(knowledgeBase.findAnswer('Consulta')).resolves.toBe('Respuesta de shipping');
+    await expect(knowledgeBase.findAnswer('Consulta')).resolves.toEqual(knowledgeRecord('shipping'));
   });
 
   it('uses the initial threshold to separate representative rephrasing from counterexamples', async () => {
@@ -157,11 +166,14 @@ describe('SemanticFaqKnowledgeBase', () => {
       model,
     );
 
-    await expect(knowledgeBase.findAnswer('¿Cuándo recibiré lo que compré?')).resolves.toBe(
-      'Los pedidos llegan entre 3 y 5 días hábiles después de su confirmación.',
+    await expect(knowledgeBase.findAnswer('¿Cuándo recibiré lo que compré?')).resolves.toEqual(
+      knowledgeRecord(
+        'shipping',
+        'Los pedidos llegan entre 3 y 5 días hábiles después de su confirmación.',
+      ),
     );
-    await expect(knowledgeBase.findAnswer('¿Cuál es el plazo para devoluciones?')).resolves.toBe(
-      'Respuesta de returns',
+    await expect(knowledgeBase.findAnswer('¿Cuál es el plazo para devoluciones?')).resolves.toEqual(
+      knowledgeRecord('returns'),
     );
     await expect(knowledgeBase.findAnswer('¿Tienen tienda física?')).resolves.toBeNull();
   });
@@ -191,9 +203,9 @@ describe('SemanticFaqKnowledgeBase', () => {
     ]);
 
     expect(embedDocuments).toHaveBeenCalledExactlyOnceWith(['Nueva']);
-    await expect(knowledgeBase.findAnswer('Consulta')).resolves.toBe('Respuesta de shipping');
+    await expect(knowledgeBase.findAnswer('Consulta')).resolves.toEqual(knowledgeRecord('shipping'));
     prepared.publish();
-    await expect(knowledgeBase.findAnswer('Consulta')).resolves.toBe('Respuesta nueva');
+    await expect(knowledgeBase.findAnswer('Consulta')).resolves.toEqual(knowledgeRecord('shipping', 'Respuesta nueva'));
     expect(embedDocuments).toHaveBeenCalledTimes(1);
   });
 
@@ -222,7 +234,7 @@ describe('SemanticFaqKnowledgeBase', () => {
     await expect(knowledgeBase.prepare([faq('returns', 'Nueva')])).rejects.toThrow(
       'FAQ index could not be prepared',
     );
-    await expect(knowledgeBase.findAnswer('Consulta')).resolves.toBe('Respuesta de shipping');
+    await expect(knowledgeBase.findAnswer('Consulta')).resolves.toEqual(knowledgeRecord('shipping'));
   });
 
   it('finishes an in-flight read with the snapshot captured before publication', async () => {
@@ -239,6 +251,6 @@ describe('SemanticFaqKnowledgeBase', () => {
     prepared.publish();
     releaseQuery?.([1, 0]);
 
-    await expect(pendingAnswer).resolves.toBe('Respuesta de shipping');
+    await expect(pendingAnswer).resolves.toEqual(knowledgeRecord('shipping'));
   });
 });

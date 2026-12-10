@@ -2,6 +2,7 @@ import type { Faq } from '../models/faq.model.js';
 
 export interface FaqRepository {
   listActive(): Promise<readonly Faq[]>;
+  findActiveById(id: string): Promise<Faq | null>;
 }
 
 export interface PreparedFaqIndex {

@@ -20,6 +20,7 @@ function faq(overrides: Partial<Faq> = {}): Faq {
     uploadedAt: '2026-12-09T10:00:00.000Z',
     updatedAt: '2026-12-09T10:00:00.000Z',
     enabled: true,
+    recordVersion: 1,
     ...overrides,
   };
 }
@@ -29,6 +30,8 @@ function setup(stored: Faq | null = null) {
   const publish = vi.fn();
   const repository: FaqAdministrationRepository = {
     listActive: vi.fn(() => Promise.resolve(current?.enabled ? [current] : [])),
+    findActiveById: vi.fn((id: string) =>
+      Promise.resolve(current?.enabled && current.id === id ? current : null)),
     list: vi.fn(() => Promise.resolve(current ? [current] : [])),
     findById: vi.fn(() => Promise.resolve(current)),
     create: vi.fn((created: Faq) => {
@@ -98,15 +101,21 @@ describe('FaqAdministrationService', () => {
     expect(repository.create).not.toHaveBeenCalled();
   });
 
-  it('updates mutable fields while preserving ID and upload date', async () => {
+  it('updates mutable fields, preserves server metadata and increments successive versions', async () => {
     const { service, repository } = setup(faq());
 
-    const updated = await service.update('brandon', 'shipping', { answer: 'Nueva respuesta' });
+    const first = await service.update('brandon', 'shipping', { answer: 'Nueva respuesta' });
+    const second = await service.update('brandon', 'shipping', { enabled: false });
 
-    expect(updated).toEqual(faq({
-      answer: 'Nueva respuesta', updatedAt: '2026-12-09T12:00:00.000Z',
+    expect(first).toEqual(faq({
+      answer: 'Nueva respuesta', updatedAt: '2026-12-09T12:00:00.000Z', recordVersion: 2,
     }));
-    expect(repository.update).toHaveBeenCalledWith(updated);
+    expect(second).toEqual(faq({
+      answer: 'Nueva respuesta', enabled: false,
+      updatedAt: '2026-12-09T12:00:00.000Z', recordVersion: 3,
+    }));
+    expect(repository.update).toHaveBeenNthCalledWith(1, first);
+    expect(repository.update).toHaveBeenNthCalledWith(2, second);
   });
 
   it('returns 404-domain errors when updating or deleting an unknown FAQ', async () => {

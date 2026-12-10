@@ -8,6 +8,7 @@ export const faqSchema = z.object({
   uploadedAt: z.iso.datetime(),
   updatedAt: z.iso.datetime(),
   enabled: z.boolean(),
+  recordVersion: z.number().int().min(1),
 });
 
 export const faqCollectionSchema = z

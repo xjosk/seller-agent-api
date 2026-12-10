@@ -7,8 +7,15 @@ import type {
 } from './faq-repository.js';
 import { FaqIndexPreparationError } from './faq-repository.js';
 
+export interface KnowledgeRecord {
+  readonly recordId: string;
+  readonly value: string;
+  readonly version: number;
+}
+
 export interface KnowledgeBase {
-  findAnswer(question: string): Promise<string | null>;
+  findAnswer(question: string): Promise<KnowledgeRecord | null>;
+  findActiveById(recordId: string): Promise<KnowledgeRecord | null>;
 }
 
 export interface FaqEmbeddingModel {
@@ -20,6 +27,14 @@ interface IndexedQuestion {
   readonly faq: Faq;
   readonly question: string;
   readonly vector: readonly number[];
+}
+
+function toKnowledgeRecord(faq: Faq): KnowledgeRecord {
+  return {
+    recordId: faq.id,
+    value: faq.answer,
+    version: faq.recordVersion,
+  };
 }
 
 export function parseFaqSimilarityThreshold(value: string | undefined): number {
@@ -40,6 +55,7 @@ export class SemanticFaqKnowledgeBase implements KnowledgeBase, FaqIndexCoordina
     private index: readonly IndexedQuestion[],
     private readonly embeddings: FaqEmbeddingModel,
     private readonly threshold: number,
+    private readonly repository: FaqRepository,
   ) {}
 
   static async create(
@@ -60,7 +76,7 @@ export class SemanticFaqKnowledgeBase implements KnowledgeBase, FaqIndexCoordina
       vector: vectors[position] ?? [],
     }));
 
-    return new SemanticFaqKnowledgeBase(index, embeddings, threshold);
+    return new SemanticFaqKnowledgeBase(index, embeddings, threshold, repository);
   }
 
   async prepare(faqs: readonly Faq[]): Promise<PreparedFaqIndex> {
@@ -98,19 +114,19 @@ export class SemanticFaqKnowledgeBase implements KnowledgeBase, FaqIndexCoordina
     }
   }
 
-  async findAnswer(question: string): Promise<string | null> {
+  async findAnswer(question: string): Promise<KnowledgeRecord | null> {
     const index = this.index;
     if (index.length === 0) {
       return null;
     }
 
     const queryVector = await this.embeddings.embedQuery(question.trim());
-    const bestByFaq = new Map<string, { answer: string; score: number }>();
+    const bestByFaq = new Map<string, { record: KnowledgeRecord; score: number }>();
     for (const { faq, vector } of index) {
       const score = cosineSimilarity([[...queryVector]], [[...vector]])[0]?.[0] ?? 0;
       const current = bestByFaq.get(faq.id);
       if (!current || score > current.score) {
-        bestByFaq.set(faq.id, { answer: faq.answer, score });
+        bestByFaq.set(faq.id, { record: toKnowledgeRecord(faq), score });
       }
     }
 
@@ -121,6 +137,11 @@ export class SemanticFaqKnowledgeBase implements KnowledgeBase, FaqIndexCoordina
       return null;
     }
 
-    return best.answer;
+    return best.record;
+  }
+
+  async findActiveById(recordId: string): Promise<KnowledgeRecord | null> {
+    const faq = await this.repository.findActiveById(recordId);
+    return faq ? toKnowledgeRecord(faq) : null;
   }
 }

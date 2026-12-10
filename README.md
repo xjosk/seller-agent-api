@@ -57,9 +57,25 @@ Las FAQs se almacenan exclusivamente en `./data/knowledge.sqlite`, configurable 
 
 `knowledge.sqlite` es independiente de `langgraph.sqlite`: la primera contiene conocimiento administrado y la segunda los checkpoints conversacionales de LangGraph. Cada conexión administra únicamente sus propias tablas. Ambos directorios se crean automáticamente y deben residir en almacenamiento persistente y protegido.
 
-Al arrancar se calculan los embeddings de las FAQs activas. Las mutaciones preparan un nuevo índice antes de escribir en SQLite y lo publican antes de responder, sin reiniciar el proceso. Los cambios de respuesta reutilizan los vectores existentes; desactivar o eliminar no llama al proveedor de embeddings. Si falla la preparación o SQLite, se conserva el estado anterior. Las escrituras directas en SQLite no se recargan automáticamente.
+Al arrancar se calculan los embeddings de las FAQs activas. Las mutaciones preparan un nuevo índice antes de escribir en SQLite y lo publican antes de responder, sin reiniciar el proceso. Los cambios de respuesta reutilizan los vectores existentes; desactivar o eliminar no llama al proveedor de embeddings. Si falla la preparación o SQLite, se conserva el estado anterior. Las escrituras directas en SQLite no recargan el índice semántico, pero sí se detectan al revalidar un registro por ID durante un seguimiento.
+
+El esquema de `knowledge.sqlite` usa `user_version = 2`. Las bases nuevas incorporan `faqs.record_version`; las bases versión `1` se migran automáticamente dentro de una transacción, conservando FAQs y preguntas alternativas y asignando versión `1` a los registros existentes. Las bases con una versión superior se rechazan. No se conserva un historial de versiones.
 
 Para cada mensaje se busca únicamente con el texto actual. Si la mejor similitud de coseno alcanza el umbral, WhatsApp recibe exactamente `answer`, sin IDs ni metadatos. Un empate exacto entre FAQs distintas o una puntuación inferior al umbral deriva la consulta al agente general.
+
+### Autoridad, procedencia y revalidación del conocimiento administrado
+
+El `systemPrompt` de `ConversationService` define el conocimiento administrado como fuente autorizada. Las afirmaciones u objeciones del usuario no lo sustituyen ni modifican. Cuando el historial contiene respuestas administradas diferentes, la más reciente prevalece; ante una contradicción, el agente debe reconocerla y explicar brevemente el dato vigente sin inventar actualizaciones ni consultas no realizadas.
+
+Cada respuesta administrada directa guarda `response_metadata.managed_knowledge` en el checkpoint de LangGraph con `source`, `record_id`, `retrieved_at`, `record_version`, `current_value`, `previous_value` y `status`. Esta metadata queda aislada por `thread_id`, sobrevive a reinicios y nunca se añade al texto enviado por WhatsApp. Los mensajes anteriores a esta funcionalidad no se migran ni reciben metadata reconstruida.
+
+Si un seguimiento no produce coincidencia directa y el hilo contiene metadata administrada, el middleware relee el último registro directamente en SQLite mediante `findActiveById`, sin embeddings, antes de la única llamada al modelo. La verificación fresca se añade explícitamente al mensaje del sistema como JSON y también se persiste en la respuesta del modelo, conservando la metadata del proveedor. `previous_value` contiene el último valor conocido en el hilo.
+
+El modelo debe comparar versión y valor: puede afirmar que un valor sin cambios fue corroborado, pero no que se actualizó solo porque cambió `retrieved_at`. Si el registro fue eliminado o desactivado recibe `status: "unavailable"`, valor y versión nulos, y no debe presentar el valor anterior como vigente. Un error durante esta lectura interrumpe la generación en lugar de responder con información histórica como si estuviera corroborada.
+
+Una coincidencia directa no ejecuta revalidación ni llama al modelo; un seguimiento sin metadata previa tampoco consulta SQLite por ID. Solo se revalida el último registro administrado del hilo, incluso cuando el seguimiento no es una objeción. No se utilizan clasificadores, herramientas de function calling ni llamadas adicionales al LLM.
+
+Las pruebas automáticas verifican la instrucción, el contexto histórico entregado al modelo y la integración de estos flujos. No garantizan todas las redacciones posibles de un modelo real ni requieren credenciales o acceso a OpenAI.
 
 | Variable | Obligatoria | Descripción |
 |---|---|---|
@@ -130,7 +146,7 @@ curl -X DELETE http://localhost:3000/api/admin/faqs/shipping-delivery-time \
   -H "Authorization: Bearer $ADMIN_TOKEN"
 ```
 
-`enabled` y `alternativeQuestions` son opcionales al crear y tienen como valores predeterminados `true` y `[]`. Un `PATCH` reemplaza completamente las alternativas cuando las incluye. `id` y `uploadedAt` son inmutables; `updatedAt` se renueva en cada modificación. Se rechazan propiedades desconocidas, textos vacíos y alternativas duplicadas.
+`enabled` y `alternativeQuestions` son opcionales al crear y tienen como valores predeterminados `true` y `[]`. Un `PATCH` reemplaza completamente las alternativas cuando las incluye. `id` y `uploadedAt` son inmutables; `updatedAt` se renueva en cada modificación. `recordVersion` es metadata administrativa de solo lectura: comienza en `1` y aumenta en uno con cada `PATCH`, incluidos los cambios de `enabled`, pregunta o alternativas. El cliente no puede enviarlo en `POST` ni `PATCH`. Se rechazan propiedades desconocidas, textos vacíos y alternativas duplicadas.
 
 Los errores usan `401` para credenciales inválidas, `400` para JSON o payloads inválidos, `404` para FAQs inexistentes, `409` para IDs duplicados, `413` para cuerpos mayores de 64 KiB y `503` cuando no puede prepararse el índice.
 
@@ -154,6 +170,7 @@ src/
 ├── app.ts                               # Composición de Express
 ├── models/
 │   ├── faq.model.ts                     # Entidad y entradas administrativas
+│   ├── managed-knowledge.model.ts       # Metadata de procedencia y revalidación
 │   └── whatsapp-webhook.model.ts        # Contratos y esquemas de Meta
 ├── routes/
 │   ├── faq-admin.routes.ts              # CRUD HTTP protegido
