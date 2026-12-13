@@ -1,5 +1,3 @@
-import { mkdir } from 'node:fs/promises';
-import { dirname } from 'node:path';
 import { createApp } from './app.js';
 import { AdminAuthService } from './services/admin-auth.service.js';
 import { ConversationService } from './services/conversation.service.js';
@@ -9,7 +7,8 @@ import {
   SemanticFaqKnowledgeBase,
 } from './services/faq-knowledge-base.service.js';
 import { OpenAIFaqEmbeddingModel } from './services/openai-faq-embedding-model.js';
-import { SqliteFaqRepository } from './services/sqlite-faq-repository.js';
+import { createPostgresPool } from './services/postgres-database.js';
+import { PostgresFaqRepository } from './services/postgres-faq-repository.js';
 import { WhatsAppConversationService } from './services/whatsapp-conversation.service.js';
 import { WhatsAppMessageService } from './services/whatsapp-message.service.js';
 
@@ -32,12 +31,9 @@ function serverPort(): number {
 }
 
 const port = serverPort();
-const sqlitePath = process.env['LANGGRAPH_SQLITE_PATH'] ?? './data/langgraph.sqlite';
-await mkdir(dirname(sqlitePath), { recursive: true });
+const databaseUrl = requiredEnvironmentVariable('DATABASE_URL');
 const apiKey = requiredEnvironmentVariable('OPENAI_API_KEY');
-const faqRepository = new SqliteFaqRepository(
-  process.env['FAQ_SQLITE_PATH'] ?? './data/knowledge.sqlite',
-);
+const faqRepository = new PostgresFaqRepository(createPostgresPool(databaseUrl));
 const adminAuthService = new AdminAuthService(process.env['ADMIN_API_KEYS']);
 const knowledgeBase = await SemanticFaqKnowledgeBase.create(
   faqRepository,
@@ -56,7 +52,7 @@ const conversationService = await ConversationService.create(
   {
     apiKey,
     model: requiredEnvironmentVariable('OPENAI_MODEL'),
-    sqlitePath,
+    databaseUrl,
   },
   undefined,
   knowledgeBase,

@@ -47,7 +47,7 @@ beforeEach(() => {
     '/api/admin/faqs',
     createFaqAdminRouter(
       service as unknown as FaqAdministrationService,
-      new AdminAuthService(`brandon=${token}`),
+      new AdminAuthService(`seller=${token}`),
     ),
   );
   app.use((error: unknown, _request: express.Request, response: express.Response, next: express.NextFunction) => {
@@ -95,7 +95,7 @@ describe('FAQ administration CRUD', () => {
       .send({ id: 'shipping', question: 'Pregunta', answer: 'Respuesta' })
       .expect(201, faq);
 
-    expect(service.create).toHaveBeenCalledWith('brandon', {
+    expect(service.create).toHaveBeenCalledWith('seller', {
       id: 'shipping', question: 'Pregunta', answer: 'Respuesta', alternativeQuestions: [], enabled: true,
     });
   });
@@ -103,12 +103,12 @@ describe('FAQ administration CRUD', () => {
   it('updates and deletes a FAQ with the authenticated actor', async () => {
     await request(app).patch('/api/admin/faqs/shipping').set('Authorization', authorization)
       .send({ answer: 'Nueva' }).expect(200, faq);
-    expect(service.update).toHaveBeenCalledWith('brandon', 'shipping', { answer: 'Nueva' });
+    expect(service.update).toHaveBeenCalledWith('seller', 'shipping', { answer: 'Nueva' });
 
     const response = await request(app).delete('/api/admin/faqs/shipping')
       .set('Authorization', authorization).expect(204);
     expect(response.text).toBe('');
-    expect(service.delete).toHaveBeenCalledWith('brandon', 'shipping');
+    expect(service.delete).toHaveBeenCalledWith('seller', 'shipping');
   });
 
   it.each([

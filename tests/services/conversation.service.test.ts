@@ -1,20 +1,30 @@
-import { mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { AIMessage, fakeModel } from 'langchain';
+import { MemorySaver } from '@langchain/langgraph';
+
+const checkpointers = new Map<string, MemorySaver>();
+vi.mock('@langchain/langgraph-checkpoint-postgres', () => ({
+  PostgresSaver: {
+    fromConnString: (databaseUrl: string) => {
+      let checkpointer = checkpointers.get(databaseUrl);
+      if (!checkpointer) {
+        checkpointer = new MemorySaver();
+        checkpointers.set(databaseUrl, checkpointer);
+      }
+      return Object.assign(checkpointer, { setup: () => Promise.resolve() });
+    },
+  },
+}));
 import { ConversationService } from '../../src/services/conversation.service.js';
 import type {
   KnowledgeBase,
   KnowledgeRecord,
 } from '../../src/services/faq-knowledge-base.service.js';
 
-const temporaryDirectories: string[] = [];
-
-async function sqlitePath(): Promise<string> {
-  const directory = await mkdtemp(join(tmpdir(), 'conversation-service-'));
-  temporaryDirectories.push(directory);
-  return join(directory, 'langgraph.sqlite');
+let connectionSequence = 0;
+function databaseUrl(): Promise<string> {
+  connectionSequence += 1;
+  return Promise.resolve(`postgresql://test/conversation-${String(connectionSequence)}`);
 }
 
 function knowledgeRecord(value: string, recordId = 'delivery'): KnowledgeRecord {
@@ -28,19 +38,11 @@ function knowledgeBase(
   return { findAnswer, findActiveById };
 }
 
-afterEach(async () => {
-  await Promise.all(
-    temporaryDirectories.splice(0).map((directory) =>
-      rm(directory, { recursive: true, force: true }),
-    ),
-  );
-});
-
 describe('ConversationService', () => {
-  it('generates a reply with the configured agent and SQLite checkpointer', async () => {
+  it('generates a reply with the configured agent and PostgreSQL checkpointer', async () => {
     const model = fakeModel().respond(new AIMessage('Hola, ¿en qué puedo ayudarte?'));
     const service = await ConversationService.create(
-      { apiKey: 'test-key', model: 'test-model', sqlitePath: await sqlitePath() },
+      { apiKey: 'test-key', model: 'test-model', databaseUrl: await databaseUrl() },
       model,
     );
 
@@ -53,7 +55,7 @@ describe('ConversationService', () => {
   it('instructs the model to prioritize the latest managed knowledge when handling objections', async () => {
     const model = fakeModel().respond(new AIMessage('Respuesta general'));
     const service = await ConversationService.create(
-      { apiKey: 'test-key', model: 'test-model', sqlitePath: await sqlitePath() },
+      { apiKey: 'test-key', model: 'test-model', databaseUrl: await databaseUrl() },
       model,
     );
 
@@ -78,10 +80,36 @@ describe('ConversationService', () => {
     expect(instructions).not.toMatch(/\bFAQs?\b/i);
   });
 
+  it('instructs the model to protect the seller and redirect policy disagreements', async () => {
+    const model = fakeModel().respond(new AIMessage('Respuesta general'));
+    const service = await ConversationService.create(
+      { apiKey: 'test-key', model: 'test-model', databaseUrl: await databaseUrl() },
+      model,
+    );
+
+    await service.generateReply('whatsapp:sender', 'No estoy de acuerdo con esta política');
+
+    const systemMessage = model.calls[0]?.messages.find((message) => message.type === 'system');
+    const content = systemMessage?.content;
+    const instructions =
+      typeof content === 'string'
+        ? content
+        : (content ?? [])
+            .filter((block) => block.type === 'text' && typeof block.text === 'string')
+            .map((block) => block.text)
+            .join('');
+    expect(instructions).toMatch(
+      /Never suggest, encourage, or facilitate actions that could harm the seller in any way.*psychologically or emotionally.*financially.*reputationally.*security or privacy/s,
+    );
+    expect(instructions).toMatch(
+      /disagreement with any policy, criterion, term, or condition.*kindly redirect them to the seller/s,
+    );
+  });
+
   it('rejects responses without usable text', async () => {
     const model = fakeModel().respond(new AIMessage(''));
     const service = await ConversationService.create(
-      { apiKey: 'test-key', model: 'test-model', sqlitePath: await sqlitePath() },
+      { apiKey: 'test-key', model: 'test-model', databaseUrl: await databaseUrl() },
       model,
     );
 
@@ -102,7 +130,7 @@ describe('ConversationService', () => {
           ),
       );
     const service = await ConversationService.create(
-      { apiKey: 'test-key', model: 'test-model', sqlitePath: await sqlitePath() },
+      { apiKey: 'test-key', model: 'test-model', databaseUrl: await databaseUrl() },
       model,
     );
 
@@ -117,7 +145,7 @@ describe('ConversationService', () => {
       .respond(new AIMessage('Respuesta para el primer remitente.'))
       .respond(new AIMessage('Respuesta para el segundo remitente.'));
     const service = await ConversationService.create(
-      { apiKey: 'test-key', model: 'test-model', sqlitePath: await sqlitePath() },
+      { apiKey: 'test-key', model: 'test-model', databaseUrl: await databaseUrl() },
       model,
     );
 
@@ -131,9 +159,9 @@ describe('ConversationService', () => {
     );
   });
 
-  it('restores conversation history from the same SQLite file', async () => {
-    const path = await sqlitePath();
-    const config = { apiKey: 'test-key', model: 'test-model', sqlitePath: path };
+  it('restores conversation history from the same PostgreSQL file', async () => {
+    const path = await databaseUrl();
+    const config = { apiKey: 'test-key', model: 'test-model', databaseUrl: path };
     const firstModel = fakeModel().respond(new AIMessage('Recordaré el código AZ9.'));
     const firstService = await ConversationService.create(config, firstModel);
     await firstService.generateReply('whatsapp:sender', 'El código es AZ9');
@@ -156,7 +184,7 @@ describe('ConversationService', () => {
   it('returns a FAQ answer without calling the conversational model', async () => {
     const model = fakeModel().respond(new AIMessage('Respuesta general'));
     const service = await ConversationService.create(
-      { apiKey: 'test-key', model: 'test-model', sqlitePath: await sqlitePath() },
+      { apiKey: 'test-key', model: 'test-model', databaseUrl: await databaseUrl() },
       model,
       knowledgeBase(() => Promise.resolve(knowledgeRecord('Respuesta exacta de FAQ'))),
     );
@@ -171,32 +199,32 @@ describe('ConversationService', () => {
     const model = fakeModel().respond(new AIMessage('Respuesta general'));
     const findAnswer = vi.fn().mockResolvedValue(knowledgeRecord('Pepito hará la entrega.'));
     const service = await ConversationService.create(
-      { apiKey: 'test-key', model: 'test-model', sqlitePath: await sqlitePath() },
+      { apiKey: 'test-key', model: 'test-model', databaseUrl: await databaseUrl() },
       model,
       knowledgeBase(findAnswer),
     );
 
     await expect(
-      service.generateReply('whatsapp:sender', '¡Pero me habías dicho que Brandon!'),
+      service.generateReply('whatsapp:sender', '¡Pero me habías dicho que seller!'),
     ).resolves.toBe('Pepito hará la entrega.');
-    expect(findAnswer).toHaveBeenCalledExactlyOnceWith('¡Pero me habías dicho que Brandon!');
+    expect(findAnswer).toHaveBeenCalledExactlyOnceWith('¡Pero me habías dicho que seller!');
     expect(model.callCount).toBe(0);
   });
 
   it('persists provenance and the previous value for direct managed answers', async () => {
     const model = fakeModel().respond(new AIMessage('Respuesta general'));
     const findAnswer = vi.fn()
-      .mockResolvedValueOnce(knowledgeRecord('Brandon'))
+      .mockResolvedValueOnce(knowledgeRecord('seller'))
       .mockResolvedValueOnce({ recordId: 'delivery', value: 'Pepito', version: 2 })
       .mockResolvedValueOnce(null);
     const service = await ConversationService.create(
-      { apiKey: 'test-key', model: 'test-model', sqlitePath: await sqlitePath() },
+      { apiKey: 'test-key', model: 'test-model', databaseUrl: await databaseUrl() },
       model,
       knowledgeBase(findAnswer),
       () => new Date('2026-12-09T23:30:00.000Z'),
     );
 
-    await expect(service.generateReply('whatsapp:sender', 'Primera pregunta')).resolves.toBe('Brandon');
+    await expect(service.generateReply('whatsapp:sender', 'Primera pregunta')).resolves.toBe('seller');
     await expect(service.generateReply('whatsapp:sender', 'Segunda pregunta')).resolves.toBe('Pepito');
     await service.generateReply('whatsapp:sender', 'Seguimiento');
 
@@ -210,7 +238,7 @@ describe('ConversationService', () => {
         record_id: 'delivery',
         retrieved_at: '2026-12-09T23:30:00.000Z',
         record_version: 1,
-        current_value: 'Brandon',
+        current_value: 'seller',
         previous_value: null,
         status: 'active',
       },
@@ -220,7 +248,7 @@ describe('ConversationService', () => {
         retrieved_at: '2026-12-09T23:30:00.000Z',
         record_version: 2,
         current_value: 'Pepito',
-        previous_value: 'Brandon',
+        previous_value: 'seller',
         status: 'active',
       },
     ]);
@@ -229,7 +257,7 @@ describe('ConversationService', () => {
   it('preserves the general response when no FAQ matches', async () => {
     const model = fakeModel().respond(new AIMessage('Respuesta general'));
     const service = await ConversationService.create(
-      { apiKey: 'test-key', model: 'test-model', sqlitePath: await sqlitePath() },
+      { apiKey: 'test-key', model: 'test-model', databaseUrl: await databaseUrl() },
       model,
       knowledgeBase(() => Promise.resolve(null)),
     );
@@ -246,11 +274,11 @@ describe('ConversationService', () => {
     );
     const findAnswer = vi
       .fn()
-      .mockResolvedValueOnce(knowledgeRecord('Brandon'))
+      .mockResolvedValueOnce(knowledgeRecord('seller'))
       .mockResolvedValueOnce(knowledgeRecord('Pepito'))
       .mockResolvedValueOnce(null);
     const service = await ConversationService.create(
-      { apiKey: 'test-key', model: 'test-model', sqlitePath: await sqlitePath() },
+      { apiKey: 'test-key', model: 'test-model', databaseUrl: await databaseUrl() },
       model,
       knowledgeBase(findAnswer),
     );
@@ -258,7 +286,7 @@ describe('ConversationService', () => {
     await service.generateReply('whatsapp:sender', '¿Quién hará la entrega de mi equipo?');
     await service.generateReply('whatsapp:sender', '¿Quién me hará la entrega?');
     await expect(
-      service.generateReply('whatsapp:sender', '¡Pero me habías dicho que Brandon!'),
+      service.generateReply('whatsapp:sender', '¡Pero me habías dicho que seller!'),
     ).resolves.toBe('Es correcto. La información más reciente indica que Pepito hará la entrega.');
 
     expect(findAnswer).toHaveBeenCalledTimes(3);
@@ -266,16 +294,16 @@ describe('ConversationService', () => {
     expect(model.calls[0]?.messages).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ type: 'system' }),
-        expect.objectContaining({ content: 'Brandon' }),
+        expect.objectContaining({ content: 'seller' }),
         expect.objectContaining({ content: 'Pepito' }),
-        expect.objectContaining({ content: '¡Pero me habías dicho que Brandon!' }),
+        expect.objectContaining({ content: '¡Pero me habías dicho que seller!' }),
       ]),
     );
   });
 
-  it('persists FAQ answers in SQLite across service restarts', async () => {
-    const path = await sqlitePath();
-    const config = { apiKey: 'test-key', model: 'test-model', sqlitePath: path };
+  it('persists FAQ answers in PostgreSQL across service restarts', async () => {
+    const path = await databaseUrl();
+    const config = { apiKey: 'test-key', model: 'test-model', databaseUrl: path };
     const managedKnowledgeBase = knowledgeBase(() =>
       Promise.resolve(knowledgeRecord('Respuesta persistida de FAQ')));
     const firstService = await ConversationService.create(
@@ -319,8 +347,8 @@ describe('ConversationService', () => {
   });
 
   it('keeps FAQ history isolated between senders', async () => {
-    const path = await sqlitePath();
-    const config = { apiKey: 'test-key', model: 'test-model', sqlitePath: path };
+    const path = await databaseUrl();
+    const config = { apiKey: 'test-key', model: 'test-model', databaseUrl: path };
     const service = await ConversationService.create(config, fakeModel(),
       knowledgeBase(() => Promise.resolve(knowledgeRecord('Respuesta privada de FAQ'))));
     await service.generateReply('whatsapp:first', 'Pregunta frecuente');
@@ -345,7 +373,7 @@ describe('ConversationService', () => {
   it('does not replace embedding errors with a general model response', async () => {
     const model = fakeModel().respond(new AIMessage('Respuesta inventada'));
     const service = await ConversationService.create(
-      { apiKey: 'test-key', model: 'test-model', sqlitePath: await sqlitePath() },
+      { apiKey: 'test-key', model: 'test-model', databaseUrl: await databaseUrl() },
       model,
       knowledgeBase(async () => Promise.reject(new Error('Embedding provider failed'))),
     );
@@ -363,14 +391,14 @@ describe('ConversationService', () => {
       return new AIMessage('Ahora Pepito hará la entrega.');
     });
     const findAnswer = vi.fn()
-      .mockResolvedValueOnce(knowledgeRecord('Brandon'))
+      .mockResolvedValueOnce(knowledgeRecord('seller'))
       .mockResolvedValueOnce(null);
     const findActiveById = vi.fn().mockImplementation(() => {
       events.push('revalidation');
       return Promise.resolve({ recordId: 'delivery', value: 'Pepito', version: 2 });
     });
     const service = await ConversationService.create(
-      { apiKey: 'test-key', model: 'test-model', sqlitePath: await sqlitePath() },
+      { apiKey: 'test-key', model: 'test-model', databaseUrl: await databaseUrl() },
       model,
       knowledgeBase(findAnswer, findActiveById),
       () => new Date('2026-12-09T23:30:00.000Z'),
@@ -378,7 +406,7 @@ describe('ConversationService', () => {
 
     await service.generateReply('whatsapp:sender', '¿Quién hará la entrega?');
     await expect(
-      service.generateReply('whatsapp:sender', '¡Pero me habías dicho que Brandon!'),
+      service.generateReply('whatsapp:sender', '¡Pero me habías dicho que seller!'),
     ).resolves.toBe('Ahora Pepito hará la entrega.');
 
     expect(findActiveById).toHaveBeenCalledExactlyOnceWith('delivery');
@@ -390,19 +418,19 @@ describe('ConversationService', () => {
       retrieved_at: '2026-12-09T23:30:00.000Z',
       record_version: 2,
       current_value: 'Pepito',
-      previous_value: 'Brandon',
+      previous_value: 'seller',
       status: 'active',
     }));
   });
 
   it('revalidates unchanged values without treating a new timestamp as an update', async () => {
-    const model = fakeModel().respond(new AIMessage('Lo acabo de corroborar: Brandon.'));
-    const findActiveById = vi.fn().mockResolvedValue(knowledgeRecord('Brandon'));
+    const model = fakeModel().respond(new AIMessage('Lo acabo de corroborar: seller.'));
+    const findActiveById = vi.fn().mockResolvedValue(knowledgeRecord('seller'));
     const service = await ConversationService.create(
-      { apiKey: 'test-key', model: 'test-model', sqlitePath: await sqlitePath() },
+      { apiKey: 'test-key', model: 'test-model', databaseUrl: await databaseUrl() },
       model,
       knowledgeBase(
-        vi.fn().mockResolvedValueOnce(knowledgeRecord('Brandon')).mockResolvedValueOnce(null),
+        vi.fn().mockResolvedValueOnce(knowledgeRecord('seller')).mockResolvedValueOnce(null),
         findActiveById,
       ),
       () => new Date('2026-12-09T23:30:00.000Z'),
@@ -413,8 +441,8 @@ describe('ConversationService', () => {
 
     const systemMessage = model.calls[0]?.messages.find((message) => message.type === 'system');
     expect(systemMessage?.text).toContain('"record_version":1');
-    expect(systemMessage?.text).toContain('"current_value":"Brandon"');
-    expect(systemMessage?.text).toContain('"previous_value":"Brandon"');
+    expect(systemMessage?.text).toContain('"current_value":"seller"');
+    expect(systemMessage?.text).toContain('"previous_value":"seller"');
     expect(systemMessage?.text).toMatch(/version and value/i);
     expect(systemMessage?.text).toMatch(/do not claim.*updated/i);
   });
@@ -425,17 +453,17 @@ describe('ConversationService', () => {
       const model = fakeModel().respond(new AIMessage('Esa información ya no está disponible.'));
       const findActiveById = vi.fn().mockResolvedValue(null);
       const service = await ConversationService.create(
-        { apiKey: 'test-key', model: 'test-model', sqlitePath: await sqlitePath() },
+        { apiKey: 'test-key', model: 'test-model', databaseUrl: await databaseUrl() },
         model,
         knowledgeBase(
-          vi.fn().mockResolvedValueOnce(knowledgeRecord('Brandon')).mockResolvedValueOnce(null),
+          vi.fn().mockResolvedValueOnce(knowledgeRecord('seller')).mockResolvedValueOnce(null),
           findActiveById,
         ),
         () => new Date('2026-12-09T23:30:00.000Z'),
       );
 
       await service.generateReply('whatsapp:sender', '¿Quién hará la entrega?');
-      await service.generateReply('whatsapp:sender', '¿Sigue siendo Brandon?');
+      await service.generateReply('whatsapp:sender', '¿Sigue siendo seller?');
 
       expect(findActiveById).toHaveBeenCalledExactlyOnceWith('delivery');
       const systemMessage = model.calls[0]?.messages.find((message) => message.type === 'system');
@@ -445,7 +473,7 @@ describe('ConversationService', () => {
         retrieved_at: '2026-12-09T23:30:00.000Z',
         record_version: null,
         current_value: null,
-        previous_value: 'Brandon',
+        previous_value: 'seller',
         status: 'unavailable',
       }));
       expect(systemMessage?.text).toMatch(/unavailable.*do not.*previous value.*current/i);
@@ -456,7 +484,7 @@ describe('ConversationService', () => {
     const model = fakeModel().respond(new AIMessage('Respuesta general'));
     const findActiveById = vi.fn().mockResolvedValue(knowledgeRecord('Pepito'));
     const service = await ConversationService.create(
-      { apiKey: 'test-key', model: 'test-model', sqlitePath: await sqlitePath() },
+      { apiKey: 'test-key', model: 'test-model', databaseUrl: await databaseUrl() },
       model,
       knowledgeBase(() => Promise.resolve(null), findActiveById),
     );
@@ -471,12 +499,12 @@ describe('ConversationService', () => {
     const model = fakeModel();
     const findActiveById = vi.fn();
     const service = await ConversationService.create(
-      { apiKey: 'test-key', model: 'test-model', sqlitePath: await sqlitePath() },
+      { apiKey: 'test-key', model: 'test-model', databaseUrl: await databaseUrl() },
       model,
-      knowledgeBase(() => Promise.resolve(knowledgeRecord('Brandon')), findActiveById),
+      knowledgeBase(() => Promise.resolve(knowledgeRecord('seller')), findActiveById),
     );
 
-    await expect(service.generateReply('whatsapp:sender', 'Pregunta frecuente')).resolves.toBe('Brandon');
+    await expect(service.generateReply('whatsapp:sender', 'Pregunta frecuente')).resolves.toBe('seller');
 
     expect(findActiveById).not.toHaveBeenCalled();
     expect(model.callCount).toBe(0);
@@ -485,17 +513,17 @@ describe('ConversationService', () => {
   it('does not call the model when managed knowledge revalidation fails', async () => {
     const model = fakeModel().respond(new AIMessage('Respuesta inventada'));
     const service = await ConversationService.create(
-      { apiKey: 'test-key', model: 'test-model', sqlitePath: await sqlitePath() },
+      { apiKey: 'test-key', model: 'test-model', databaseUrl: await databaseUrl() },
       model,
       knowledgeBase(
-        vi.fn().mockResolvedValueOnce(knowledgeRecord('Brandon')).mockResolvedValueOnce(null),
-        () => Promise.reject(new Error('SQLite read failed')),
+        vi.fn().mockResolvedValueOnce(knowledgeRecord('seller')).mockResolvedValueOnce(null),
+        () => Promise.reject(new Error('PostgreSQL read failed')),
       ),
     );
 
     await service.generateReply('whatsapp:sender', '¿Quién hará la entrega?');
     await expect(service.generateReply('whatsapp:sender', '¿Estás seguro?')).rejects.toThrow(
-      'SQLite read failed',
+      'PostgreSQL read failed',
     );
     expect(model.callCount).toBe(0);
   });
@@ -508,11 +536,11 @@ describe('ConversationService', () => {
       }))
       .respond(new AIMessage('Respuesta posterior'));
     const service = await ConversationService.create(
-      { apiKey: 'test-key', model: 'test-model', sqlitePath: await sqlitePath() },
+      { apiKey: 'test-key', model: 'test-model', databaseUrl: await databaseUrl() },
       model,
       knowledgeBase(
         vi.fn()
-          .mockResolvedValueOnce(knowledgeRecord('Brandon'))
+          .mockResolvedValueOnce(knowledgeRecord('seller'))
           .mockResolvedValue(null),
         vi.fn().mockResolvedValue({ recordId: 'delivery', value: 'Pepito', version: 2 }),
       ),
@@ -535,19 +563,19 @@ describe('ConversationService', () => {
         retrieved_at: '2026-12-09T23:30:00.000Z',
         record_version: 2,
         current_value: 'Pepito',
-        previous_value: 'Brandon',
+        previous_value: 'seller',
         status: 'active',
       },
     });
   });
 
   it('uses persisted managed metadata for revalidation after a restart', async () => {
-    const path = await sqlitePath();
-    const config = { apiKey: 'test-key', model: 'test-model', sqlitePath: path };
+    const path = await databaseUrl();
+    const config = { apiKey: 'test-key', model: 'test-model', databaseUrl: path };
     const firstService = await ConversationService.create(
       config,
       fakeModel(),
-      knowledgeBase(() => Promise.resolve(knowledgeRecord('Brandon'))),
+      knowledgeBase(() => Promise.resolve(knowledgeRecord('seller'))),
     );
     await firstService.generateReply('whatsapp:sender', '¿Quién hará la entrega?');
 
@@ -566,17 +594,17 @@ describe('ConversationService', () => {
 
     expect(findActiveById).toHaveBeenCalledExactlyOnceWith('delivery');
     const systemMessage = model.calls[0]?.messages.find((message) => message.type === 'system');
-    expect(systemMessage?.text).toContain('"previous_value":"Brandon"');
+    expect(systemMessage?.text).toContain('"previous_value":"seller"');
     expect(systemMessage?.text).toContain('"current_value":"Pepito"');
   });
 
   it('does not revalidate metadata belonging to another thread', async () => {
-    const path = await sqlitePath();
-    const config = { apiKey: 'test-key', model: 'test-model', sqlitePath: path };
+    const path = await databaseUrl();
+    const config = { apiKey: 'test-key', model: 'test-model', databaseUrl: path };
     const service = await ConversationService.create(
       config,
       fakeModel(),
-      knowledgeBase(() => Promise.resolve(knowledgeRecord('Brandon'))),
+      knowledgeBase(() => Promise.resolve(knowledgeRecord('seller'))),
     );
     await service.generateReply('whatsapp:first', '¿Quién hará la entrega?');
 
@@ -599,7 +627,7 @@ describe('ConversationService', () => {
       model = model.respond(new AIMessage(`response-${String(index)}`));
     }
     const service = await ConversationService.create(
-      { apiKey: 'test-key', model: 'test-model', sqlitePath: await sqlitePath() },
+      { apiKey: 'test-key', model: 'test-model', databaseUrl: await databaseUrl() },
       model,
     );
 

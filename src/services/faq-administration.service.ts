@@ -70,9 +70,8 @@ export class FaqAdministrationService {
       updatedAt: timestamp,
       recordVersion: 1,
     };
-    const prepared = await this.prepareCandidate(faq);
-    await this.repository.create(faq);
-    prepared.publish();
+    const prepared = await this.index.prepare(faq, []);
+    await this.repository.create(faq, prepared.embeddings);
     this.record(actor, 'create', faq.id);
     return faq;
   }
@@ -97,9 +96,9 @@ export class FaqAdministrationService {
       updatedAt: this.now().toISOString(),
       recordVersion: current.recordVersion + 1,
     };
-    const prepared = await this.prepareCandidate(faq, current.id);
-    await this.repository.update(faq);
-    prepared.publish();
+    const stored = await this.repository.findQuestionEmbeddings(id);
+    const prepared = await this.index.prepare(faq, stored);
+    await this.repository.update(faq, prepared.embeddings);
     this.record(actor, 'update', id);
     return faq;
   }
@@ -113,9 +112,7 @@ export class FaqAdministrationService {
       throw new FaqNotFoundError(id);
     }
 
-    const prepared = await this.prepareCandidate(undefined, id);
     await this.repository.delete(id);
-    prepared.publish();
     this.record(actor, 'delete', id);
   }
 
@@ -126,18 +123,6 @@ export class FaqAdministrationService {
       () => undefined,
     );
     return result;
-  }
-
-  private async prepareCandidate(
-    changed: Faq | undefined,
-    replacedId?: string,
-  ): ReturnType<FaqIndexCoordinator['prepare']> {
-    const faqs = await this.repository.list();
-    const candidate = faqs.filter((faq) => faq.id !== replacedId);
-    if (changed) {
-      candidate.push(changed);
-    }
-    return this.index.prepare(candidate);
   }
 
   private record(

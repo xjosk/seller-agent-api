@@ -1,6 +1,6 @@
 # SPEC 05 — Metadata de procedencia y revalidación automática del conocimiento
 
-> **Estado:** Aprobado  
+> **Estado:** Implementado  
 > **Fecha:** 2026-12-09  
 > **Objetivo:** Incorporar metadata de procedencia a las respuestas administradas y revalidar automáticamente en SQLite el último registro utilizado cuando una conversación continúa sin una coincidencia directa, permitiendo que el LLM responda objeciones con información corroborada.
 
@@ -236,9 +236,9 @@ No se prevén dependencias ni variables de entorno nuevas.
    - Verificar persistencia tras reiniciar `ConversationService` y aislamiento entre hilos.
 
 4. **Implementar la revalidación automática.**
-   - Cubrir el escenario Brandon → actualización en SQLite → objeción sin coincidencia.
+   - Cubrir el escenario seller → actualización en SQLite → objeción sin coincidencia.
    - Verificar que se consulta el ID correcto antes de la única llamada al modelo.
-   - Comprobar que el modelo recibe `current_value: "Pepito"` y `previous_value: "Brandon"`.
+   - Comprobar que el modelo recibe `current_value: "Pepito"` y `previous_value: "seller"`.
 
 5. **Cubrir variantes y errores.**
    - Valor sin cambios.
@@ -262,7 +262,7 @@ No se prevén dependencias ni variables de entorno nuevas.
 - [ ] La revalidación consulta SQLite directamente por ID y sin embeddings.
 - [ ] Todo seguimiento sin coincidencia directa y con metadata previa ejecuta una nueva lectura antes del modelo.
 - [ ] El LLM recibe explícitamente la metadata fresca y el valor anterior.
-- [ ] En Brandon → Pepito → objeción, la consulta devuelve Pepito y el historial aporta Brandon como valor anterior.
+- [ ] En seller → Pepito → objeción, la consulta devuelve Pepito y el historial aporta seller como valor anterior.
 - [ ] Si no hubo cambios, la instrucción prohíbe afirmar que hubo una actualización.
 - [ ] Si el registro está inactivo o eliminado, el modelo recibe `status: "unavailable"` y no debe reafirmar el valor anterior.
 - [ ] Una coincidencia directa sigue evitando tanto el modelo como la revalidación adicional.

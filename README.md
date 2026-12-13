@@ -1,11 +1,12 @@
-# Brandon Agent
+# seller Agent
 
 Boilerplate para recibir webhooks de **WhatsApp Business Platform (Cloud API)** y enviar respuestas automáticas con Node.js, Express, pnpm y TypeScript estricto.
 
 ## Requisitos
 
-- Node.js 22 o superior.
-- pnpm 12.
+- Node.js 26 LTS o superior.
+- pnpm 12.18.0.
+- PostgreSQL 18 con la extensión pgvector (o Docker Compose).
 - Una aplicación de Meta con WhatsApp configurado para conectar el webhook real.
 
 ## Inicio rápido
@@ -28,16 +29,24 @@ OPENAI_API_KEY=tu-clave-de-openai
 OPENAI_MODEL=el-modelo-de-openai
 OPENAI_EMBEDDING_MODEL=el-modelo-de-embeddings-de-openai
 FAQ_SIMILARITY_THRESHOLD=0.80
-FAQ_SQLITE_PATH=./data/knowledge.sqlite
-ADMIN_API_KEYS=brandon=replace-with-a-base64url-token-of-at-least-32-bytes
-LANGGRAPH_SQLITE_PATH=./data/langgraph.sqlite
+DATABASE_URL=postgresql://postgres:postgres@localhost:5432/seller_agent
+ADMIN_API_KEYS=seller=replace-with-a-base64url-token-of-at-least-32-bytes
 ```
 
-Después ejecuta:
+Después ejecuta las migraciones y la aplicación:
 
 ```bash
+pnpm migrate
 pnpm dev
 ```
+
+Para levantar PostgreSQL 18 con pgvector y la API juntos:
+
+```bash
+docker compose -f docker-compose.dev.yaml up --build
+```
+
+El entrypoint ejecuta automáticamente las migraciones pendientes antes de iniciar Node. PostgreSQL conserva sus datos en el volumen `postgres_data`.
 
 Comprueba el servidor:
 
@@ -53,13 +62,11 @@ Respuesta:
 
 ## Base de conocimiento FAQ
 
-Las FAQs se almacenan exclusivamente en `./data/knowledge.sqlite`, configurable mediante `FAQ_SQLITE_PATH`. La base empieza vacía, crea su esquema durante el arranque y solo se modifica mediante el CRUD administrativo. Las preguntas alternativas conservan su orden y se eliminan en cascada junto con su FAQ.
+Las FAQs, preguntas alternativas y embeddings se almacenan en PostgreSQL, configurado mediante `DATABASE_URL`. La misma base contiene los checkpoints de LangGraph, pero sus tablas son administradas exclusivamente por `PostgresSaver`. PostgreSQL comienza vacío: no se importan datos ni historiales desde los archivos SQLite anteriores, que se conservan fuera de uso.
 
-`knowledge.sqlite` es independiente de `langgraph.sqlite`: la primera contiene conocimiento administrado y la segunda los checkpoints conversacionales de LangGraph. Cada conexión administra únicamente sus propias tablas. Ambos directorios se crean automáticamente y deben residir en almacenamiento persistente y protegido.
+Las migraciones SQL versionadas de `migrations/` habilitan pgvector y crean `faqs` y `faq_questions`. La pregunta principal usa posición `0` y las alternativas conservan su orden desde `1`. Eliminar una FAQ elimina sus preguntas y vectores en cascada.
 
-Al arrancar se calculan los embeddings de las FAQs activas. Las mutaciones preparan un nuevo índice antes de escribir en SQLite y lo publican antes de responder, sin reiniciar el proceso. Los cambios de respuesta reutilizan los vectores existentes; desactivar o eliminar no llama al proveedor de embeddings. Si falla la preparación o SQLite, se conserva el estado anterior. Las escrituras directas en SQLite no recargan el índice semántico, pero sí se detectan al revalidar un registro por ID durante un seguimiento.
-
-El esquema de `knowledge.sqlite` usa `user_version = 2`. Las bases nuevas incorporan `faqs.record_version`; las bases versión `1` se migran automáticamente dentro de una transacción, conservando FAQs y preguntas alternativas y asignando versión `1` a los registros existentes. Las bases con una versión superior se rechazan. No se conserva un historial de versiones.
+No se calculan embeddings al arrancar ni se mantiene un índice vectorial en memoria. La búsqueda calcula `1 - (embedding <=> consulta)` dentro de PostgreSQL, toma la mejor pregunta por FAQ y compara las dos mejores FAQs para conservar la detección de empates. Las mutaciones generan únicamente los vectores de preguntas nuevas o modificadas y confirman datos y vectores en una sola transacción. Los cambios exclusivos de respuesta o disponibilidad reutilizan los vectores persistidos. Un fallo del proveedor o de PostgreSQL impide la mutación parcial.
 
 Para cada mensaje se busca únicamente con el texto actual. Si la mejor similitud de coseno alcanza el umbral, WhatsApp recibe exactamente `answer`, sin IDs ni metadatos. Un empate exacto entre FAQs distintas o una puntuación inferior al umbral deriva la consulta al agente general.
 
@@ -69,11 +76,11 @@ El `systemPrompt` de `ConversationService` define el conocimiento administrado c
 
 Cada respuesta administrada directa guarda `response_metadata.managed_knowledge` en el checkpoint de LangGraph con `source`, `record_id`, `retrieved_at`, `record_version`, `current_value`, `previous_value` y `status`. Esta metadata queda aislada por `thread_id`, sobrevive a reinicios y nunca se añade al texto enviado por WhatsApp. Los mensajes anteriores a esta funcionalidad no se migran ni reciben metadata reconstruida.
 
-Si un seguimiento no produce coincidencia directa y el hilo contiene metadata administrada, el middleware relee el último registro directamente en SQLite mediante `findActiveById`, sin embeddings, antes de la única llamada al modelo. La verificación fresca se añade explícitamente al mensaje del sistema como JSON y también se persiste en la respuesta del modelo, conservando la metadata del proveedor. `previous_value` contiene el último valor conocido en el hilo.
+Si un seguimiento no produce coincidencia directa y el hilo contiene metadata administrada, el middleware relee el último registro directamente en PostgreSQL mediante `findActiveById`, sin embeddings, antes de la única llamada al modelo. La verificación fresca se añade explícitamente al mensaje del sistema como JSON y también se persiste en la respuesta del modelo, conservando la metadata del proveedor. `previous_value` contiene el último valor conocido en el hilo.
 
 El modelo debe comparar versión y valor: puede afirmar que un valor sin cambios fue corroborado, pero no que se actualizó solo porque cambió `retrieved_at`. Si el registro fue eliminado o desactivado recibe `status: "unavailable"`, valor y versión nulos, y no debe presentar el valor anterior como vigente. Un error durante esta lectura interrumpe la generación en lugar de responder con información histórica como si estuviera corroborada.
 
-Una coincidencia directa no ejecuta revalidación ni llama al modelo; un seguimiento sin metadata previa tampoco consulta SQLite por ID. Solo se revalida el último registro administrado del hilo, incluso cuando el seguimiento no es una objeción. No se utilizan clasificadores, herramientas de function calling ni llamadas adicionales al LLM.
+Una coincidencia directa no ejecuta revalidación ni llama al modelo; un seguimiento sin metadata previa tampoco consulta PostgreSQL por ID. Solo se revalida el último registro administrado del hilo, incluso cuando el seguimiento no es una objeción. No se utilizan clasificadores, herramientas de function calling ni llamadas adicionales al LLM.
 
 Las pruebas automáticas verifican la instrucción, el contexto histórico entregado al modelo y la integración de estos flujos. No garantizan todas las redacciones posibles de un modelo real ni requieren credenciales o acceso a OpenAI.
 
@@ -81,9 +88,8 @@ Las pruebas automáticas verifican la instrucción, el contexto histórico entre
 |---|---|---|
 | `OPENAI_EMBEDDING_MODEL` | Sí | Modelo de OpenAI para embeddings de FAQs y consultas |
 | `FAQ_SIMILARITY_THRESHOLD` | No | Umbral entre `0` y `1`; valor inicial `0.80` |
-| `FAQ_SQLITE_PATH` | No | Base de conocimiento; valor inicial `./data/knowledge.sqlite` |
+| `DATABASE_URL` | Sí | Conexión PostgreSQL compartida por FAQs y checkpoints |
 | `ADMIN_API_KEYS` | Sí | Actores y tokens independientes, separados por comas |
-| `LANGGRAPH_SQLITE_PATH` | No | Checkpoints; valor inicial `./data/langgraph.sqlite` |
 
 ### Actores y API keys
 
@@ -96,7 +102,7 @@ node -e "console.log(require('node:crypto').randomBytes(32).toString('base64url'
 Configura pares `actor=token`, separados por comas:
 
 ```dotenv
-ADMIN_API_KEYS=brandon=<token-generado>,operaciones=<otro-token-generado>
+ADMIN_API_KEYS=seller=<token-generado>,operaciones=<otro-token-generado>
 ```
 
 Los identificadores admiten minúsculas, números, puntos, guiones y guiones bajos. No se permiten actores duplicados, tokens duplicados ni secretos de menos de 32 bytes. Una configuración ausente o inválida impide el arranque. Para revocar un actor, elimina o sustituye su entrada y reinicia el proceso.
@@ -179,10 +185,10 @@ src/
     ├── admin-auth.service.ts            # Actores y autorización Bearer agnóstica
     ├── conversation.service.ts          # Agente, middleware FAQ y memoria LangGraph
     ├── faq-administration.service.ts    # Mutaciones, auditoría y coordinación
-    ├── faq-knowledge-base.service.ts    # Snapshots y búsqueda semántica
-    ├── faq-repository.ts                # Puertos de persistencia e índice
-    ├── sqlite-database.ts               # Apertura y esquema SQLite
-    ├── sqlite-faq-repository.ts         # Persistencia transaccional de FAQs
+    ├── faq-knowledge-base.service.ts    # Búsqueda semántica y preparación de vectores
+    ├── faq-repository.ts                # Puertos de persistencia y embeddings
+    ├── postgres-database.ts             # Pool, transacciones y migraciones
+    ├── postgres-faq-repository.ts       # Persistencia transaccional y pgvector
     ├── openai-faq-embedding-model.ts    # Adaptador de OpenAI Embeddings
     ├── whatsapp-conversation.service.ts # Adaptador y cola por remitente
     ├── whatsapp-message.service.ts      # Envío de respuestas por Cloud API
@@ -218,8 +224,10 @@ El flujo TDD seguido fue: escribir pruebas, comprobar su fallo (`Red`), implemen
 
 El servicio responde primero desde la base de conocimiento FAQ cuando encuentra una coincidencia fiable y, en caso contrario, genera respuestas con OpenAI mediante LangChain y LangGraph. Cada remitente tiene un hilo independiente (`whatsapp:${from_user_id ?? from}`), y los turnos simultáneos del mismo remitente se procesan en orden. Los mensajes que no contienen texto reciben una respuesta fija sin llamar a OpenAI.
 
-El historial se conserva en SQLite y sobrevive a los reinicios del proceso. `LANGGRAPH_SQLITE_PATH` define su ubicación; el valor predeterminado es `./data/langgraph.sqlite`, resuelto desde el directorio de trabajo del proceso. El directorio y las tablas se crean durante el arranque. Solo los últimos 20 mensajes se envían al modelo, sin contar la instrucción del sistema.
+El historial se conserva mediante `PostgresSaver` y sobrevive a los reinicios del proceso. `DATABASE_URL` define la conexión y `PostgresSaver.setup()` crea sus tablas durante el arranque. Solo los últimos 20 mensajes se envían al modelo, sin contar la instrucción del sistema.
 
-Esta memoria está limitada a una única instancia de la aplicación: varias réplicas no comparten ni coordinan el archivo SQLite. El directorio `data/` está excluido de Git y debe residir en almacenamiento persistente y protegido.
+Los hilos permanecen aislados por `thread_id`. Varias instancias pueden compartir PostgreSQL, aunque la serialización de mutaciones administrativas continúa limitada a cada proceso. Los archivos SQLite previos no se importan ni se eliminan.
+
+Las pruebas reales del repositorio se habilitan con `TEST_DATABASE_URL`, que debe apuntar a una base PostgreSQL desechable con pgvector; sin esa variable se omiten únicamente esos casos de integración.
 
 Los webhooks duplicados todavía pueden producir respuestas duplicadas y turnos repetidos en el historial, porque la deduplicación por `messages[].id` no está implementada. Los estados `sent`, `delivered`, `read`, etc. se reconocen con HTTP 200 sin ejecutar lógica conversacional.
