@@ -1,0 +1,135 @@
+import request from 'supertest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createApp } from '../src/app.js';
+import type { Auth } from '../src/auth.js';
+
+function authHandler(handle: (request: Request) => Promise<Response>) {
+  const handler = vi.fn(handle);
+  return { auth: { handler } as unknown as Auth, handler };
+}
+
+const whatsApp = { verifyToken: 'verify-token', appSecret: 'app-secret' };
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
+
+describe('CORS', () => {
+  it('handles an allowed preflight before Better Auth with credentials, methods and headers', async () => {
+    const { auth, handler } = authHandler(() => Promise.resolve(Response.json({ ok: true })));
+    const app = createApp({
+      whatsApp,
+      auth,
+      cors: { allowedOrigins: ['https://admin.example.com'] },
+    });
+
+    const response = await request(app)
+      .options('/api/auth/sign-in/email')
+      .set('Origin', 'https://admin.example.com')
+      .set('Access-Control-Request-Method', 'POST')
+      .set('Access-Control-Request-Headers', 'Content-Type, Accept')
+      .expect(204);
+
+    expect(response.headers['access-control-allow-origin']).toBe('https://admin.example.com');
+    expect(response.headers['access-control-allow-credentials']).toBe('true');
+    expect(response.headers['access-control-allow-methods']).toBe('GET,POST,PATCH,DELETE,OPTIONS');
+    expect(response.headers['access-control-allow-headers']).toBe('Content-Type,Accept');
+    expect(handler).not.toHaveBeenCalled();
+  });
+
+  it('allows credentials for an allowed origin without exposing set-auth-token', async () => {
+    const { auth } = authHandler(() => Promise.resolve(new Response(null, {
+      status: 200,
+      headers: { 'set-auth-token': 'secret-session-token' },
+    })));
+    const app = createApp({
+      whatsApp,
+      auth,
+      cors: { allowedOrigins: ['https://admin.example.com'] },
+    });
+
+    const response = await request(app)
+      .get('/api/auth/ok')
+      .set('Origin', 'https://admin.example.com')
+      .expect(200);
+
+    expect(response.headers['access-control-allow-origin']).toBe('https://admin.example.com');
+    expect(response.headers['access-control-allow-origin']).not.toBe('*');
+    expect(response.headers['access-control-allow-credentials']).toBe('true');
+    expect(response.headers['access-control-expose-headers']).toBeUndefined();
+    expect(response.headers['set-auth-token']).toBe('secret-session-token');
+  });
+
+  it('does not allow a rejected origin', async () => {
+    const app = createApp({
+      whatsApp,
+      cors: { allowedOrigins: ['https://admin.example.com'] },
+    });
+
+    const response = await request(app)
+      .get('/health')
+      .set('Origin', 'https://rejected.example.com')
+      .expect(200, { status: 'ok' });
+
+    expect(response.headers['access-control-allow-origin']).toBeUndefined();
+  });
+
+  it('does not treat a wildcard configuration as an allowed origin', async () => {
+    const app = createApp({ whatsApp, cors: { allowedOrigins: ['*'] } });
+
+    const response = await request(app)
+      .get('/health')
+      .set('Origin', '*')
+      .expect(200);
+
+    expect(response.headers['access-control-allow-origin']).toBeUndefined();
+  });
+
+  it('parses CORS_ALLOWED_ORIGINS as a comma-separated allowlist', async () => {
+    vi.stubEnv(
+      'CORS_ALLOWED_ORIGINS',
+      'https://one.example.com, https://two.example.com',
+    );
+    const app = createApp({ whatsApp });
+
+    await request(app)
+      .get('/health')
+      .set('Origin', 'https://two.example.com')
+      .expect('access-control-allow-origin', 'https://two.example.com')
+      .expect(200);
+  });
+});
+
+describe('Better Auth HTTP handler', () => {
+  it('mounts the catch-all handler under /api/auth', async () => {
+    const { auth, handler } = authHandler((request) => Promise.resolve(Response.json({
+      path: new URL(request.url).pathname,
+    })));
+    const app = createApp({ whatsApp, auth });
+
+    await request(app).get('/api/auth/ok').expect(200, { path: '/api/auth/ok' });
+    await request(app).get('/api/auth/not-a-real-route').expect(200, {
+      path: '/api/auth/not-a-real-route',
+    });
+    expect(handler).toHaveBeenCalledTimes(2);
+  });
+
+  it('passes an unconsumed JSON request body to Better Auth', async () => {
+    const { auth } = authHandler(async (request) => Response.json(await request.json()));
+    const app = createApp({ whatsApp, auth });
+
+    await request(app)
+      .post('/api/auth/sign-in/email')
+      .send({ email: 'admin@example.com', password: 'secret-password' })
+      .expect(200, { email: 'admin@example.com', password: 'secret-password' });
+  });
+
+  it('leaves unrelated routes public and preserves the application 404', async () => {
+    const { auth, handler } = authHandler(() => Promise.resolve(new Response(null, { status: 404 })));
+    const app = createApp({ whatsApp, auth });
+
+    await request(app).get('/health').expect(200, { status: 'ok' });
+    await request(app).get('/not-found').expect(404, { error: 'Not found' });
+    expect(handler).not.toHaveBeenCalled();
+  });
+});

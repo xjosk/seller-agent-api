@@ -6,7 +6,7 @@ Boilerplate para recibir webhooks de **WhatsApp Business Platform (Cloud API)** 
 
 - Node.js 26 LTS o superior.
 - pnpm 12.18.0.
-- PostgreSQL 18 con la extensión pgvector (o Docker Compose).
+- PostgreSQL 18 con la extensión pgvector.
 - Una aplicación de Meta con WhatsApp configurado para conectar el webhook real.
 
 ## Inicio rápido
@@ -30,7 +30,10 @@ OPENAI_MODEL=el-modelo-de-openai
 OPENAI_EMBEDDING_MODEL=el-modelo-de-embeddings-de-openai
 FAQ_SIMILARITY_THRESHOLD=0.80
 DATABASE_URL=postgresql://postgres:postgres@localhost:5432/seller_agent
-ADMIN_API_KEYS=seller=replace-with-a-base64url-token-of-at-least-32-bytes
+BETTER_AUTH_SECRET=replace-with-a-long-random-secret
+BETTER_AUTH_URL=http://localhost:3000
+BETTER_AUTH_TRUSTED_ORIGINS=
+CORS_ALLOWED_ORIGINS=
 ```
 
 Después ejecuta las migraciones y la aplicación:
@@ -39,14 +42,6 @@ Después ejecuta las migraciones y la aplicación:
 pnpm migrate
 pnpm dev
 ```
-
-Para levantar PostgreSQL 18 con pgvector y la API juntos:
-
-```bash
-docker compose -f docker-compose.dev.yaml up --build
-```
-
-El entrypoint ejecuta automáticamente las migraciones pendientes antes de iniciar Node. PostgreSQL conserva sus datos en el volumen `postgres_data`.
 
 Comprueba el servidor:
 
@@ -64,7 +59,7 @@ Respuesta:
 
 Las FAQs, preguntas alternativas y embeddings se almacenan en PostgreSQL, configurado mediante `DATABASE_URL`. La misma base contiene los checkpoints de LangGraph, pero sus tablas son administradas exclusivamente por `PostgresSaver`. PostgreSQL comienza vacío: no se importan datos ni historiales desde los archivos SQLite anteriores, que se conservan fuera de uso.
 
-Las migraciones SQL versionadas de `migrations/` habilitan pgvector y crean `faqs` y `faq_questions`. La pregunta principal usa posición `0` y las alternativas conservan su orden desde `1`. Eliminar una FAQ elimina sus preguntas y vectores en cascada.
+Las migraciones SQL versionadas de `migrations/` habilitan pgvector y crean `faqs`, `faq_questions` y el esquema de Better Auth. La pregunta principal usa posición `0` y las alternativas conservan su orden desde `1`. Eliminar una FAQ elimina sus preguntas y vectores en cascada.
 
 No se calculan embeddings al arrancar ni se mantiene un índice vectorial en memoria. La búsqueda calcula `1 - (embedding <=> consulta)` dentro de PostgreSQL, toma la mejor pregunta por FAQ y compara las dos mejores FAQs para conservar la detección de empates. Las mutaciones generan únicamente los vectores de preguntas nuevas o modificadas y confirman datos y vectores en una sola transacción. Los cambios exclusivos de respuesta o disponibilidad reutilizan los vectores persistidos. Un fallo del proveedor o de PostgreSQL impide la mutación parcial.
 
@@ -88,26 +83,71 @@ Las pruebas automáticas verifican la instrucción, el contexto histórico entre
 |---|---|---|
 | `OPENAI_EMBEDDING_MODEL` | Sí | Modelo de OpenAI para embeddings de FAQs y consultas |
 | `FAQ_SIMILARITY_THRESHOLD` | No | Umbral entre `0` y `1`; valor inicial `0.80` |
-| `DATABASE_URL` | Sí | Conexión PostgreSQL compartida por FAQs y checkpoints |
-| `ADMIN_API_KEYS` | Sí | Actores y tokens independientes, separados por comas |
+| `DATABASE_URL` | Sí | Conexión PostgreSQL compartida por FAQs, autenticación y checkpoints |
+| `BETTER_AUTH_SECRET` | Sí | Secreto aleatorio de alta entropía, específico por entorno |
+| `BETTER_AUTH_URL` | Sí | URL pública base de esta API, sin añadir `/api/auth` |
+| `BETTER_AUTH_TRUSTED_ORIGINS` | No | Orígenes web adicionales separados por comas |
+| `CORS_ALLOWED_ORIGINS` | No | Allowlist CORS de orígenes exactos separados por comas; vacía deniega todos los orígenes |
 
-### Actores y API keys
+### Cuentas y sesiones administrativas
 
-Genera un token aleatorio de 32 bytes en Base64URL para cada actor:
+Better Auth comparte el `pg.Pool` y la base PostgreSQL de las FAQs. Sus tablas se crean en `public` mediante `migrations/002_better_auth.sql`; `pnpm migrate` las aplica como cualquier otra migración. No ejecutes `auth migrate` durante el arranque.
+
+Genera un secreto aleatorio independiente para cada entorno:
 
 ```bash
 node -e "console.log(require('node:crypto').randomBytes(32).toString('base64url'))"
 ```
 
-Configura pares `actor=token`, separados por comas:
+Configúralo como `BETTER_AUTH_SECRET`. `BETTER_AUTH_URL` debe ser la URL pública base de la API, por ejemplo `https://api.example.com`, sin añadir `/api/auth`. En producción utiliza HTTPS. Si un cliente web se origina en otro dominio, añade su origen a `BETTER_AUTH_TRUSTED_ORIGINS`.
 
-```dotenv
-ADMIN_API_KEYS=seller=<token-generado>,operaciones=<otro-token-generado>
+El registro público está deshabilitado y una instalación nueva no tiene administradores. Después de migrar, crea el primero manualmente; la contraseña se solicita de forma interactiva y no queda en el historial del shell:
+
+```bash
+pnpm auth create-admin \
+  --config src/auth.config.ts \
+  --email admin@example.com \
+  --name "Administrador"
 ```
 
-Los identificadores admiten minúsculas, números, puntos, guiones y guiones bajos. No se permiten actores duplicados, tokens duplicados ni secretos de menos de 32 bytes. Una configuración ausente o inválida impide el arranque. Para revocar un actor, elimina o sustituye su entrada y reinicia el proceso.
+No se crean administradores automáticamente al arrancar. Los administradores posteriores se gestionan mediante los endpoints del plugin Admin de Better Auth con una sesión administrativa.
 
-Todos los endpoints administrativos exigen `Authorization: Bearer <token>`. Usa HTTPS en despliegue, no envíes tokens en query strings y no los incluyas en logs. Todos los actores tienen los mismos permisos; no existen roles, cuentas, sesiones ni JWT.
+#### CORS para clientes web
+
+Configura `CORS_ALLOWED_ORIGINS` con los orígenes exactos permitidos, separados por comas, por ejemplo `https://admin.example.com,https://ops.example.com`. No se admiten comodines ni se responde con `*`; una variable vacía deniega el acceso CORS a todos los orígenes. Las peticiones sin encabezado `Origin`, como los webhooks de Meta, no se ven afectadas.
+
+El middleware se ejecuta antes de Better Auth y de las rutas administrativas, incluidos los preflights `OPTIONS`. Admite credenciales, los métodos `GET`, `POST`, `PATCH`, `DELETE` y `OPTIONS`, y los encabezados de petición `Content-Type` y `Accept`. El encabezado `set-auth-token` no se expone a JavaScript mediante `Access-Control-Expose-Headers`.
+
+#### Cookie de sesión
+
+Inicia sesión y conserva las cookies en un almacén seguro:
+
+```bash
+curl -c cookies.txt -X POST http://localhost:3000/api/auth/sign-in/email \
+  -H 'Content-Type: application/json' \
+  -d '{"email":"admin@example.com","password":"tu-password"}'
+
+curl -b cookies.txt http://localhost:3000/api/admin/faqs
+
+curl -b cookies.txt -c cookies.txt -X POST http://localhost:3000/api/auth/sign-out
+```
+
+La sesión actual puede consultarse con `GET /api/auth/get-session` y la disponibilidad del handler con `GET /api/auth/ok`.
+
+#### Token Bearer de sesión
+
+La respuesta de inicio de sesión devuelve el token revocable en el encabezado `set-auth-token`. Consérvalo como un secreto, sin registrarlo ni incluirlo en URLs:
+
+```bash
+curl -i -X POST http://localhost:3000/api/auth/sign-in/email \
+  -H 'Content-Type: application/json' \
+  -d '{"email":"admin@example.com","password":"tu-password"}'
+
+curl http://localhost:3000/api/admin/faqs \
+  -H "Authorization: Bearer $ADMIN_SESSION_TOKEN"
+```
+
+Todas las rutas `/api/admin/faqs` exigen una sesión válida y rol `admin`, tanto con cookie como con Bearer. Una sesión ausente, inválida, expirada o revocada recibe `401`; una sesión válida sin rol administrativo recibe `403`. Las mutaciones registran el email autenticado como actor de auditoría. Todos los administradores tienen los mismos permisos sobre FAQs. Los antiguos tokens de API estáticos ya no se aceptan.
 
 ### CRUD administrativo
 
@@ -119,11 +159,11 @@ Todos los endpoints administrativos exigen `Authorization: Bearer <token>`. Usa 
 | `PATCH` | `/api/admin/faqs/:id` | Modifica campos permitidos |
 | `DELETE` | `/api/admin/faqs/:id` | Elimina definitivamente una FAQ |
 
-Ejemplos, sustituyendo `$ADMIN_TOKEN` por el secreto del actor:
+Ejemplos, sustituyendo `$ADMIN_SESSION_TOKEN` por el token de sesión obtenido al iniciar sesión:
 
 ```bash
 curl -X POST http://localhost:3000/api/admin/faqs \
-  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Authorization: Bearer $ADMIN_SESSION_TOKEN" \
   -H 'Content-Type: application/json' \
   -d '{
     "id": "shipping-delivery-time",
@@ -133,28 +173,28 @@ curl -X POST http://localhost:3000/api/admin/faqs \
   }'
 
 curl http://localhost:3000/api/admin/faqs \
-  -H "Authorization: Bearer $ADMIN_TOKEN"
+  -H "Authorization: Bearer $ADMIN_SESSION_TOKEN"
 
 curl http://localhost:3000/api/admin/faqs/shipping-delivery-time \
-  -H "Authorization: Bearer $ADMIN_TOKEN"
+  -H "Authorization: Bearer $ADMIN_SESSION_TOKEN"
 
 curl -X PATCH http://localhost:3000/api/admin/faqs/shipping-delivery-time \
-  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Authorization: Bearer $ADMIN_SESSION_TOKEN" \
   -H 'Content-Type: application/json' \
   -d '{"answer":"Los pedidos llegan entre 2 y 4 días hábiles."}'
 
 curl -X PATCH http://localhost:3000/api/admin/faqs/shipping-delivery-time \
-  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Authorization: Bearer $ADMIN_SESSION_TOKEN" \
   -H 'Content-Type: application/json' \
   -d '{"enabled":false}'
 
 curl -X DELETE http://localhost:3000/api/admin/faqs/shipping-delivery-time \
-  -H "Authorization: Bearer $ADMIN_TOKEN"
+  -H "Authorization: Bearer $ADMIN_SESSION_TOKEN"
 ```
 
 `enabled` y `alternativeQuestions` son opcionales al crear y tienen como valores predeterminados `true` y `[]`. Un `PATCH` reemplaza completamente las alternativas cuando las incluye. `id` y `uploadedAt` son inmutables; `updatedAt` se renueva en cada modificación. `recordVersion` es metadata administrativa de solo lectura: comienza en `1` y aumenta en uno con cada `PATCH`, incluidos los cambios de `enabled`, pregunta o alternativas. El cliente no puede enviarlo en `POST` ni `PATCH`. Se rechazan propiedades desconocidas, textos vacíos y alternativas duplicadas.
 
-Los errores usan `401` para credenciales inválidas, `400` para JSON o payloads inválidos, `404` para FAQs inexistentes, `409` para IDs duplicados, `413` para cuerpos mayores de 64 KiB y `503` cuando no puede prepararse el índice.
+Los errores usan `401` para sesiones ausentes o inválidas, `403` para usuarios autenticados sin rol `admin`, `400` para JSON o payloads inválidos, `404` para FAQs inexistentes, `409` para IDs duplicados, `413` para cuerpos mayores de 64 KiB y `503` cuando no puede prepararse el índice.
 
 ## Endpoints
 
@@ -172,8 +212,10 @@ La guía completa, incluidos los ejemplos cURL y la configuración en Meta, est�
 
 ```text
 src/
-├── main.ts                              # Arranque y variables de entorno
-├── app.ts                               # Composición de Express
+├── main.ts                              # Arranque, pool compartido y variables de entorno
+├── auth.ts                              # Configuración Better Auth reutilizable
+├── auth.config.ts                       # Entrada del CLI de Better Auth
+├── app.ts                               # Composición de Express y handler /api/auth
 ├── models/
 │   ├── faq.model.ts                     # Entidad y entradas administrativas
 │   ├── managed-knowledge.model.ts       # Metadata de procedencia y revalidación
@@ -182,7 +224,7 @@ src/
 │   ├── faq-admin.routes.ts              # CRUD HTTP protegido
 │   └── whatsapp-webhook.routes.ts       # GET de verificación y POST firmado
 └── services/
-    ├── admin-auth.service.ts            # Actores y autorización Bearer agnóstica
+    ├── admin-auth.service.ts            # Resolución de sesión y rol admin
     ├── conversation.service.ts          # Agente, middleware FAQ y memoria LangGraph
     ├── faq-administration.service.ts    # Mutaciones, auditoría y coordinación
     ├── faq-knowledge-base.service.ts    # Búsqueda semántica y preparación de vectores

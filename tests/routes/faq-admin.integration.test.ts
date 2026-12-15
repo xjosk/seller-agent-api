@@ -1,5 +1,4 @@
 import express from 'express';
-import { createHash } from 'node:crypto';
 import request from 'supertest';
 import { describe, expect, it, vi } from 'vitest';
 import { createFaqAdminRouter } from '../../src/routes/faq-admin.routes.js';
@@ -13,8 +12,11 @@ import type {
   StoredQuestionEmbedding,
 } from '../../src/services/faq-repository.js';
 
-const token = createHash('sha256').update('integration').digest('base64url');
-const authorization = `Bearer ${token}`;
+const authentication = {
+  authenticate: () => Promise.resolve({
+    status: 'authenticated', actor: 'admin@example.com',
+  }),
+} as unknown as AdminAuthService;
 
 class MemoryRepository implements FaqAdministrationRepository {
   private readonly faqs = new Map<string, Faq>();
@@ -62,26 +64,23 @@ describe('FAQ administration integration', () => {
     });
     const administration = new FaqAdministrationService(repository, knowledgeBase);
     const app = express();
-    app.use('/api/admin/faqs', createFaqAdminRouter(administration,
-      new AdminAuthService(`seller=${token}`)));
+    app.use('/api/admin/faqs', createFaqAdminRouter(administration, authentication));
 
-    await request(app).post('/api/admin/faqs').set('Authorization', authorization)
+    await request(app).post('/api/admin/faqs')
       .send({ id: 'shipping', question: '¿Cuándo llega?', answer: 'En tres días.' }).expect(201);
     await expect(knowledgeBase.findAnswer('Consulta de entrega')).resolves.toEqual({
       recordId: 'shipping', value: 'En tres días.', version: 1,
     });
-    await request(app).patch('/api/admin/faqs/shipping').set('Authorization', authorization)
-      .send({ answer: '  Respuesta literal.  ' }).expect(200);
+    await request(app).patch('/api/admin/faqs/shipping')      .send({ answer: '  Respuesta literal.  ' }).expect(200);
     await expect(knowledgeBase.findAnswer('Consulta de entrega')).resolves.toEqual({
       recordId: 'shipping', value: '  Respuesta literal.  ', version: 2,
     });
     expect(embedDocuments).toHaveBeenCalledTimes(1);
 
     embedDocuments.mockClear();
-    await request(app).patch('/api/admin/faqs/shipping').set('Authorization', authorization)
-      .send({ enabled: false }).expect(200);
+    await request(app).patch('/api/admin/faqs/shipping')      .send({ enabled: false }).expect(200);
     await expect(knowledgeBase.findAnswer('Consulta de entrega')).resolves.toBeNull();
-    await request(app).delete('/api/admin/faqs/shipping').set('Authorization', authorization).expect(204);
+    await request(app).delete('/api/admin/faqs/shipping').expect(204);
     await expect(repository.findById('shipping')).resolves.toBeNull();
     expect(embedDocuments).not.toHaveBeenCalled();
   });

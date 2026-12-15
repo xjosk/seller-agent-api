@@ -1,4 +1,5 @@
 import { createApp } from './app.js';
+import { createAuth } from './auth.js';
 import { AdminAuthService } from './services/admin-auth.service.js';
 import { ConversationService } from './services/conversation.service.js';
 import { FaqAdministrationService } from './services/faq-administration.service.js';
@@ -33,8 +34,10 @@ function serverPort(): number {
 const port = serverPort();
 const databaseUrl = requiredEnvironmentVariable('DATABASE_URL');
 const apiKey = requiredEnvironmentVariable('OPENAI_API_KEY');
-const faqRepository = new PostgresFaqRepository(createPostgresPool(databaseUrl));
-const adminAuthService = new AdminAuthService(process.env['ADMIN_API_KEYS']);
+const postgresPool = createPostgresPool(databaseUrl);
+const faqRepository = new PostgresFaqRepository(postgresPool);
+const auth = createAuth(postgresPool);
+const adminAuthService = new AdminAuthService(auth);
 const knowledgeBase = await SemanticFaqKnowledgeBase.create(
   faqRepository,
   new OpenAIFaqEmbeddingModel(apiKey, requiredEnvironmentVariable('OPENAI_EMBEDDING_MODEL')),
@@ -67,6 +70,7 @@ const whatsAppConversationService = new WhatsAppConversationService(
   messageService,
 );
 const app = createApp({
+  auth,
   whatsApp: {
     verifyToken: requiredEnvironmentVariable('WHATSAPP_VERIFY_TOKEN'),
     appSecret: requiredEnvironmentVariable('WHATSAPP_APP_SECRET'),

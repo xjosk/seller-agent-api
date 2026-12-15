@@ -1,61 +1,55 @@
-import { createHash } from 'node:crypto';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import type { Auth } from '../../src/auth.js';
 import { AdminAuthService } from '../../src/services/admin-auth.service.js';
 
-function token(value: string): string {
-  return createHash('sha256').update(value).digest('base64url');
+function serviceWithSession(session: unknown) {
+  let resolvedHeaders: Headers | undefined;
+  const getSession = vi.fn((options: { headers: Headers }) => {
+    resolvedHeaders = options.headers;
+    return Promise.resolve(session);
+  });
+  const service = new AdminAuthService({ api: { getSession } } as unknown as Auth);
+  return { resolvedHeaders: () => resolvedHeaders, service };
 }
 
-const sellerToken = token('seller');
-const operationsToken = token('operations');
-const configuration = `seller=${sellerToken},operaciones=${operationsToken}`;
-
 describe('AdminAuthService', () => {
-  it('authorizes each configured actor with its independent Bearer token', () => {
-    const service = new AdminAuthService(configuration);
+  it('forwards cookie and Bearer headers when resolving the session', async () => {
+    const { resolvedHeaders, service } = serviceWithSession({
+      user: { email: 'admin@example.com', role: 'admin' },
+    });
 
-    expect(service.authenticate(`Bearer ${sellerToken}`)).toBe('seller');
-    expect(service.authenticate(`Bearer ${operationsToken}`)).toBe('operaciones');
+    await expect(service.authenticate({
+      cookie: 'better-auth.session_token=session-cookie',
+      authorization: 'Bearer session-token',
+    })).resolves.toEqual({ status: 'authenticated', actor: 'admin@example.com' });
+
+    const headers = resolvedHeaders();
+    expect(headers?.get('cookie')).toBe('better-auth.session_token=session-cookie');
+    expect(headers?.get('authorization')).toBe('Bearer session-token');
   });
 
-  it.each([
-    undefined,
-    '',
-    'Bearer',
-    `Basic ${sellerToken}`,
-    `bearer ${sellerToken}`,
-    `Bearer  ${sellerToken}`,
-    `Bearer ${sellerToken} extra`,
-    `Bearer ${operationsToken.slice(1)}`,
-    'Bearer short',
-  ])('rejects a missing, malformed or invalid authorization header: %s', (header) => {
-    const service = new AdminAuthService(configuration);
-
-    expect(service.authenticate(header)).toBeNull();
+  it('rejects missing, invalid or revoked sessions', async () => {
+    const { service } = serviceWithSession(null);
+    await expect(service.authenticate({})).resolves.toEqual({ status: 'unauthenticated' });
   });
 
-  it('revokes access when an actor is removed from a new configuration', () => {
-    const service = new AdminAuthService(`operaciones=${operationsToken}`);
-
-    expect(service.authenticate(`Bearer ${sellerToken}`)).toBeNull();
-    expect(service.authenticate(`Bearer ${operationsToken}`)).toBe('operaciones');
+  it.each([undefined, 'user', 'operator'])('distinguishes the non-admin role %s', async (role) => {
+    const { service } = serviceWithSession({ user: { email: 'user@example.com', role } });
+    await expect(service.authenticate({})).resolves.toEqual({ status: 'forbidden' });
   });
 
-  it.each([
-    ['missing configuration', undefined],
-    ['empty configuration', ''],
-    ['blank configuration', '   '],
-    ['an actor without a token', 'seller='],
-    ['a token without an actor', `=${sellerToken}`],
-    ['an invalid actor', `Seller=${sellerToken}`],
-    ['a weak token', 'seller=too-short'],
-    ['a token with invalid encoding', `seller=${sellerToken}+`],
-    ['duplicate actors', `seller=${sellerToken},seller=${operationsToken}`],
-    ['duplicate tokens', `seller=${sellerToken},operaciones=${sellerToken}`],
-    ['an empty entry', `${configuration},`],
-  ])('rejects %s', (_description, invalidConfiguration) => {
-    expect(() => new AdminAuthService(invalidConfiguration)).toThrow(
-      'Invalid ADMIN_API_KEYS configuration',
-    );
+  it('accepts admin within multiple assigned roles', async () => {
+    const { service } = serviceWithSession({
+      user: { email: 'admin@example.com', role: 'user,admin' },
+    });
+    await expect(service.authenticate({})).resolves.toEqual({
+      status: 'authenticated', actor: 'admin@example.com',
+    });
+  });
+
+  it('propagates unexpected session resolution failures', async () => {
+    const getSession = vi.fn().mockRejectedValue(new Error('database unavailable'));
+    const service = new AdminAuthService({ api: { getSession } } as unknown as Auth);
+    await expect(service.authenticate({})).rejects.toThrow('database unavailable');
   });
 });

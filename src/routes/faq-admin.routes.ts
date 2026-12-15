@@ -35,13 +35,23 @@ export function createFaqAdminRouter(
   const router = Router();
 
   const authorize: RequestHandler = (request, response, next) => {
-    const actor = authentication.authenticate(request.header('Authorization'));
-    if (!actor) {
-      response.status(401).json({ error: 'Unauthorized' });
-      return;
-    }
-    response.locals['actor'] = actor;
-    next();
+    authentication.authenticate(request.headers).then(
+      (result) => {
+        if (result.status === 'unauthenticated') {
+          response.status(401).json({ error: 'Unauthorized' });
+          return;
+        }
+        if (result.status === 'forbidden') {
+          response.status(403).json({ error: 'Forbidden' });
+          return;
+        }
+        response.locals['actor'] = result.actor;
+        next();
+      },
+      (error: unknown) => {
+        next(error);
+      },
+    );
   };
 
   router.use(authorize);

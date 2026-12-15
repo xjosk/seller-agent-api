@@ -1,5 +1,8 @@
 import express from 'express';
 import type { Express, NextFunction, Request, Response } from 'express';
+import cors from 'cors';
+import { toNodeHandler } from 'better-auth/node';
+import type { Auth } from './auth.js';
 import type { WhatsAppMessageHandler } from './models/whatsapp-webhook.model.js';
 import {
   createWhatsAppWebhookRouter,
@@ -13,6 +16,10 @@ import { WhatsAppWebhookService } from './services/whatsapp-webhook.service.js';
 export interface CreateAppOptions {
   readonly whatsApp: WhatsAppWebhookConfig;
   readonly onWhatsAppMessage?: WhatsAppMessageHandler;
+  readonly auth?: Auth;
+  readonly cors?: {
+    readonly allowedOrigins: readonly string[];
+  };
   readonly faqAdmin?: {
     readonly administration: FaqAdministrationService;
     readonly authentication: AdminAuthService;
@@ -32,8 +39,26 @@ export function createApp(options: CreateAppOptions): Express {
   const app = express();
   const messageHandler = options.onWhatsAppMessage ?? ((): void => undefined);
   const webhookService = new WhatsAppWebhookService(messageHandler);
+  const configuredOrigins = options.cors?.allowedOrigins
+    ?? (process.env['CORS_ALLOWED_ORIGINS'] ?? '').split(',');
+  const allowedOrigins = new Set(
+    configuredOrigins
+      .map((origin) => origin.trim())
+      .filter((origin) => origin.length > 0 && origin !== '*'),
+  );
 
   app.disable('x-powered-by');
+  app.use(cors({
+    origin: (origin, callback) => {
+      callback(null, origin === undefined || allowedOrigins.has(origin));
+    },
+    credentials: true,
+    methods: ['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Accept'],
+  }));
+  if (options.auth) {
+    app.all('/api/auth/{*any}', toNodeHandler(options.auth));
+  }
   app.get('/health', (_request, response) => {
     response.status(200).json({ status: 'ok' });
   });
