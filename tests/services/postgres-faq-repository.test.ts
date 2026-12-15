@@ -39,7 +39,7 @@ afterAll(async () => {
 
 describePostgres('PostgresFaqRepository (requires TEST_DATABASE_URL)', () => {
   it('persists CRUD data, alternative ordering and persisted vectors', async () => {
-    const id = randomUUID(); ids.add(id);
+    const id = `pregunta-principal-${randomUUID()}`; ids.add(id);
     const original = faq(id);
     const embeddings = new Map([
       ['Pregunta principal', [1, 0, 0]],
@@ -60,7 +60,8 @@ describePostgres('PostgresFaqRepository (requires TEST_DATABASE_URL)', () => {
   });
 
   it('groups best scores by FAQ and detects ties without variant ambiguity', async () => {
-    const first = randomUUID(); const second = randomUUID();
+    const first = `primera-pregunta-${randomUUID()}`;
+    const second = `segunda-pregunta-${randomUUID()}`;
     ids.add(first).add(second);
     await repository.create(faq(first), new Map([
       ['Pregunta principal', [1, 0, 0]],
@@ -79,10 +80,10 @@ describePostgres('PostgresFaqRepository (requires TEST_DATABASE_URL)', () => {
   });
 
   it('rejects incompatible embedding dimensions explicitly', async () => {
-    const id = randomUUID(); ids.add(id);
+    const id = `dimension-original-${randomUUID()}`; ids.add(id);
     await repository.create(faq(id, { alternativeQuestions: [] }),
       new Map([['Pregunta principal', [1, 0, 0]]]));
-    const other = randomUUID(); ids.add(other);
+    const other = `dimension-incompatible-${randomUUID()}`; ids.add(other);
     await expect(repository.create(faq(other, { question: 'Otra', alternativeQuestions: [] }),
       new Map([['Otra', [1, 0]]]))).rejects.toThrow('dimension mismatch');
     await expect(repository.findById(other)).resolves.toBeNull();

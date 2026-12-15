@@ -166,33 +166,52 @@ curl -X POST http://localhost:3000/api/admin/faqs \
   -H "Authorization: Bearer $ADMIN_SESSION_TOKEN" \
   -H 'Content-Type: application/json' \
   -d '{
-    "id": "shipping-delivery-time",
     "question": "¿Cuánto tarda en llegar mi pedido?",
     "answer": "Los pedidos llegan entre 3 y 5 días hábiles.",
-    "alternativeQuestions": ["¿En cuántos días recibo mi compra?"]
+    "alternativeQuestions": ["¿En cuántos días recibo mi compra?"],
+    "enabled": true
   }'
+```
 
+La API genera el ID a partir de la pregunta y lo devuelve en la respuesta:
+
+```json
+{
+  "id": "cuanto-tarda-en-llegar-mi-pedido",
+  "question": "¿Cuánto tarda en llegar mi pedido?",
+  "answer": "Los pedidos llegan entre 3 y 5 días hábiles.",
+  "alternativeQuestions": ["¿En cuántos días recibo mi compra?"],
+  "enabled": true,
+  "uploadedAt": "2026-12-15T10:00:00.000Z",
+  "updatedAt": "2026-12-15T10:00:00.000Z",
+  "recordVersion": 1
+}
+```
+
+Si el slug ya existe, se añade un sufijo incremental (`-2`, `-3`, etc.). El ID se genera solo al crear la FAQ: editar la pregunta no lo modifica.
+
+```bash
 curl http://localhost:3000/api/admin/faqs \
   -H "Authorization: Bearer $ADMIN_SESSION_TOKEN"
 
-curl http://localhost:3000/api/admin/faqs/shipping-delivery-time \
+curl http://localhost:3000/api/admin/faqs/cuanto-tarda-en-llegar-mi-pedido \
   -H "Authorization: Bearer $ADMIN_SESSION_TOKEN"
 
-curl -X PATCH http://localhost:3000/api/admin/faqs/shipping-delivery-time \
+curl -X PATCH http://localhost:3000/api/admin/faqs/cuanto-tarda-en-llegar-mi-pedido \
   -H "Authorization: Bearer $ADMIN_SESSION_TOKEN" \
   -H 'Content-Type: application/json' \
   -d '{"answer":"Los pedidos llegan entre 2 y 4 días hábiles."}'
 
-curl -X PATCH http://localhost:3000/api/admin/faqs/shipping-delivery-time \
+curl -X PATCH http://localhost:3000/api/admin/faqs/cuanto-tarda-en-llegar-mi-pedido \
   -H "Authorization: Bearer $ADMIN_SESSION_TOKEN" \
   -H 'Content-Type: application/json' \
   -d '{"enabled":false}'
 
-curl -X DELETE http://localhost:3000/api/admin/faqs/shipping-delivery-time \
+curl -X DELETE http://localhost:3000/api/admin/faqs/cuanto-tarda-en-llegar-mi-pedido \
   -H "Authorization: Bearer $ADMIN_SESSION_TOKEN"
 ```
 
-`enabled` y `alternativeQuestions` son opcionales al crear y tienen como valores predeterminados `true` y `[]`. Un `PATCH` reemplaza completamente las alternativas cuando las incluye. `id` y `uploadedAt` son inmutables; `updatedAt` se renueva en cada modificación. `recordVersion` es metadata administrativa de solo lectura: comienza en `1` y aumenta en uno con cada `PATCH`, incluidos los cambios de `enabled`, pregunta o alternativas. El cliente no puede enviarlo en `POST` ni `PATCH`. Se rechazan propiedades desconocidas, textos vacíos y alternativas duplicadas.
+`enabled` y `alternativeQuestions` son opcionales al crear y tienen como valores predeterminados `true` y `[]`. El cliente no envía `id`: la API genera un slug de hasta 100 caracteres a partir de la pregunta. Una pregunta sin caracteres aprovechables para el slug recibe `400`. Un `PATCH` reemplaza completamente las alternativas cuando las incluye. `id` y `uploadedAt` son inmutables; `updatedAt` se renueva en cada modificación. `recordVersion` es metadata administrativa de solo lectura: comienza en `1` y aumenta en uno con cada `PATCH`, incluidos los cambios de `enabled`, pregunta o alternativas. El cliente no puede enviarlo en `POST` ni `PATCH`. Se rechazan propiedades desconocidas, textos vacíos y alternativas duplicadas.
 
 Los errores usan `401` para sesiones ausentes o inválidas, `403` para usuarios autenticados sin rol `admin`, `400` para JSON o payloads inválidos, `404` para FAQs inexistentes, `409` para IDs duplicados, `413` para cuerpos mayores de 64 KiB y `503` cuando no puede prepararse el índice.
 
@@ -228,6 +247,7 @@ src/
     ├── conversation.service.ts          # Agente, middleware FAQ y memoria LangGraph
     ├── faq-administration.service.ts    # Mutaciones, auditoría y coordinación
     ├── faq-knowledge-base.service.ts    # Búsqueda semántica y preparación de vectores
+    ├── faq-slug.ts                      # Generación y recorte de IDs semánticos
     ├── faq-repository.ts                # Puertos de persistencia y embeddings
     ├── postgres-database.ts             # Pool, transacciones y migraciones
     ├── postgres-faq-repository.ts       # Persistencia transaccional y pgvector

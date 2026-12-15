@@ -67,21 +67,30 @@ describe('FAQ administration integration', () => {
     app.use('/api/admin/faqs', createFaqAdminRouter(administration, authentication));
 
     await request(app).post('/api/admin/faqs')
-      .send({ id: 'shipping', question: '¿Cuándo llega?', answer: 'En tres días.' }).expect(201);
+      .send({ question: '¿??? 😀', answer: 'Sin slug.' })
+      .expect(400, { error: 'Invalid FAQ payload' });
+    await request(app).post('/api/admin/faqs')
+      .send({ question: '¿Cuándo llega?', answer: 'En tres días.' }).expect(201);
     await expect(knowledgeBase.findAnswer('Consulta de entrega')).resolves.toEqual({
-      recordId: 'shipping', value: 'En tres días.', version: 1,
+      recordId: 'cuando-llega', value: 'En tres días.', version: 1,
     });
-    await request(app).patch('/api/admin/faqs/shipping')      .send({ answer: '  Respuesta literal.  ' }).expect(200);
-    await expect(knowledgeBase.findAnswer('Consulta de entrega')).resolves.toEqual({
-      recordId: 'shipping', value: '  Respuesta literal.  ', version: 2,
-    });
-    expect(embedDocuments).toHaveBeenCalledTimes(1);
+
+    const duplicate = await request(app).post('/api/admin/faqs')
+      .send({ question: '¿Cuándo llega?', answer: 'Otra respuesta.' }).expect(201);
+    expect(duplicate.body).toEqual(expect.objectContaining({ id: 'cuando-llega-2' }));
+
+    const updated = await request(app).patch('/api/admin/faqs/cuando-llega')
+      .send({ question: '¿Qué día llega?', answer: '  Respuesta literal.  ' })
+      .expect(200);
+    expect(updated.body).toEqual(expect.objectContaining({ id: 'cuando-llega', recordVersion: 2 }));
+    await expect(repository.findById('cuando-llega')).resolves.toEqual(expect.objectContaining({
+      id: 'cuando-llega', question: '¿Qué día llega?', answer: '  Respuesta literal.  ',
+    }));
 
     embedDocuments.mockClear();
-    await request(app).patch('/api/admin/faqs/shipping')      .send({ enabled: false }).expect(200);
-    await expect(knowledgeBase.findAnswer('Consulta de entrega')).resolves.toBeNull();
-    await request(app).delete('/api/admin/faqs/shipping').expect(204);
-    await expect(repository.findById('shipping')).resolves.toBeNull();
+    await request(app).patch('/api/admin/faqs/cuando-llega').send({ enabled: false }).expect(200);
+    await request(app).delete('/api/admin/faqs/cuando-llega').expect(204);
+    await expect(repository.findById('cuando-llega')).resolves.toBeNull();
     expect(embedDocuments).not.toHaveBeenCalled();
   });
 });

@@ -36,7 +36,6 @@ const alternativeQuestionsSchema = z
 
 export const createFaqSchema = z
   .object({
-    id: z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/).max(100),
     question: nonEmptyString,
     answer: nonEmptyString,
     alternativeQuestions: alternativeQuestionsSchema.default([]),

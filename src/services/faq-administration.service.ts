@@ -7,6 +7,7 @@ import type {
   FaqAdministrationRepository,
   FaqIndexCoordinator,
 } from './faq-repository.js';
+import { addFaqSlugSuffix, createFaqSlug } from './faq-slug.js';
 
 export interface FaqAuditEvent {
   readonly actor: string;
@@ -57,13 +58,18 @@ export class FaqAdministrationService {
   }
 
   private async createInternal(actor: string, input: CreateFaqInput): Promise<Faq> {
-    if (await this.repository.findById(input.id)) {
-      throw new FaqConflictError(input.id);
+    const baseSlug = createFaqSlug(input.question);
+    let id = baseSlug;
+    let counter = 2;
+    while (await this.repository.findById(id)) {
+      id = addFaqSlugSuffix(baseSlug, counter);
+      counter += 1;
     }
 
     const timestamp = this.now().toISOString();
     const faq: Faq = {
       ...input,
+      id,
       alternativeQuestions: input.alternativeQuestions ?? [],
       enabled: input.enabled ?? true,
       uploadedAt: timestamp,

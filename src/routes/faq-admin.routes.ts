@@ -8,8 +8,12 @@ import {
   type FaqAdministrationService,
 } from '../services/faq-administration.service.js';
 import { FaqIndexPreparationError } from '../services/faq-repository.js';
+import { InvalidFaqSlugError } from '../services/faq-slug.js';
 
 function errorStatus(error: unknown): number {
+  if (error instanceof InvalidFaqSlugError) {
+    return 400;
+  }
   if (error instanceof FaqConflictError) {
     return 409;
   }

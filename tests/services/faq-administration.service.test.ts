@@ -3,7 +3,6 @@ import { describe, expect, it, vi } from 'vitest';
 import type { Faq } from '../../src/models/faq.model.js';
 import {
   FaqAdministrationService,
-  FaqConflictError,
   FaqNotFoundError,
 } from '../../src/services/faq-administration.service.js';
 import type {
@@ -28,7 +27,7 @@ function setup(stored: Faq | null = null) {
     searchActive: vi.fn().mockResolvedValue([]),
     findQuestionEmbeddings: vi.fn().mockResolvedValue([]),
     list: vi.fn(() => Promise.resolve(current ? [current] : [])),
-    findById: vi.fn(() => Promise.resolve(current)),
+    findById: vi.fn((id: string) => Promise.resolve(current?.id === id ? current : null)),
     create: vi.fn((created: Faq) => { current = created; return Promise.resolve(); }),
     update: vi.fn((updated: Faq) => { current = updated; return Promise.resolve(); }),
     delete: vi.fn(() => { current = null; return Promise.resolve(); }),
@@ -44,26 +43,40 @@ function setup(stored: Faq | null = null) {
 }
 
 describe('FaqAdministrationService', () => {
-  it('creates a FAQ and persists prepared embeddings atomically', async () => {
+  it('creates a FAQ with a generated slug and persists prepared embeddings atomically', async () => {
     const { service, repository, index, embeddings, audit } = setup();
     const created = await service.create('seller', {
-      id: 'shipping', question: 'Pregunta', answer: 'Respuesta',
+      question: '¿Cuánto tarda en llegar mi pedido?', answer: 'Respuesta',
     });
     expect(created).toEqual(faq({
+      id: 'cuanto-tarda-en-llegar-mi-pedido', question: '¿Cuánto tarda en llegar mi pedido?',
       uploadedAt: '2026-12-09T12:00:00.000Z', updatedAt: '2026-12-09T12:00:00.000Z',
     }));
     expect(index.prepare).toHaveBeenCalledWith(created, []);
     expect(repository.create).toHaveBeenCalledExactlyOnceWith(created, embeddings);
-    expect(audit).toHaveBeenCalledWith(expect.objectContaining({ action: 'create', result: 'success' }));
+    expect(audit).toHaveBeenCalledWith(expect.objectContaining({
+      action: 'create', faqId: 'cuanto-tarda-en-llegar-mi-pedido', result: 'success',
+    }));
   });
 
-  it('rejects duplicate IDs without preparing embeddings', async () => {
-    const { service, repository, index } = setup(faq());
-    await expect(service.create('seller', {
-      id: 'shipping', question: 'Otra', answer: 'Otra',
-    })).rejects.toBeInstanceOf(FaqConflictError);
-    expect(index.prepare).not.toHaveBeenCalled();
-    expect(repository.create).not.toHaveBeenCalled();
+  it('adds incremental suffixes when generated slugs collide', async () => {
+    const { service, repository } = setup(faq({ id: 'pregunta' }));
+    const ids = new Set(['pregunta']);
+    vi.mocked(repository.findById).mockImplementation((id) => Promise.resolve(
+      ids.has(id) ? faq({ id }) : null,
+    ));
+    vi.mocked(repository.create).mockImplementation((created) => {
+      ids.add(created.id);
+      return Promise.resolve();
+    });
+    const second = await service.create('seller', { question: 'Pregunta', answer: 'Segunda' });
+    const third = await service.create('seller', { question: 'Pregunta', answer: 'Tercera' });
+    expect(second.id).toBe('pregunta-2');
+    expect(third.id).toBe('pregunta-3');
+    expect(repository.create).toHaveBeenNthCalledWith(1,
+      expect.objectContaining({ id: 'pregunta-2' }), expect.any(Map));
+    expect(repository.create).toHaveBeenNthCalledWith(2,
+      expect.objectContaining({ id: 'pregunta-3' }), expect.any(Map));
   });
 
   it('reuses persisted vectors and increments versions', async () => {

@@ -113,13 +113,13 @@ describe('FAQ administration CRUD', () => {
       .expect(200, faq);
   });
 
-  it('creates a FAQ with defaults and returns 201', async () => {
+  it('creates a FAQ without an ID, with defaults and returns 201', async () => {
     await setAuthorizationHeader(request(app).post('/api/admin/faqs'))
-      .send({ id: 'shipping', question: 'Pregunta', answer: 'Respuesta' })
+      .send({ question: 'Pregunta', answer: 'Respuesta' })
       .expect(201, faq);
 
     expect(service.create).toHaveBeenCalledWith('admin@example.com', {
-      id: 'shipping', question: 'Pregunta', answer: 'Respuesta', alternativeQuestions: [], enabled: true,
+      question: 'Pregunta', answer: 'Respuesta', alternativeQuestions: [], enabled: true,
     });
   });
 
@@ -135,11 +135,11 @@ describe('FAQ administration CRUD', () => {
   });
 
   it.each([
-    { id: 'Invalid ID', question: 'Pregunta', answer: 'Respuesta' },
-    { id: 'shipping', question: ' ', answer: 'Respuesta' },
-    { id: 'shipping', question: 'Pregunta', answer: 'Respuesta', extra: true },
-    { id: 'shipping', question: 'Pregunta', answer: 'Respuesta', recordVersion: 9 },
-    { id: 'shipping', question: 'Pregunta', answer: 'Respuesta', alternativeQuestions: ['same', 'same'] },
+    { id: 'shipping', question: 'Pregunta', answer: 'Respuesta' },
+    { question: ' ', answer: 'Respuesta' },
+    { question: 'Pregunta', answer: 'Respuesta', extra: true },
+    { question: 'Pregunta', answer: 'Respuesta', recordVersion: 9 },
+    { question: 'Pregunta', answer: 'Respuesta', alternativeQuestions: ['same', 'same'] },
   ])('rejects invalid creation payloads without calling the service', async (payload) => {
     await setAuthorizationHeader(request(app).post('/api/admin/faqs'))
       .send(payload).expect(400, { error: 'Invalid FAQ payload' });
@@ -164,7 +164,7 @@ describe('FAQ administration CRUD', () => {
     await setAuthorizationHeader(request(app).get('/api/admin/faqs/missing')).expect(404);
     service.create.mockRejectedValue(new FaqConflictError('shipping'));
     await setAuthorizationHeader(request(app).post('/api/admin/faqs'))
-      .send({ id: 'shipping', question: 'Pregunta', answer: 'Respuesta' }).expect(409);
+      .send({ question: 'Pregunta', answer: 'Respuesta' }).expect(409);
     service.update.mockRejectedValue(new FaqNotFoundError('shipping'));
     await setAuthorizationHeader(request(app).patch('/api/admin/faqs/shipping'))
       .send({ enabled: false }).expect(404);
