@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { storedArticleImagesSchema } from './article-image.model.js';
 
 export const articleTypeSchema = z.enum(['cell_phone', 'computer', 'smart_glasses']);
 export const articleStatusSchema = z.enum(['available', 'reserved', 'sold']);
@@ -28,6 +29,7 @@ export const baseArticleSchema = z.object({
   description: descriptionSchema.nullable(),
   priceMxn: priceMxnSchema,
   status: articleStatusSchema,
+  images: storedArticleImagesSchema.default([]),
   createdAt: z.iso.datetime(),
   updatedAt: z.iso.datetime(),
 }).strict();
@@ -36,6 +38,7 @@ export const baseUpdateArticleSchema = baseArticleSchema.omit({
   id: true,
   createdAt: true,
   updatedAt: true,
+  images: true,
 }).partial().extend({
   type: articleTypeSchema,
 }).strict();
@@ -44,6 +47,7 @@ export const baseCreateArticleSchema = baseArticleSchema.omit({
   id: true,
   createdAt: true,
   updatedAt: true,
+  images: true,
 }).extend({
   productLine: productLineSchema.nullish(),
   generation: generationSchema.nullish(),
@@ -73,6 +77,7 @@ export const updateCellPhoneArticleSchema = cellPhoneArticleSchema.omit({
   id: true,
   createdAt: true,
   updatedAt: true,
+  images: true,
 }).partial().extend({
   type: z.literal('cell_phone'),
 }).strict();
@@ -110,6 +115,7 @@ export const updateComputerArticleSchema = computerArticleSchema.omit({
   id: true,
   createdAt: true,
   updatedAt: true,
+  images: true,
 }).partial().extend({
   type: z.literal('computer'),
 }).strict();
@@ -143,6 +149,7 @@ export const updateSmartGlassesArticleSchema = smartGlassesArticleSchema.omit({
   id: true,
   createdAt: true,
   updatedAt: true,
+  images: true,
 }).partial().extend({
   type: z.literal('smart_glasses'),
 }).strict();

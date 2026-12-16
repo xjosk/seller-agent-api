@@ -5,13 +5,18 @@ import {
   type ArticleType,
   type CreateArticleInput,
 } from '../models/article.model.js';
+import { storedArticleImagesSchema, type StoredArticleImage } from '../models/article-image.model.js';
 import {
   ArticleIdConflictError,
+  ArticleImageLimitError,
+  ArticleImageNotFoundError,
+  type ArticleImageMutation,
   type ArticleListQuery,
   type ArticlePage,
   type ArticleRepository,
 } from './article-repository.js';
-import { queryRows, type PostgresPool } from './postgres-database.js';
+import { queryRows, withTransaction, type PostgresPool } from './postgres-database.js';
+import type { PoolClient } from 'pg';
 
 interface BaseArticleRow {
   readonly id: string;
@@ -24,6 +29,7 @@ interface BaseArticleRow {
   readonly description: string | null;
   readonly price_mxn: string;
   readonly status: ArticleStatus;
+  readonly images?: unknown;
   readonly created_at: Date;
   readonly updated_at: Date;
 }
@@ -77,6 +83,7 @@ function mapCommonFields(row: BaseArticleRow) {
     description: row.description,
     priceMxn: row.price_mxn,
     status: row.status,
+    images: storedArticleImagesSchema.parse(row.images ?? []),
     createdAt: row.created_at.toISOString(),
     updatedAt: row.updated_at.toISOString(),
   };
@@ -134,7 +141,7 @@ export function mapArticleRow(row: ArticleRow): Article {
 const filteredArticlesCte = `
   WITH all_articles AS (
     SELECT id, type, brand, product_line, generation, model, variant, description,
-      price_mxn, status, created_at, updated_at,
+      price_mxn, status, images, created_at, updated_at,
       storage_gb, ram_gb, carrier, is_factory_unlocked, sim_type, battery_percentage, screen_size_inches,
       NULL::storage_type AS storage_type, NULL::VARCHAR AS processor, NULL::VARCHAR AS gpu,
       NULL::VARCHAR AS operating_system, NULL::SMALLINT AS model_year, NULL::SMALLINT AS battery_cycles,
@@ -144,7 +151,7 @@ const filteredArticlesCte = `
     FROM cell_phone_articles
     UNION ALL
     SELECT id, type, brand, product_line, generation, model, variant, description,
-      price_mxn, status, created_at, updated_at,
+      price_mxn, status, images, created_at, updated_at,
       storage_gb, ram_gb, NULL::mobile_carrier AS carrier, NULL::BOOLEAN AS is_factory_unlocked,
       NULL::sim_type AS sim_type, battery_percentage, screen_size_inches,
       storage_type, processor, gpu, operating_system, model_year, battery_cycles,
@@ -154,7 +161,7 @@ const filteredArticlesCte = `
     FROM computer_articles
     UNION ALL
     SELECT id, type, brand, product_line, generation, model, variant, description,
-      price_mxn, status, created_at, updated_at,
+      price_mxn, status, images, created_at, updated_at,
       storage_gb, NULL::SMALLINT AS ram_gb, NULL::mobile_carrier AS carrier,
       NULL::BOOLEAN AS is_factory_unlocked, NULL::sim_type AS sim_type,
       NULL::SMALLINT AS battery_percentage, NULL::NUMERIC AS screen_size_inches,
@@ -180,6 +187,36 @@ const articleTables = {
   computer: 'computer_articles',
   smart_glasses: 'smart_glasses_articles',
 } as const satisfies Record<ArticleType, string>;
+
+async function findArticleForUpdate(client: PoolClient, id: string): Promise<ArticleRow | null> {
+  const rows: ArticleRow[] = [];
+  const cellPhones = await client.query<CellPhoneArticleRow>(
+    'SELECT * FROM cell_phone_articles WHERE id = $1 FOR UPDATE',
+    [id],
+  );
+  rows.push(...cellPhones.rows);
+  const computers = await client.query<ComputerArticleRow>(
+    'SELECT * FROM computer_articles WHERE id = $1 FOR UPDATE',
+    [id],
+  );
+  rows.push(...computers.rows);
+  const smartGlasses = await client.query<SmartGlassesArticleRow>(
+    'SELECT * FROM smart_glasses_articles WHERE id = $1 FOR UPDATE',
+    [id],
+  );
+  rows.push(...smartGlasses.rows);
+  if (rows.length > 1) throw new ArticleIdConflictError(id);
+  return rows[0] ?? null;
+}
+
+async function enqueueDeletions(client: PoolClient, keys: readonly string[]): Promise<void> {
+  for (const key of keys) {
+    await client.query(`
+      INSERT INTO article_image_deletions (storage_key) VALUES ($1)
+      ON CONFLICT (storage_key) DO UPDATE SET updated_at = NOW(), last_error = NULL
+    `, [key]);
+  }
+}
 
 export class PostgresArticleRepository implements ArticleRepository {
   constructor(private readonly pool: PostgresPool) {}
@@ -351,11 +388,73 @@ export class PostgresArticleRepository implements ArticleRepository {
   }
 
   async delete(id: string): Promise<boolean> {
-    const article = await this.findById(id);
-    if (!article) return false;
-    const result = await this.pool.query(
-      `DELETE FROM ${articleTables[article.type]} WHERE id = $1`, [id],
-    );
-    return result.rowCount === 1;
+    return (await this.deleteWithImages(id)) !== null;
+  }
+
+  async deleteWithImages(id: string): Promise<readonly string[] | null> {
+    return withTransaction(this.pool, async (client) => {
+      const row = await findArticleForUpdate(client, id);
+      if (!row) return null;
+      const article = mapArticleRow(row);
+      const result = await client.query(`DELETE FROM ${articleTables[article.type]} WHERE id = $1`, [id]);
+      if (result.rowCount !== 1) throw new Error('PostgreSQL did not delete the article');
+      const keys = article.images.map(({ key }) => key);
+      await enqueueDeletions(client, keys);
+      return keys;
+    });
+  }
+
+  async addImage(id: string, image: StoredArticleImage): Promise<Article | null> {
+    return withTransaction(this.pool, async (client) => {
+      const row = await findArticleForUpdate(client, id);
+      if (!row) return null;
+      const article = mapArticleRow(row);
+      if (article.images.length >= 10) throw new ArticleImageLimitError(id);
+      const images = storedArticleImagesSchema.parse([...article.images, image]);
+      const updated = await client.query<ArticleRow>(`
+        UPDATE ${articleTables[article.type]} SET images = $2::jsonb WHERE id = $1 RETURNING *
+      `, [id, JSON.stringify(images)]);
+      const updatedRow = updated.rows[0];
+      if (!updatedRow) throw new Error('PostgreSQL did not return the updated article');
+      return mapArticleRow(updatedRow);
+    });
+  }
+
+  async replaceImage(id: string, imageId: string, image: StoredArticleImage): Promise<ArticleImageMutation | null> {
+    return withTransaction(this.pool, async (client) => {
+      const row = await findArticleForUpdate(client, id);
+      if (!row) return null;
+      const article = mapArticleRow(row);
+      const index = article.images.findIndex(({ id: currentId }) => currentId === imageId);
+      const previous = article.images[index];
+      if (!previous) throw new ArticleImageNotFoundError(id, imageId);
+      const images = storedArticleImagesSchema.parse(article.images.map((current, currentIndex) =>
+        currentIndex === index ? image : current));
+      const updated = await client.query<ArticleRow>(`
+        UPDATE ${articleTables[article.type]} SET images = $2::jsonb WHERE id = $1 RETURNING *
+      `, [id, JSON.stringify(images)]);
+      const updatedRow = updated.rows[0];
+      if (!updatedRow) throw new Error('PostgreSQL did not return the updated article');
+      await enqueueDeletions(client, [previous.key]);
+      return { article: mapArticleRow(updatedRow), deletedKeys: [previous.key] };
+    });
+  }
+
+  async removeImage(id: string, imageId: string): Promise<ArticleImageMutation | null> {
+    return withTransaction(this.pool, async (client) => {
+      const row = await findArticleForUpdate(client, id);
+      if (!row) return null;
+      const article = mapArticleRow(row);
+      const image = article.images.find(({ id: currentId }) => currentId === imageId);
+      if (!image) throw new ArticleImageNotFoundError(id, imageId);
+      const images = article.images.filter(({ id: currentId }) => currentId !== imageId);
+      const updated = await client.query<ArticleRow>(`
+        UPDATE ${articleTables[article.type]} SET images = $2::jsonb WHERE id = $1 RETURNING *
+      `, [id, JSON.stringify(images)]);
+      const updatedRow = updated.rows[0];
+      if (!updatedRow) throw new Error('PostgreSQL did not return the updated article');
+      await enqueueDeletions(client, [image.key]);
+      return { article: mapArticleRow(updatedRow), deletedKeys: [image.key] };
+    });
   }
 }

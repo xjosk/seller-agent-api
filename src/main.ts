@@ -2,6 +2,9 @@ import { createApp } from './app.js';
 import { createAuth } from './auth.js';
 import { AdminAuthService } from './services/admin-auth.service.js';
 import { ArticleAdministrationService } from './services/article-administration.service.js';
+import { ArticleImageDeletionService } from './services/article-image-deletion.service.js';
+import { SharpArticleImageProcessor } from './services/article-image-processor.js';
+import { S3ArticleImageStorage } from './services/s3-article-image-storage.js';
 import { ConversationService } from './services/conversation.service.js';
 import { DailyArticleCatalogService } from './services/daily-article-catalog.service.js';
 import { FaqAdministrationService } from './services/faq-administration.service.js';
@@ -40,6 +43,22 @@ const apiKey = requiredEnvironmentVariable('OPENAI_API_KEY');
 const postgresPool = createPostgresPool(databaseUrl);
 const faqRepository = new PostgresFaqRepository(postgresPool);
 const articleRepository = new PostgresArticleRepository(postgresPool);
+const articleImageStorage = new S3ArticleImageStorage({
+  endpoint: requiredEnvironmentVariable('S3_ENDPOINT'),
+  region: process.env['S3_REGION'] ?? 'us-east-1',
+  bucket: requiredEnvironmentVariable('S3_BUCKET'),
+  accessKeyId: requiredEnvironmentVariable('S3_ACCESS_KEY_ID'),
+  secretAccessKey: requiredEnvironmentVariable('S3_SECRET_ACCESS_KEY'),
+  publicBaseUrl: requiredEnvironmentVariable('S3_PUBLIC_BASE_URL'),
+});
+const articleImageDeletions = new ArticleImageDeletionService(
+  postgresPool,
+  articleImageStorage,
+  (event) => {
+    console.error(JSON.stringify({ event: 'article.image.deletion.failed', ...event }));
+  },
+);
+articleImageDeletions.start();
 const dailyArticleCatalog = new DailyArticleCatalogService(articleRepository);
 const auth = createAuth(postgresPool);
 const adminAuthService = new AdminAuthService(auth);
@@ -61,6 +80,11 @@ const articleAdministrationService = new ArticleAdministrationService(
   () => new Date(),
   (event) => {
     console.info(JSON.stringify({ event: 'article.administration.mutation', ...event }));
+  },
+  {
+    storage: articleImageStorage,
+    processor: new SharpArticleImageProcessor(),
+    deletions: articleImageDeletions,
   },
 );
 const conversationService = await ConversationService.create(

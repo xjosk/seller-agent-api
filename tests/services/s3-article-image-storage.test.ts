@@ -1,0 +1,57 @@
+import { DeleteObjectCommand, PutObjectCommand } from '@aws-sdk/client-s3';
+import { describe, expect, it, vi } from 'vitest';
+import { ArticleImageStorageUnavailableError } from '../../src/services/article-image-storage.js';
+import { S3ArticleImageStorage } from '../../src/services/s3-article-image-storage.js';
+
+const config = {
+  endpoint: 'http://minio:9000',
+  region: 'us-east-1',
+  bucket: 'seller-agent-articles',
+  accessKeyId: 'application-key',
+  secretAccessKey: 'application-secret',
+  publicBaseUrl: 'https://files.example.com/seller-agent-articles/',
+};
+
+describe('S3ArticleImageStorage', () => {
+  it('uploads WebP objects to the configured MinIO bucket with immutable caching', async () => {
+    const send = vi.fn().mockResolvedValue({});
+    const storage = new S3ArticleImageStorage(config, { send });
+    const body = Buffer.from('webp');
+    await storage.upload({ key: 'articles/42/image.webp', body, contentType: 'image/webp' });
+
+    expect(send).toHaveBeenCalledOnce();
+    const command = send.mock.calls[0]?.[0] as PutObjectCommand;
+    expect(command).toBeInstanceOf(PutObjectCommand);
+    expect(command.input).toEqual({
+      Bucket: 'seller-agent-articles',
+      Key: 'articles/42/image.webp',
+      Body: body,
+      ContentType: 'image/webp',
+      CacheControl: 'public, max-age=31536000, immutable',
+    });
+  });
+
+  it('builds public URLs independently from the internal endpoint', () => {
+    const storage = new S3ArticleImageStorage(config, { send: vi.fn() });
+    expect(storage.publicUrl('articles/42/a b.webp')).toBe(
+      'https://files.example.com/seller-agent-articles/articles/42/a%20b.webp',
+    );
+  });
+
+  it('uses idempotent DeleteObject and does not expose SDK errors', async () => {
+    const send = vi.fn().mockResolvedValue({});
+    const storage = new S3ArticleImageStorage(config, { send });
+    await storage.delete('articles/42/missing.webp');
+    const command = send.mock.calls[0]?.[0] as DeleteObjectCommand;
+    expect(command).toBeInstanceOf(DeleteObjectCommand);
+    expect(command.input).toEqual({ Bucket: config.bucket, Key: 'articles/42/missing.webp' });
+
+    send.mockRejectedValue(new Error('secret=application-secret endpoint=http://minio:9000'));
+    await expect(storage.delete('articles/42/failure.webp')).rejects.toEqual(expect.objectContaining({
+      name: 'ArticleImageStorageUnavailableError',
+      message: 'Article image storage is unavailable',
+    }));
+    await expect(storage.upload({ key: 'x', body: Buffer.alloc(1), contentType: 'image/webp' }))
+      .rejects.toBeInstanceOf(ArticleImageStorageUnavailableError);
+  });
+});

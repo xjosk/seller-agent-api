@@ -61,6 +61,30 @@ describe('createDailyArticleCatalogTool', () => {
     expect(output).toEqual({ status: 'ok', ...emptyPage() });
   });
 
+  it('includes public images without exposing storage keys', async () => {
+    const image = {
+      id: '7f58d44d-93f8-45ed-a2a4-e08a8dbd2e52', key: 'articles/42/internal.webp',
+      url: 'https://files.example.com/image.webp', width: 1600, height: 1200,
+    };
+    const article = {
+      id: '42', type: 'cell_phone', brand: 'Apple', productLine: null, generation: null,
+      model: 'iPhone', variant: null, description: null, priceMxn: '100.00', status: 'available',
+      images: [image], createdAt: '2026-12-16T00:00:00.000Z', updatedAt: '2026-12-16T00:00:00.000Z',
+      storageGb: null, ramGb: null, carrier: null, isFactoryUnlocked: false, simType: null,
+      batteryPercentage: null, screenSizeInches: null,
+    };
+    const list = vi.fn().mockResolvedValue({ ...emptyPage(), articles: [article], total: 1 });
+    const search = createDailyArticleCatalogTool(catalogWithList(list));
+    const output: unknown = JSON.parse(await search.invoke({}));
+    expect(output).toMatchObject({
+      articles: [{
+        images: [{ id: image.id, url: image.url, width: image.width, height: image.height }],
+      }],
+    });
+    expect(JSON.stringify(output)).not.toContain('"key"');
+    expect(JSON.stringify(output)).not.toContain('internal.webp');
+  });
+
   it('hides repository failures behind an unavailable result', async () => {
     const list = vi.fn().mockRejectedValue(new Error('SQL password and statement'));
     const search = createDailyArticleCatalogTool(catalogWithList(list));

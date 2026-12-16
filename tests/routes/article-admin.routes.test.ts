@@ -13,7 +13,13 @@ import {
   ArticleTypeChangeError,
   type ArticleAdministrationService,
 } from '../../src/services/article-administration.service.js';
-import { ArticleIdConflictError } from '../../src/services/article-repository.js';
+import {
+  ArticleIdConflictError,
+  ArticleImageLimitError,
+  ArticleImageNotFoundError,
+} from '../../src/services/article-repository.js';
+import { InvalidArticleImageError } from '../../src/services/article-image-processor.js';
+import { ArticleImageStorageUnavailableError } from '../../src/services/article-image-storage.js';
 
 const article: Article = {
   id: '42',
@@ -26,6 +32,7 @@ const article: Article = {
   description: 'Equipo liberado',
   priceMxn: '25999.00',
   status: 'available',
+  images: [],
   createdAt: '2026-12-15T10:00:00.000Z',
   updatedAt: '2026-12-15T10:00:00.000Z',
   storageGb: 256,
@@ -49,6 +56,9 @@ let service: {
   create: ReturnType<typeof vi.fn>;
   update: ReturnType<typeof vi.fn>;
   delete: ReturnType<typeof vi.fn>;
+  addImage: ReturnType<typeof vi.fn>;
+  replaceImage: ReturnType<typeof vi.fn>;
+  removeImage: ReturnType<typeof vi.fn>;
 };
 
 function authorized(test: request.Test): request.Test {
@@ -62,6 +72,9 @@ beforeEach(() => {
     create: vi.fn().mockResolvedValue(article),
     update: vi.fn().mockResolvedValue(article),
     delete: vi.fn().mockResolvedValue(undefined),
+    addImage: vi.fn().mockResolvedValue(article),
+    replaceImage: vi.fn().mockResolvedValue(article),
+    removeImage: vi.fn().mockResolvedValue(article),
   };
   authenticate = vi.fn().mockResolvedValue(administrator);
   app = express();
@@ -169,6 +182,65 @@ describe('article administration mutations', () => {
       .send({ type: 'cell_phone', status: 'sold' }).expect(404);
     service.delete.mockRejectedValue(new ArticleNotFoundError('42'));
     await authorized(request(app).delete('/api/admin/articles/42')).expect(404);
+  });
+});
+
+describe('article image administration', () => {
+  const imageId = '7f58d44d-93f8-45ed-a2a4-e08a8dbd2e52';
+
+  it('uploads, replaces and deletes images through multipart-specific endpoints', async () => {
+    await authorized(request(app).post('/api/admin/articles/42/images'))
+      .attach('image', Buffer.from('image'), 'original.jpg').expect(201, article);
+    expect(service.addImage).toHaveBeenCalledWith('admin@example.com', '42', expect.any(Buffer));
+
+    await authorized(request(app).put(`/api/admin/articles/42/images/${imageId}`))
+      .attach('image', Buffer.from('replacement'), 'replacement.png').expect(200, article);
+    expect(service.replaceImage).toHaveBeenCalledWith('admin@example.com', '42', imageId, expect.any(Buffer));
+
+    await authorized(request(app).delete(`/api/admin/articles/42/images/${imageId}`)).expect(200, article);
+    expect(service.removeImage).toHaveBeenCalledWith('admin@example.com', '42', imageId);
+  });
+
+  it('rejects missing files, unexpected files and invalid UUIDs', async () => {
+    await authorized(request(app).post('/api/admin/articles/42/images')).expect(400, { error: 'Image file is required' });
+    await authorized(request(app).post('/api/admin/articles/42/images'))
+      .attach('other', Buffer.from('image'), 'image.jpg').expect(400, { error: 'Invalid multipart payload' });
+    await authorized(request(app).delete('/api/admin/articles/42/images/not-a-uuid')).expect(400);
+    expect(service.addImage).not.toHaveBeenCalled();
+    expect(service.removeImage).not.toHaveBeenCalled();
+  });
+
+  it('maps file size, content, limit, missing image and storage errors', async () => {
+    await authorized(request(app).post('/api/admin/articles/42/images'))
+      .attach('image', Buffer.alloc(5 * 1024 * 1024 + 1), 'large.jpg')
+      .expect(413, { error: 'Image file is too large' });
+    service.addImage.mockRejectedValueOnce(new InvalidArticleImageError());
+    await authorized(request(app).post('/api/admin/articles/42/images'))
+      .attach('image', Buffer.from('bad'), 'bad.jpg').expect(415);
+    service.addImage.mockRejectedValueOnce(new ArticleImageLimitError('42'));
+    await authorized(request(app).post('/api/admin/articles/42/images'))
+      .attach('image', Buffer.from('image'), 'image.jpg').expect(409);
+    service.removeImage.mockRejectedValueOnce(new ArticleImageNotFoundError('42', imageId));
+    await authorized(request(app).delete(`/api/admin/articles/42/images/${imageId}`)).expect(404);
+    service.addImage.mockRejectedValueOnce(new ArticleImageStorageUnavailableError());
+    await authorized(request(app).post('/api/admin/articles/42/images'))
+      .attach('image', Buffer.from('image'), 'image.jpg').expect(503);
+  });
+
+  it('authenticates before multipart parsing and never exposes storage keys', async () => {
+    authenticate.mockResolvedValueOnce({ status: 'unauthenticated' });
+    await request(app).post('/api/admin/articles/42/images')
+      .attach('image', Buffer.from('image'), 'image.jpg').expect(401);
+    expect(service.addImage).not.toHaveBeenCalled();
+
+    const storedImage = {
+      id: imageId, key: 'articles/42/internal.webp', url: 'https://files.example.com/image.webp', width: 10, height: 20,
+    };
+    service.findById.mockResolvedValueOnce({ ...article, images: [storedImage] });
+    const response = await authorized(request(app).get('/api/admin/articles/42')).expect(200);
+    const body = response.body as { images: Array<Record<string, unknown>> };
+    expect(body.images).toEqual([{ id: imageId, url: storedImage.url, width: 10, height: 20 }]);
+    expect(body.images[0]).not.toHaveProperty('key');
   });
 });
 

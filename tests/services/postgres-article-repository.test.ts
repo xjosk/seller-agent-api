@@ -1,10 +1,15 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { ArticleIdConflictError } from '../../src/services/article-repository.js';
+import {
+  ArticleIdConflictError,
+  ArticleImageLimitError,
+  ArticleImageNotFoundError,
+} from '../../src/services/article-repository.js';
 import {
   createPostgresPool,
   migratePostgres,
+  withTransaction,
   type PostgresPool,
 } from '../../src/services/postgres-database.js';
 import {
@@ -115,7 +120,7 @@ describePostgres('article inheritance migration (requires TEST_DATABASE_URL)', (
     `);
     expect(columns.rows.map(({ column_name }) => column_name)).toEqual([
       'id', 'type', 'brand', 'product_line', 'generation', 'model', 'variant', 'description',
-      'price_mxn', 'status', 'created_at', 'updated_at',
+      'price_mxn', 'status', 'images', 'created_at', 'updated_at',
     ]);
   });
 
@@ -294,6 +299,56 @@ describePostgres('article inheritance migration (requires TEST_DATABASE_URL)', (
   });
 });
 
+describePostgres('article image migration (requires TEST_DATABASE_URL)', () => {
+  it('inherits the images column, default and checks in every subtype', async () => {
+    const tables = ['articles', 'cell_phone_articles', 'computer_articles', 'smart_glasses_articles'];
+    for (const table of tables) {
+      const column = await pool.query<{ data_type: string; is_nullable: string; column_default: string }>(`
+        SELECT data_type, is_nullable, column_default FROM information_schema.columns
+        WHERE table_name = $1 AND column_name = 'images'
+      `, [table]);
+      expect(column.rows[0]).toMatchObject({ data_type: 'jsonb', is_nullable: 'NO' });
+      expect(column.rows[0]?.column_default).toContain("'[]'::jsonb");
+    }
+
+    const inserted = await pool.query<{ images: unknown[] }>(`
+      INSERT INTO computer_articles (type, brand, model, price_mxn)
+      VALUES ('computer', 'Image', 'Default images', 100) RETURNING images
+    `);
+    expect(inserted.rows[0]?.images).toEqual([]);
+
+    for (const images of ['{}', 'null', JSON.stringify(Array.from({ length: 11 }, () => ({})))]) {
+      await expect(pool.query(`
+        INSERT INTO smart_glasses_articles (type, brand, model, price_mxn, images)
+        VALUES ('smart_glasses', 'Image', 'Invalid images', 100, $1::jsonb)
+      `, [images])).rejects.toMatchObject({ code: '23514' });
+    }
+  });
+
+  it('creates an idempotent persistent deletion queue', async () => {
+    await pool.query(`
+      INSERT INTO article_image_deletions (storage_key) VALUES ('articles/1/pending.webp')
+    `);
+    await expect(pool.query(`
+      INSERT INTO article_image_deletions (storage_key) VALUES ('articles/1/pending.webp')
+    `)).rejects.toMatchObject({ code: '23505' });
+
+    const queued = await pool.query<{
+      storage_key: string;
+      attempts: number;
+      last_error: string | null;
+      created_at: Date;
+      updated_at: Date;
+    }>(`SELECT * FROM article_image_deletions WHERE storage_key = 'articles/1/pending.webp'`);
+    expect(queued.rows[0]).toMatchObject({
+      storage_key: 'articles/1/pending.webp', attempts: 0, last_error: null,
+    });
+    expect(queued.rows[0]?.created_at).toBeInstanceOf(Date);
+    expect(queued.rows[0]?.updated_at).toBeInstanceOf(Date);
+    await pool.query(`DELETE FROM article_image_deletions WHERE storage_key = 'articles/1/pending.webp'`);
+  });
+});
+
 describePostgres('PostgresArticleRepository cell phones (requires TEST_DATABASE_URL)', () => {
   it('creates and finds a complete cell phone with database defaults and timestamps', async () => {
     const created = await repository.create({
@@ -327,6 +382,7 @@ describePostgres('PostgresArticleRepository cell phones (requires TEST_DATABASE_
       simType: 'both',
       batteryPercentage: 98,
       screenSizeInches: 6.3,
+      images: [],
     });
     expect(created.id).toMatch(/^\d+$/);
     expect(created.createdAt).toMatch(/^\d{4}-\d{2}-\d{2}T/);
@@ -449,10 +505,15 @@ describePostgres('PostgresArticleRepository listing (requires TEST_DATABASE_URL)
       ['2026-12-17T06:00:00Z', '2026-12-17T06:00:00Z'],
       ['2026-12-16T12:00:00Z', '2026-12-16T12:00:00Z'],
     ];
-    await Promise.all(articles.map((article, index) => pool.query(
-      'UPDATE articles SET created_at = $1, updated_at = $2 WHERE id = $3',
-      [...(timestamps[index] ?? []), article.id],
-    )));
+    await withTransaction(pool, async (client) => {
+      await client.query("SET LOCAL session_replication_role = 'replica'");
+      for (const [index, article] of articles.entries()) {
+        await client.query(
+          'UPDATE articles SET created_at = $1, updated_at = $2 WHERE id = $3',
+          [...(timestamps[index] ?? []), article.id],
+        );
+      }
+    });
 
     const result = await repository.list({
       page: 1,
@@ -462,13 +523,13 @@ describePostgres('PostgresArticleRepository listing (requires TEST_DATABASE_URL)
       activityDay: { date: '2026-12-16', timeZone: 'America/Mexico_City' },
     });
 
-    expect(result.total).toBe(4);
-    expect(result.articles.map(({ id }) => id)).toEqual(expect.arrayContaining(
-      articles.slice(0, 4).map(({ id }) => id),
-    ));
-    expect(result.articles.map(({ id }) => id)).not.toEqual(expect.arrayContaining(
-      articles.slice(4).map(({ id }) => id),
-    ));
+    expect(result.total).toBe(3);
+    expect(result.articles.map(({ id }) => id)).toEqual(expect.arrayContaining([
+      articles[0].id, articles[1].id, articles[3].id,
+    ]));
+    expect(result.articles.map(({ id }) => id)).not.toEqual(expect.arrayContaining([
+      articles[2].id, articles[4].id, articles[5].id,
+    ]));
 
     const updatedComputers = await repository.list({
       page: 1,
@@ -512,6 +573,7 @@ describePostgres('PostgresArticleRepository mutations (requires TEST_DATABASE_UR
       storageGb: 256,
     });
     expect(updated?.updatedAt).not.toBe(original.updatedAt);
+    expect(updated?.images).toEqual([]);
     expect(updated?.updatedAt.startsWith('2000-')).toBe(false);
     await expect(repository.findById(original.id)).resolves.toEqual(updated);
   });
@@ -548,6 +610,71 @@ describePostgres('PostgresArticleRepository mutations (requires TEST_DATABASE_UR
     await expect(repository.delete(original.id)).resolves.toBe(true);
     await expect(repository.findById(original.id)).resolves.toBeNull();
     await expect(repository.delete(original.id)).resolves.toBe(false);
+  });
+});
+
+describePostgres('PostgresArticleRepository image transactions (requires TEST_DATABASE_URL)', () => {
+  const makeImage = (articleId: string, id = randomUUID()) => ({
+    id,
+    key: `articles/${articleId}/${id}.webp`,
+    url: `http://localhost:9000/seller-agent-articles/articles/${articleId}/${id}.webp`,
+    width: 1600,
+    height: 1200,
+  });
+
+  it('adds images atomically and serializes concurrent appends with row locks', async () => {
+    const created = await repository.create({
+      type: 'cell_phone', brand: `Images ${randomUUID()}`, model: 'Concurrent', priceMxn: '100.00',
+    });
+    const first = makeImage(created.id);
+    const second = makeImage(created.id);
+    await Promise.all([repository.addImage(created.id, first), repository.addImage(created.id, second)]);
+    const found = await repository.findById(created.id);
+    expect(found?.images).toHaveLength(2);
+    expect(found?.images.map(({ id }) => id)).toEqual(expect.arrayContaining([first.id, second.id]));
+  });
+
+  it('replaces and removes only the requested image and queues old keys in the same transaction', async () => {
+    const created = await repository.create({
+      type: 'computer', brand: `Images ${randomUUID()}`, model: 'Lifecycle', priceMxn: '100.00',
+    });
+    const first = makeImage(created.id);
+    const second = makeImage(created.id);
+    await repository.addImage(created.id, first);
+    await repository.addImage(created.id, second);
+    const replacement = makeImage(created.id);
+
+    const replaced = await repository.replaceImage(created.id, first.id, replacement);
+    expect(replaced?.article.images.map(({ id }) => id)).toEqual([replacement.id, second.id]);
+    expect(replaced?.deletedKeys).toEqual([first.key]);
+
+    const removed = await repository.removeImage(created.id, second.id);
+    expect(removed?.article.images.map(({ id }) => id)).toEqual([replacement.id]);
+    expect(removed?.deletedKeys).toEqual([second.key]);
+    const pending = await pool.query<{ storage_key: string }>(`
+      SELECT storage_key FROM article_image_deletions WHERE storage_key = ANY($1) ORDER BY storage_key
+    `, [[first.key, second.key]]);
+    expect(pending.rows.map(({ storage_key }) => storage_key)).toEqual([first.key, second.key].sort());
+
+    await expect(repository.removeImage(created.id, second.id)).rejects.toBeInstanceOf(ArticleImageNotFoundError);
+    await pool.query('DELETE FROM article_image_deletions WHERE storage_key = ANY($1)', [[first.key, second.key]]);
+  });
+
+  it('enforces ten images and queues every key when deleting an article', async () => {
+    const created = await repository.create({
+      type: 'smart_glasses', brand: `Images ${randomUUID()}`, model: 'Limit', priceMxn: '100.00',
+    });
+    const images = Array.from({ length: 10 }, () => makeImage(created.id));
+    for (const image of images) await repository.addImage(created.id, image);
+    await expect(repository.addImage(created.id, makeImage(created.id)))
+      .rejects.toBeInstanceOf(ArticleImageLimitError);
+
+    await expect(repository.deleteWithImages(created.id)).resolves.toEqual(images.map(({ key }) => key));
+    expect(await repository.findById(created.id)).toBeNull();
+    const pending = await pool.query('SELECT storage_key FROM article_image_deletions WHERE storage_key = ANY($1)',
+      [images.map(({ key }) => key)]);
+    expect(pending.rowCount).toBe(10);
+    await pool.query('DELETE FROM article_image_deletions WHERE storage_key = ANY($1)', [images.map(({ key }) => key)]);
   });
 });
 

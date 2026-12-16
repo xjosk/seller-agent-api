@@ -26,6 +26,9 @@ CREATE TABLE articles (
   description TEXT,
   price_mxn NUMERIC(10,2) NOT NULL CHECK (price_mxn > 0),
   status article_status NOT NULL DEFAULT 'available',
+  images JSONB NOT NULL DEFAULT '[]'::jsonb
+    CHECK (jsonb_typeof(images) = 'array')
+    CHECK (jsonb_array_length(images) <= 10),
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -114,6 +117,14 @@ FOR EACH ROW EXECUTE FUNCTION validate_article_type('computer');
 CREATE TRIGGER computer_articles_set_updated_at
 BEFORE UPDATE ON computer_articles
 FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+CREATE TABLE article_image_deletions (
+  storage_key TEXT PRIMARY KEY,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
 
 CREATE TABLE smart_glasses_articles (
   connectivity connectivity_type,

@@ -34,7 +34,7 @@ describe('CORS', () => {
 
     expect(response.headers['access-control-allow-origin']).toBe('https://admin.example.com');
     expect(response.headers['access-control-allow-credentials']).toBe('true');
-    expect(response.headers['access-control-allow-methods']).toBe('GET,POST,PATCH,DELETE,OPTIONS');
+    expect(response.headers['access-control-allow-methods']).toBe('GET,POST,PUT,PATCH,DELETE,OPTIONS');
     expect(response.headers['access-control-allow-headers']).toBe('Content-Type,Accept');
     expect(handler).not.toHaveBeenCalled();
   });

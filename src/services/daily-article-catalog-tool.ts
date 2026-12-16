@@ -1,6 +1,7 @@
 import { tool } from 'langchain';
 import { z } from 'zod';
 import { articleTypeSchema } from '../models/article.model.js';
+import { toPublicArticle } from '../models/article-public.model.js';
 import type { DailyArticleCatalogService } from './daily-article-catalog.service.js';
 
 const searchDailyArticlesSchema = z.object({
@@ -27,7 +28,7 @@ export function createDailyArticleCatalogTool(catalog: DailyArticleCatalogServic
           status: 'ok',
           date: result.date,
           timeZone: result.timeZone,
-          articles: result.articles,
+          articles: result.articles.map(toPublicArticle),
           total: result.total,
           page: result.page,
           pageSize: result.pageSize,

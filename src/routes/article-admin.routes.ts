@@ -1,4 +1,6 @@
 import express, { Router } from 'express';
+import multer from 'multer';
+import { z } from 'zod';
 import type { NextFunction, Request, RequestHandler, Response } from 'express';
 import {
   articleIdSchema,
@@ -6,13 +8,21 @@ import {
   createArticleSchema,
   updateArticleSchema,
 } from '../models/article.model.js';
+import { toPublicArticle, toPublicArticlePage } from '../models/article-public.model.js';
 import type { AdminAuthService } from '../services/admin-auth.service.js';
 import {
   ArticleNotFoundError,
   ArticleTypeChangeError,
   type ArticleAdministrationService,
 } from '../services/article-administration.service.js';
-import { ArticleIdConflictError } from '../services/article-repository.js';
+import {
+  ArticleIdConflictError,
+  ArticleImageLimitError,
+  ArticleImageNotFoundError,
+} from '../services/article-repository.js';
+import { articleImageUpload } from './article-image-upload.js';
+import { InvalidArticleImageError } from '../services/article-image-processor.js';
+import { ArticleImageStorageUnavailableError } from '../services/article-image-storage.js';
 
 export function createArticleAdminRouter(
   administration: ArticleAdministrationService,
@@ -59,7 +69,7 @@ export function createArticleAdminRouter(
       ...(model === undefined ? {} : { model }),
     }).then(
       (articles) => {
-        response.status(200).json(articles);
+        response.status(200).json(toPublicArticlePage(articles));
       },
       (error: unknown) => {
         next(error);
@@ -75,7 +85,7 @@ export function createArticleAdminRouter(
     }
     administration.create(response.locals['actor'] as string, input.data).then(
       (article) => {
-        response.status(201).json(article);
+        response.status(201).json(toPublicArticle(article));
       },
       (error: unknown) => {
         next(error);
@@ -84,14 +94,14 @@ export function createArticleAdminRouter(
   });
 
   router.get('/:id', (request, response, next) => {
-    const id = articleIdSchema.safeParse(request.params.id);
+    const id = articleIdSchema.safeParse(request.params['id']);
     if (!id.success) {
       response.status(400).json({ error: 'Invalid article ID' });
       return;
     }
     administration.findById(id.data).then(
       (article) => {
-        response.status(200).json(article);
+        response.status(200).json(toPublicArticle(article));
       },
       (error: unknown) => {
         next(error);
@@ -100,7 +110,7 @@ export function createArticleAdminRouter(
   });
 
   router.patch('/:id', (request, response, next) => {
-    const id = articleIdSchema.safeParse(request.params.id);
+    const id = articleIdSchema.safeParse(request.params['id']);
     if (!id.success) {
       response.status(400).json({ error: 'Invalid article ID' });
       return;
@@ -112,7 +122,7 @@ export function createArticleAdminRouter(
     }
     administration.update(response.locals['actor'] as string, id.data, input.data).then(
       (article) => {
-        response.status(200).json(article);
+        response.status(200).json(toPublicArticle(article));
       },
       (error: unknown) => {
         next(error);
@@ -120,8 +130,60 @@ export function createArticleAdminRouter(
     );
   });
 
+  router.post('/:id/images', articleImageUpload, (request, response, next) => {
+    const id = articleIdSchema.safeParse(request.params['id']);
+    if (!id.success) {
+      response.status(400).json({ error: 'Invalid article ID' });
+      return;
+    }
+    if (!request.file) {
+      response.status(400).json({ error: 'Image file is required' });
+      return;
+    }
+    administration.addImage(response.locals['actor'] as string, id.data, request.file.buffer).then(
+      (article) => response.status(201).json(toPublicArticle(article)),
+      (error: unknown) => {
+        next(error);
+      },
+    );
+  });
+
+  router.put('/:id/images/:imageId', articleImageUpload, (request, response, next) => {
+    const id = articleIdSchema.safeParse(request.params['id']);
+    const imageId = z.uuid().safeParse(request.params['imageId']);
+    if (!id.success || !imageId.success) {
+      response.status(400).json({ error: 'Invalid article or image ID' });
+      return;
+    }
+    if (!request.file) {
+      response.status(400).json({ error: 'Image file is required' });
+      return;
+    }
+    administration.replaceImage(response.locals['actor'] as string, id.data, imageId.data, request.file.buffer).then(
+      (article) => response.status(200).json(toPublicArticle(article)),
+      (error: unknown) => {
+        next(error);
+      },
+    );
+  });
+
+  router.delete('/:id/images/:imageId', (request, response, next) => {
+    const id = articleIdSchema.safeParse(request.params['id']);
+    const imageId = z.uuid().safeParse(request.params['imageId']);
+    if (!id.success || !imageId.success) {
+      response.status(400).json({ error: 'Invalid article or image ID' });
+      return;
+    }
+    administration.removeImage(response.locals['actor'] as string, id.data, imageId.data).then(
+      (article) => response.status(200).json(toPublicArticle(article)),
+      (error: unknown) => {
+        next(error);
+      },
+    );
+  });
+
   router.delete('/:id', (request, response, next) => {
-    const id = articleIdSchema.safeParse(request.params.id);
+    const id = articleIdSchema.safeParse(request.params['id']);
     if (!id.success) {
       response.status(400).json({ error: 'Invalid article ID' });
       return;
@@ -139,6 +201,28 @@ export function createArticleAdminRouter(
   router.use((error: unknown, _request: Request, response: Response, next: NextFunction) => {
     if (response.headersSent) {
       next(error);
+      return;
+    }
+    if (error instanceof multer.MulterError) {
+      response.status(error.code === 'LIMIT_FILE_SIZE' ? 413 : 400).json({
+        error: error.code === 'LIMIT_FILE_SIZE' ? 'Image file is too large' : 'Invalid multipart payload',
+      });
+      return;
+    }
+    if (error instanceof InvalidArticleImageError) {
+      response.status(415).json({ error: 'Unsupported or invalid image' });
+      return;
+    }
+    if (error instanceof ArticleImageStorageUnavailableError) {
+      response.status(503).json({ error: 'Image storage is temporarily unavailable' });
+      return;
+    }
+    if (error instanceof ArticleImageLimitError) {
+      response.status(409).json({ error: 'Article image limit reached' });
+      return;
+    }
+    if (error instanceof ArticleImageNotFoundError) {
+      response.status(404).json({ error: 'Article image not found' });
       return;
     }
     if (typeof error === 'object' && error !== null && 'status' in error) {

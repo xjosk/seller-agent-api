@@ -34,6 +34,14 @@ BETTER_AUTH_SECRET=replace-with-a-long-random-secret
 BETTER_AUTH_URL=http://localhost:3000
 BETTER_AUTH_TRUSTED_ORIGINS=
 CORS_ALLOWED_ORIGINS=
+MINIO_ROOT_USER=un-usuario-root-seguro
+MINIO_ROOT_PASSWORD=un-password-root-seguro
+S3_ENDPOINT=http://localhost:9000
+S3_REGION=us-east-1
+S3_BUCKET=seller-agent-articles
+S3_ACCESS_KEY_ID=credencial-de-aplicacion
+S3_SECRET_ACCESS_KEY=secreto-de-aplicacion
+S3_PUBLIC_BASE_URL=http://localhost:9000/seller-agent-articles
 ```
 
 Después ejecuta las migraciones y la aplicación:
@@ -168,6 +176,43 @@ Las respuestas de error usan `{ "error": "..." }` sin detalles SQL:
 
 Cada creación, actualización o eliminación exitosa registra JSON con `event: "article.administration.mutation"`, actor, acción, ID, tipo, timestamp ISO y `result: "success"`. Las lecturas y mutaciones fallidas no emiten eventos de éxito.
 
+### Imágenes de artículos con MinIO
+
+MinIO se ejecuta como servicio S3 local en Docker; no se requiere una cuenta ni credenciales de AWS. `@aws-sdk/client-s3` solo actúa como cliente del protocolo. El volumen `minio_data` conserva los objetos al recrear el contenedor y `minio-init` crea el bucket, habilita exclusivamente descargas anónimas y configura un usuario de aplicación con permisos limitados. Las credenciales root se reservan para esa inicialización y administración.
+
+```bash
+docker compose -f docker-compose.dev.yaml up --build
+```
+
+Para ejecutar solo las dependencias y la API fuera de Docker, utiliza `S3_ENDPOINT=http://localhost:9000`. Dentro de Docker Compose el endpoint interno es `http://minio:9000`. `S3_PUBLIC_BASE_URL` es independiente y debe contener el origen público **y el bucket**, por ejemplo `https://files.example.com/seller-agent-articles`. Nunca se deriva del encabezado `Host`.
+
+En producción publica únicamente el endpoint de lectura mediante un reverse proxy HTTPS hacia MinIO; no expongas el puerto `9001` de la consola. Los respaldos deben incluir PostgreSQL y `minio_data`, y restaurarse de forma coordinada para que las URLs y objetos coincidan.
+
+Cada artículo admite hasta 10 imágenes ordenadas; la primera es la portada. Se aceptan JPEG, PNG y WebP reales de hasta 5 MiB. La API aplica orientación EXIF, elimina metadata, evita ampliar imágenes pequeñas, limita la salida a 1600 × 1600 y almacena WebP. Los nombres se generan como `articles/{articleId}/{imageUuid}.webp`, ignorando el nombre original. Las respuestas y el catálogo incluyen únicamente `id`, `url`, `width` y `height`, nunca la clave S3.
+
+| Método | Ruta | Resultado |
+|---|---|---|
+| `POST` | `/api/admin/articles/:id/images` | Añade una imagen y devuelve `201` |
+| `PUT` | `/api/admin/articles/:id/images/:imageId` | Reemplaza una imagen |
+| `DELETE` | `/api/admin/articles/:id/images/:imageId` | Elimina una imagen |
+
+```bash
+curl -X POST http://localhost:3000/api/admin/articles/42/images \
+  -H "Authorization: Bearer $ADMIN_SESSION_TOKEN" \
+  -F 'image=@./producto.jpg'
+
+curl -X PUT http://localhost:3000/api/admin/articles/42/images/7f58d44d-93f8-45ed-a2a4-e08a8dbd2e52 \
+  -H "Authorization: Bearer $ADMIN_SESSION_TOKEN" \
+  -F 'image=@./reemplazo.png'
+
+curl -X DELETE http://localhost:3000/api/admin/articles/42/images/7f58d44d-93f8-45ed-a2a4-e08a8dbd2e52 \
+  -H "Authorization: Bearer $ADMIN_SESSION_TOKEN"
+```
+
+Los esquemas generales de `POST` y `PATCH` no aceptan `images`. Las mutaciones bloquean la fila para conservar el array concurrente. Reemplazar, quitar una imagen o borrar un artículo encola las claves anteriores en `article_image_deletions` dentro de la misma transacción y elimina los objetos después del commit. Si MinIO falla, la entrada persistente conserva intentos y un nombre de error sin secretos; se reintenta al arrancar y cada 30 segundos. Si PostgreSQL falla tras una subida, la API elimina el objeto nuevo como compensación y también encola esa clave si la compensación falla.
+
+Los errores multipart usan `400` para archivos ausentes o payloads inválidos, `404` para artículo/imagen inexistente, `409` para el límite o IDs ambiguos, `413` para más de 5 MiB, `415` para formato/contenido inválido y `503` para MinIO no disponible. La autenticación se ejecuta antes del parser multipart.
+
 ### Añadir un tipo de artículo
 
 Un código nuevo en `article_types` no es suficiente. Cada extensión debe completar todos estos pasos:
@@ -252,7 +297,7 @@ No se crean administradores automáticamente al arrancar. Los administradores po
 
 Configura `CORS_ALLOWED_ORIGINS` con los orígenes exactos permitidos, separados por comas, por ejemplo `https://admin.example.com,https://ops.example.com`. No se admiten comodines ni se responde con `*`; una variable vacía deniega el acceso CORS a todos los orígenes. Las peticiones sin encabezado `Origin`, como los webhooks de Meta, no se ven afectadas.
 
-El middleware se ejecuta antes de Better Auth y de las rutas administrativas, incluidos los preflights `OPTIONS`. Admite credenciales, los métodos `GET`, `POST`, `PATCH`, `DELETE` y `OPTIONS`, y los encabezados de petición `Content-Type` y `Accept`. El encabezado `set-auth-token` no se expone a JavaScript mediante `Access-Control-Expose-Headers`.
+El middleware se ejecuta antes de Better Auth y de las rutas administrativas, incluidos los preflights `OPTIONS`. Admite credenciales, los métodos `GET`, `POST`, `PUT`, `PATCH`, `DELETE` y `OPTIONS`, y los encabezados de petición `Content-Type` y `Accept`. El encabezado `set-auth-token` no se expone a JavaScript mediante `Access-Control-Expose-Headers`.
 
 #### Cookie de sesión
 
@@ -362,6 +407,8 @@ Los errores usan `401` para sesiones ausentes o inválidas, `403` para usuarios 
 | `GET, PATCH, DELETE` | `/api/admin/faqs/:id` | Consulta, modificación y eliminación protegidas |
 | `GET, POST` | `/api/admin/articles` | Listado filtrado y creación polimórfica protegidos |
 | `GET, PATCH, DELETE` | `/api/admin/articles/:id` | Consulta, modificación y eliminación protegidas |
+| `POST` | `/api/admin/articles/:id/images` | Subida protegida de imagen WebP |
+| `PUT, DELETE` | `/api/admin/articles/:id/images/:imageId` | Reemplazo y eliminación protegidos |
 
 La guía completa, incluidos los ejemplos cURL y la configuración en Meta, está en **[docs/whatsapp-webhook.md](docs/whatsapp-webhook.md)**.
 
@@ -434,5 +481,7 @@ El historial se conserva mediante `PostgresSaver` y sobrevive a los reinicios de
 Los hilos permanecen aislados por `thread_id`. Varias instancias pueden compartir PostgreSQL, aunque la serialización de mutaciones administrativas continúa limitada a cada proceso. Los archivos SQLite previos no se importan ni se eliminan.
 
 Las pruebas reales del repositorio se habilitan con `TEST_DATABASE_URL`, que debe apuntar a una base PostgreSQL desechable con pgvector; sin esa variable se omiten únicamente esos casos de integración.
+
+Las pruebas de integración de imágenes requieren además un bucket MinIO desechable configurado con descarga pública y un usuario con permisos de lectura, escritura y borrado sobre ese bucket. Se configuran con `TEST_S3_ENDPOINT`, `TEST_S3_BUCKET`, `TEST_S3_ACCESS_KEY_ID`, `TEST_S3_SECRET_ACCESS_KEY`, `TEST_S3_PUBLIC_BASE_URL` y, opcionalmente, `TEST_S3_REGION` (por omisión `us-east-1`). Las pruebas verifican la metadata en PostgreSQL, el contenido físico de los objetos en MinIO, la descarga pública, el rechazo de escrituras anónimas y los reintentos de borrado.
 
 Los webhooks duplicados todavía pueden producir respuestas duplicadas y turnos repetidos en el historial, porque la deduplicación por `messages[].id` no está implementada. Los estados `sent`, `delivered`, `read`, etc. se reconocen con HTTP 200 sin ejecutar lógica conversacional.
