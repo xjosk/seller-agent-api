@@ -55,11 +55,42 @@ Respuesta:
 { "status": "ok" }
 ```
 
+## Catálogo polimórfico de artículos
+
+La migración `migrations/003_article_inheritance.sql` implementa herencia nativa de PostgreSQL. Cada artículo ocupa una única fila física en una de estas tablas hijas:
+
+| Tipo (`type`) | Tabla | Atributos específicos |
+|---|---|---|
+| `cell_phone` | `cell_phone_articles` | Almacenamiento, RAM, operador, liberación, SIM, batería y pantalla |
+| `computer` | `computer_articles` | RAM, almacenamiento, procesador, GPU, pantalla, sistema operativo, año y batería |
+| `smart_glasses` | `smart_glasses_articles` | Conectividad, cámara, batería, almacenamiento y audio |
+
+Todas heredan de `articles` mediante `INHERITS`. Una consulta sobre `articles` incluye a los descendientes; `ONLY articles` no los incluye. La secuencia compartida `article_id_seq` genera los identificadores `BIGINT`, aunque PostgreSQL no ofrece una restricción declarativa de unicidad global entre hijas. Cada hija declara explícitamente su PK, su FK hacia `article_types` y sus índices para estado, marca/modelo y fecha/ID.
+
+Los triggers rechazan inserciones directas en el padre, exigen el discriminador correcto, impiden cambiar `type` y renuevan `updated_at`. Las violaciones de tipo usan `SQLSTATE 45000`. Los checks de PostgreSQL mantienen precios positivos y porcentajes de batería entre 0 y 100.
+
+`src/models/article.model.ts` define esquemas Zod base y derivados, uniones discriminadas por `type` y entradas de creación estrictas. Las entidades usan camelCase, `id` y `priceMxn` como strings, fechas ISO y `null` para campos opcionales persistidos. La creación aplica los defaults de estado, liberación, cámara y audio.
+
+`PostgresArticleRepository` implementa creación, consulta, listado, actualización y borrado físico. El listado une las tablas conocidas, filtra por tipo/estado y por coincidencias parciales de marca/modelo sin distinguir mayúsculas, ordena por `createdAt DESC, id DESC` y pagina con un máximo de 100 elementos. Las actualizaciones reciben la entidad completa y conservan ID, tipo y fecha de creación. Un ID duplicado manualmente entre hijas produce `ArticleIdConflictError`; el repositorio nunca escoge ni borra arbitrariamente una de las filas.
+
+Esta capa no expone endpoints HTTP ni modifica la composición de la aplicación. El CRUD administrativo pertenece a SPEC 02.
+
+### Añadir un tipo de artículo
+
+Un código nuevo en `article_types` no es suficiente. Cada extensión debe completar todos estos pasos:
+
+1. Insertar el código en `article_types`.
+2. Crear la tabla hija con `INHERITS (articles)` y sus columnas específicas.
+3. Declarar explícitamente PK, FK, índices y triggers de tipo y `updated_at`.
+4. Extender los esquemas Zod base y las uniones discriminadas.
+5. Registrar la tabla en el mapa interno y en las consultas del repositorio.
+6. Añadir pruebas de validación, persistencia, filtros, triggers y constraints.
+
 ## Base de conocimiento FAQ
 
 Las FAQs, preguntas alternativas y embeddings se almacenan en PostgreSQL, configurado mediante `DATABASE_URL`. La misma base contiene los checkpoints de LangGraph, pero sus tablas son administradas exclusivamente por `PostgresSaver`. PostgreSQL comienza vacío: no se importan datos ni historiales desde los archivos SQLite anteriores, que se conservan fuera de uso.
 
-Las migraciones SQL versionadas de `migrations/` habilitan pgvector y crean `faqs`, `faq_questions` y el esquema de Better Auth. La pregunta principal usa posición `0` y las alternativas conservan su orden desde `1`. Eliminar una FAQ elimina sus preguntas y vectores en cascada.
+Las migraciones SQL versionadas de `migrations/` habilitan pgvector y crean `faqs`, `faq_questions`, la jerarquía de artículos y el esquema de Better Auth. La pregunta principal usa posición `0` y las alternativas conservan su orden desde `1`. Eliminar una FAQ elimina sus preguntas y vectores en cascada.
 
 No se calculan embeddings al arrancar ni se mantiene un índice vectorial en memoria. La búsqueda calcula `1 - (embedding <=> consulta)` dentro de PostgreSQL, toma la mejor pregunta por FAQ y compara las dos mejores FAQs para conservar la detección de empates. Las mutaciones generan únicamente los vectores de preguntas nuevas o modificadas y confirman datos y vectores en una sola transacción. Los cambios exclusivos de respuesta o disponibilidad reutilizan los vectores persistidos. Un fallo del proveedor o de PostgreSQL impide la mutación parcial.
 
@@ -236,6 +267,7 @@ src/
 ├── auth.config.ts                       # Entrada del CLI de Better Auth
 ├── app.ts                               # Composición de Express y handler /api/auth
 ├── models/
+│   ├── article.model.ts                 # Esquemas y unión polimórfica de artículos
 │   ├── faq.model.ts                     # Entidad y entradas administrativas
 │   ├── managed-knowledge.model.ts       # Metadata de procedencia y revalidación
 │   └── whatsapp-webhook.model.ts        # Contratos y esquemas de Meta
@@ -244,12 +276,14 @@ src/
 │   └── whatsapp-webhook.routes.ts       # GET de verificación y POST firmado
 └── services/
     ├── admin-auth.service.ts            # Resolución de sesión y rol admin
+    ├── article-repository.ts            # Contratos CRUD, listado y error de IDs ambiguos
     ├── conversation.service.ts          # Agente, middleware FAQ y memoria LangGraph
     ├── faq-administration.service.ts    # Mutaciones, auditoría y coordinación
     ├── faq-knowledge-base.service.ts    # Búsqueda semántica y preparación de vectores
     ├── faq-slug.ts                      # Generación y recorte de IDs semánticos
     ├── faq-repository.ts                # Puertos de persistencia y embeddings
     ├── postgres-database.ts             # Pool, transacciones y migraciones
+    ├── postgres-article-repository.ts   # Persistencia polimórfica con herencia PostgreSQL
     ├── postgres-faq-repository.ts       # Persistencia transaccional y pgvector
     ├── openai-faq-embedding-model.ts    # Adaptador de OpenAI Embeddings
     ├── whatsapp-conversation.service.ts # Adaptador y cola por remitente

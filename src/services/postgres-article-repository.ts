@@ -1,0 +1,350 @@
+import {
+  createArticleSchema,
+  type Article,
+  type ArticleStatus,
+  type ArticleType,
+  type CreateArticleInput,
+} from '../models/article.model.js';
+import {
+  ArticleIdConflictError,
+  type ArticleListQuery,
+  type ArticlePage,
+  type ArticleRepository,
+} from './article-repository.js';
+import { queryRows, type PostgresPool } from './postgres-database.js';
+
+interface BaseArticleRow {
+  readonly id: string;
+  readonly type: ArticleType;
+  readonly brand: string;
+  readonly product_line: string | null;
+  readonly generation: string | null;
+  readonly model: string;
+  readonly variant: string | null;
+  readonly description: string | null;
+  readonly price_mxn: string;
+  readonly status: ArticleStatus;
+  readonly created_at: Date;
+  readonly updated_at: Date;
+}
+
+interface CellPhoneArticleRow extends BaseArticleRow {
+  readonly type: 'cell_phone';
+  readonly storage_gb: number | null;
+  readonly ram_gb: number | null;
+  readonly carrier: 'unlocked' | 'at&t' | 'telcel' | 'movistar' | 'other' | null;
+  readonly is_factory_unlocked: boolean;
+  readonly sim_type: 'esim' | 'sim_tray' | 'both' | null;
+  readonly battery_percentage: number | null;
+  readonly screen_size_inches: string | null;
+}
+
+interface ComputerArticleRow extends BaseArticleRow {
+  readonly type: 'computer';
+  readonly ram_gb: number | null;
+  readonly storage_gb: number | null;
+  readonly storage_type: 'ssd' | 'hdd' | 'emmc' | null;
+  readonly processor: string | null;
+  readonly gpu: string | null;
+  readonly screen_size_inches: string | null;
+  readonly operating_system: string | null;
+  readonly model_year: number | null;
+  readonly battery_cycles: number | null;
+  readonly battery_percentage: number | null;
+}
+
+interface SmartGlassesArticleRow extends BaseArticleRow {
+  readonly type: 'smart_glasses';
+  readonly connectivity: 'bluetooth' | 'wifi' | 'both' | null;
+  readonly has_integrated_camera: boolean;
+  readonly camera_resolution: string | null;
+  readonly battery_mah: number | null;
+  readonly battery_life_hours: string | null;
+  readonly storage_gb: number | null;
+  readonly has_audio: boolean;
+}
+
+type ArticleRow = CellPhoneArticleRow | ComputerArticleRow | SmartGlassesArticleRow;
+
+function mapCommonFields(row: BaseArticleRow) {
+  return {
+    id: row.id,
+    brand: row.brand,
+    productLine: row.product_line,
+    generation: row.generation,
+    model: row.model,
+    variant: row.variant,
+    description: row.description,
+    priceMxn: row.price_mxn,
+    status: row.status,
+    createdAt: row.created_at.toISOString(),
+    updatedAt: row.updated_at.toISOString(),
+  };
+}
+
+function mapNumber(value: string | null): number | null {
+  return value === null ? null : Number(value);
+}
+
+export function mapArticleRow(row: ArticleRow): Article {
+  const common = mapCommonFields(row);
+  switch (row.type) {
+    case 'cell_phone':
+      return {
+        ...common,
+        type: row.type,
+        storageGb: row.storage_gb,
+        ramGb: row.ram_gb,
+        carrier: row.carrier,
+        isFactoryUnlocked: row.is_factory_unlocked,
+        simType: row.sim_type,
+        batteryPercentage: row.battery_percentage,
+        screenSizeInches: mapNumber(row.screen_size_inches),
+      };
+    case 'computer':
+      return {
+        ...common,
+        type: row.type,
+        ramGb: row.ram_gb,
+        storageGb: row.storage_gb,
+        storageType: row.storage_type,
+        processor: row.processor,
+        gpu: row.gpu,
+        screenSizeInches: mapNumber(row.screen_size_inches),
+        operatingSystem: row.operating_system,
+        modelYear: row.model_year,
+        batteryCycles: row.battery_cycles,
+        batteryPercentage: row.battery_percentage,
+      };
+    case 'smart_glasses':
+      return {
+        ...common,
+        type: row.type,
+        connectivity: row.connectivity,
+        hasIntegratedCamera: row.has_integrated_camera,
+        cameraResolution: row.camera_resolution,
+        batteryMah: row.battery_mah,
+        batteryLifeHours: mapNumber(row.battery_life_hours),
+        storageGb: row.storage_gb,
+        hasAudio: row.has_audio,
+      };
+  }
+}
+
+const filteredArticlesCte = `
+  WITH all_articles AS (
+    SELECT id, type, brand, product_line, generation, model, variant, description,
+      price_mxn, status, created_at, updated_at,
+      storage_gb, ram_gb, carrier, is_factory_unlocked, sim_type, battery_percentage, screen_size_inches,
+      NULL::storage_type AS storage_type, NULL::VARCHAR AS processor, NULL::VARCHAR AS gpu,
+      NULL::VARCHAR AS operating_system, NULL::SMALLINT AS model_year, NULL::SMALLINT AS battery_cycles,
+      NULL::connectivity_type AS connectivity, NULL::BOOLEAN AS has_integrated_camera,
+      NULL::VARCHAR AS camera_resolution, NULL::SMALLINT AS battery_mah,
+      NULL::NUMERIC AS battery_life_hours, NULL::BOOLEAN AS has_audio
+    FROM cell_phone_articles
+    UNION ALL
+    SELECT id, type, brand, product_line, generation, model, variant, description,
+      price_mxn, status, created_at, updated_at,
+      storage_gb, ram_gb, NULL::mobile_carrier AS carrier, NULL::BOOLEAN AS is_factory_unlocked,
+      NULL::sim_type AS sim_type, battery_percentage, screen_size_inches,
+      storage_type, processor, gpu, operating_system, model_year, battery_cycles,
+      NULL::connectivity_type AS connectivity, NULL::BOOLEAN AS has_integrated_camera,
+      NULL::VARCHAR AS camera_resolution, NULL::SMALLINT AS battery_mah,
+      NULL::NUMERIC AS battery_life_hours, NULL::BOOLEAN AS has_audio
+    FROM computer_articles
+    UNION ALL
+    SELECT id, type, brand, product_line, generation, model, variant, description,
+      price_mxn, status, created_at, updated_at,
+      storage_gb, NULL::SMALLINT AS ram_gb, NULL::mobile_carrier AS carrier,
+      NULL::BOOLEAN AS is_factory_unlocked, NULL::sim_type AS sim_type,
+      NULL::SMALLINT AS battery_percentage, NULL::NUMERIC AS screen_size_inches,
+      NULL::storage_type AS storage_type, NULL::VARCHAR AS processor, NULL::VARCHAR AS gpu,
+      NULL::VARCHAR AS operating_system, NULL::SMALLINT AS model_year, NULL::SMALLINT AS battery_cycles,
+      connectivity, has_integrated_camera, camera_resolution, battery_mah, battery_life_hours, has_audio
+    FROM smart_glasses_articles
+  ), filtered_articles AS (
+    SELECT * FROM all_articles
+    WHERE ($1::TEXT IS NULL OR type = $1)
+      AND ($2::article_status IS NULL OR status = $2)
+      AND ($3::TEXT IS NULL OR brand ILIKE '%' || $3 || '%')
+      AND ($4::TEXT IS NULL OR model ILIKE '%' || $4 || '%')
+  )
+`;
+
+const articleTables = {
+  cell_phone: 'cell_phone_articles',
+  computer: 'computer_articles',
+  smart_glasses: 'smart_glasses_articles',
+} as const satisfies Record<ArticleType, string>;
+
+export class PostgresArticleRepository implements ArticleRepository {
+  constructor(private readonly pool: PostgresPool) {}
+
+  async create(input: CreateArticleInput): Promise<Article> {
+    const article = createArticleSchema.parse(input);
+    switch (article.type) {
+      case 'cell_phone': {
+        const rows = await queryRows<CellPhoneArticleRow>(this.pool, `
+          INSERT INTO cell_phone_articles (
+            type, brand, product_line, generation, model, variant, description, price_mxn, status,
+            storage_gb, ram_gb, carrier, is_factory_unlocked, sim_type, battery_percentage, screen_size_inches
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+          RETURNING *
+        `, [
+          article.type, article.brand, article.productLine ?? null, article.generation ?? null,
+          article.model, article.variant ?? null, article.description ?? null, article.priceMxn,
+          article.status, article.storageGb ?? null, article.ramGb ?? null, article.carrier ?? null,
+          article.isFactoryUnlocked, article.simType ?? null, article.batteryPercentage ?? null,
+          article.screenSizeInches ?? null,
+        ]);
+        const row = rows[0];
+        if (!row) throw new Error('PostgreSQL did not return the created article');
+        return mapArticleRow(row);
+      }
+      case 'computer': {
+        const rows = await queryRows<ComputerArticleRow>(this.pool, `
+          INSERT INTO computer_articles (
+            type, brand, product_line, generation, model, variant, description, price_mxn, status,
+            ram_gb, storage_gb, storage_type, processor, gpu, screen_size_inches, operating_system,
+            model_year, battery_cycles, battery_percentage
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
+          RETURNING *
+        `, [
+          article.type, article.brand, article.productLine ?? null, article.generation ?? null,
+          article.model, article.variant ?? null, article.description ?? null, article.priceMxn,
+          article.status, article.ramGb ?? null, article.storageGb ?? null, article.storageType ?? null,
+          article.processor ?? null, article.gpu ?? null, article.screenSizeInches ?? null,
+          article.operatingSystem ?? null, article.modelYear ?? null, article.batteryCycles ?? null,
+          article.batteryPercentage ?? null,
+        ]);
+        const row = rows[0];
+        if (!row) throw new Error('PostgreSQL did not return the created article');
+        return mapArticleRow(row);
+      }
+      case 'smart_glasses': {
+        const rows = await queryRows<SmartGlassesArticleRow>(this.pool, `
+          INSERT INTO smart_glasses_articles (
+            type, brand, product_line, generation, model, variant, description, price_mxn, status,
+            connectivity, has_integrated_camera, camera_resolution, battery_mah,
+            battery_life_hours, storage_gb, has_audio
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+          RETURNING *
+        `, [
+          article.type, article.brand, article.productLine ?? null, article.generation ?? null,
+          article.model, article.variant ?? null, article.description ?? null, article.priceMxn,
+          article.status, article.connectivity ?? null, article.hasIntegratedCamera,
+          article.cameraResolution ?? null, article.batteryMah ?? null, article.batteryLifeHours ?? null,
+          article.storageGb ?? null, article.hasAudio,
+        ]);
+        const row = rows[0];
+        if (!row) throw new Error('PostgreSQL did not return the created article');
+        return mapArticleRow(row);
+      }
+    }
+  }
+
+  async findById(id: string): Promise<Article | null> {
+    const [cellPhones, computers, smartGlasses] = await Promise.all([
+      queryRows<CellPhoneArticleRow>(this.pool, 'SELECT * FROM cell_phone_articles WHERE id = $1', [id]),
+      queryRows<ComputerArticleRow>(this.pool, 'SELECT * FROM computer_articles WHERE id = $1', [id]),
+      queryRows<SmartGlassesArticleRow>(this.pool, 'SELECT * FROM smart_glasses_articles WHERE id = $1', [id]),
+    ]);
+    const rows: ArticleRow[] = [...cellPhones, ...computers, ...smartGlasses];
+    if (rows.length > 1) throw new ArticleIdConflictError(id);
+    const row = rows[0];
+    return row ? mapArticleRow(row) : null;
+  }
+
+  async list(query: ArticleListQuery): Promise<ArticlePage> {
+    const page = Math.max(1, Math.trunc(query.page));
+    const pageSize = Number.isFinite(query.pageSize)
+      ? Math.min(100, Math.max(1, Math.trunc(query.pageSize)))
+      : 20;
+    const filterValues = [query.type ?? null, query.status ?? null, query.brand ?? null, query.model ?? null];
+    const [countRows, rows] = await Promise.all([
+      queryRows<{ total: number }>(this.pool,
+        `${filteredArticlesCte} SELECT COUNT(*)::INT AS total FROM filtered_articles`, filterValues),
+      queryRows<ArticleRow>(this.pool, `
+        ${filteredArticlesCte}
+        SELECT * FROM filtered_articles
+        ORDER BY created_at DESC, id DESC
+        LIMIT $5 OFFSET $6
+      `, [...filterValues, pageSize, (page - 1) * pageSize]),
+    ]);
+
+    return {
+      articles: rows.map(mapArticleRow),
+      total: countRows[0]?.total ?? 0,
+      page,
+      pageSize,
+    };
+  }
+
+  async update(article: Article): Promise<Article | null> {
+    const current = await this.findById(article.id);
+    if (!current || current.type !== article.type) return null;
+
+    switch (article.type) {
+      case 'cell_phone': {
+        const rows = await queryRows<CellPhoneArticleRow>(this.pool, `
+          UPDATE cell_phone_articles SET
+            brand = $2, product_line = $3, generation = $4, model = $5, variant = $6,
+            description = $7, price_mxn = $8, status = $9, storage_gb = $10, ram_gb = $11,
+            carrier = $12, is_factory_unlocked = $13, sim_type = $14,
+            battery_percentage = $15, screen_size_inches = $16
+          WHERE id = $1 RETURNING *
+        `, [
+          article.id, article.brand, article.productLine, article.generation, article.model,
+          article.variant, article.description, article.priceMxn, article.status, article.storageGb,
+          article.ramGb, article.carrier, article.isFactoryUnlocked, article.simType,
+          article.batteryPercentage, article.screenSizeInches,
+        ]);
+        const row = rows[0];
+        return row ? mapArticleRow(row) : null;
+      }
+      case 'computer': {
+        const rows = await queryRows<ComputerArticleRow>(this.pool, `
+          UPDATE computer_articles SET
+            brand = $2, product_line = $3, generation = $4, model = $5, variant = $6,
+            description = $7, price_mxn = $8, status = $9, ram_gb = $10, storage_gb = $11,
+            storage_type = $12, processor = $13, gpu = $14, screen_size_inches = $15,
+            operating_system = $16, model_year = $17, battery_cycles = $18, battery_percentage = $19
+          WHERE id = $1 RETURNING *
+        `, [
+          article.id, article.brand, article.productLine, article.generation, article.model,
+          article.variant, article.description, article.priceMxn, article.status, article.ramGb,
+          article.storageGb, article.storageType, article.processor, article.gpu, article.screenSizeInches,
+          article.operatingSystem, article.modelYear, article.batteryCycles, article.batteryPercentage,
+        ]);
+        const row = rows[0];
+        return row ? mapArticleRow(row) : null;
+      }
+      case 'smart_glasses': {
+        const rows = await queryRows<SmartGlassesArticleRow>(this.pool, `
+          UPDATE smart_glasses_articles SET
+            brand = $2, product_line = $3, generation = $4, model = $5, variant = $6,
+            description = $7, price_mxn = $8, status = $9, connectivity = $10,
+            has_integrated_camera = $11, camera_resolution = $12, battery_mah = $13,
+            battery_life_hours = $14, storage_gb = $15, has_audio = $16
+          WHERE id = $1 RETURNING *
+        `, [
+          article.id, article.brand, article.productLine, article.generation, article.model,
+          article.variant, article.description, article.priceMxn, article.status, article.connectivity,
+          article.hasIntegratedCamera, article.cameraResolution, article.batteryMah,
+          article.batteryLifeHours, article.storageGb, article.hasAudio,
+        ]);
+        const row = rows[0];
+        return row ? mapArticleRow(row) : null;
+      }
+    }
+  }
+
+  async delete(id: string): Promise<boolean> {
+    const article = await this.findById(id);
+    if (!article) return false;
+    const result = await this.pool.query(
+      `DELETE FROM ${articleTables[article.type]} WHERE id = $1`, [id],
+    );
+    return result.rowCount === 1;
+  }
+}
