@@ -16,6 +16,32 @@ afterEach(() => {
   vi.unstubAllEnvs();
 });
 
+describe('Swagger documentation', () => {
+  it('serves the UI, its assets and the matching OpenAPI document', async () => {
+    const app = createApp({ whatsApp });
+
+    await request(app).get('/api-docs').expect(301).expect('Location', '/api-docs/');
+    await request(app).get('/api-docs/').expect(200).expect('Content-Type', /html/)
+      .expect(/swagger-ui-bundle\.js/);
+    await request(app).get('/api-docs/swagger-ui-bundle.js').expect(200);
+    await request(app).get('/api-docs/swagger-ui-init.js').expect(200).expect(/"url": "\/openapi\.json"/);
+    const spec = await request(app).get('/openapi.json').expect(200).expect('Content-Type', /json/);
+    const document = spec.body as { paths: Record<string, unknown> };
+
+    expect(document).toMatchObject({
+      openapi: '3.1.0',
+      paths: {
+        '/health': { get: { responses: { 200: { description: 'Servidor disponible.' } } } },
+        '/webhooks/whatsapp': { post: { security: [{ whatsAppSignature: [] }] } },
+      },
+    });
+    expect(document.paths).not.toHaveProperty('/api/admin/articles');
+    expect(document.paths).not.toHaveProperty('/api/auth/sign-in/email');
+    expect(spec.text).not.toContain(whatsApp.appSecret);
+    expect(spec.text).not.toContain(whatsApp.verifyToken);
+  });
+});
+
 describe('CORS', () => {
   it('handles an allowed preflight before Better Auth with credentials, methods and headers', async () => {
     const { auth, handler } = authHandler(() => Promise.resolve(Response.json({ ok: true })));
@@ -125,6 +151,25 @@ describe('article administration composition', () => {
 
     await request(app).get('/api/admin/articles').expect(200, page);
     expect(administration.list).toHaveBeenCalledWith({ page: 1, pageSize: 20 });
+
+    const spec = await request(app).get('/openapi.json').expect(200);
+    expect(spec.body).toMatchObject({
+      paths: {
+        '/api/admin/articles/{id}/images': {
+          post: {
+            security: [{ bearerSession: [] }, { cookieSession: [] }],
+            requestBody: {
+              content: {
+                'multipart/form-data': {
+                  schema: { required: ['image'], properties: { image: { type: 'string', format: 'binary' } } },
+                },
+              },
+            },
+          },
+        },
+      },
+    });
+    expect(spec.text).not.toContain('"key"');
   });
 });
 

@@ -2,7 +2,9 @@ import express from 'express';
 import type { Express, NextFunction, Request, Response } from 'express';
 import cors from 'cors';
 import { toNodeHandler } from 'better-auth/node';
+import swaggerUi from 'swagger-ui-express';
 import type { Auth } from './auth.js';
+import { createOpenApiDocument } from './openapi.js';
 import type { WhatsAppMessageHandler } from './models/whatsapp-webhook.model.js';
 import {
   createWhatsAppWebhookRouter,
@@ -90,6 +92,21 @@ export function createApp(options: CreateAppOptions): Express {
       ),
     );
   }
+
+  const openApi = createOpenApiDocument({
+    auth: options.auth !== undefined,
+    articles: options.articleAdmin !== undefined,
+    faqs: options.faqAdmin !== undefined,
+  });
+  const swaggerOptions = {
+    customSiteTitle: 'Seller Agent API',
+    swaggerOptions: { url: '/openapi.json', deepLinking: true, validatorUrl: null },
+  };
+  app.get('/openapi.json', (_request, response) => {
+    response.json(openApi);
+  });
+  app.use('/api-docs', swaggerUi.serveFiles(undefined, swaggerOptions));
+  app.get('/api-docs', swaggerUi.setup(null, swaggerOptions));
 
   app.use((_request, response) => {
     response.status(404).json({ error: 'Not found' });

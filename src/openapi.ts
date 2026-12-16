@@ -1,0 +1,377 @@
+import { z } from 'zod';
+import {
+  articleIdSchema,
+  articleListQuerySchema,
+  cellPhoneArticleSchema,
+  computerArticleSchema,
+  createArticleSchema,
+  smartGlassesArticleSchema,
+  updateArticleSchema,
+} from './models/article.model.js';
+import type { ArticleType, CreateArticleInput } from './models/article.model.js';
+import { publicArticleImagesSchema } from './models/article-image.model.js';
+import { createFaqSchema, faqCollectionSchema, faqSchema, updateFaqSchema } from './models/faq.model.js';
+import { whatsAppWebhookSchema } from './models/whatsapp-webhook.model.js';
+import { MAX_IMAGE_FILE_BYTES } from './services/article-image-processor.js';
+
+function schema(model: z.ZodType, io: 'input' | 'output' = 'output') {
+  const definition = z.toJSONSchema(model, { io });
+  delete definition.$schema;
+  return definition;
+}
+
+type JsonExample = { summary: string; value: object };
+
+function json(definition: object, examples?: Record<string, JsonExample>) {
+  return { content: { 'application/json': { schema: definition, ...(examples && { examples }) } } };
+}
+
+function body(definition: object, description: string, examples?: Record<string, JsonExample>) {
+  return { required: true, description, ...json(definition, examples) };
+}
+
+function response(description: string, definition?: object) {
+  return { description, ...(definition && json(definition)) };
+}
+
+function error(description: string) {
+  return response(description, {
+    type: 'object',
+    required: ['error'],
+    properties: { error: { type: 'string' } },
+  });
+}
+
+const adminSecurity = [{ bearerSession: [] }, { cookieSession: [] }];
+const serverError = error('Error interno del servidor.');
+const missingResource = error('El recurso no existe.');
+const payloadTooLarge = error('El cuerpo excede el límite permitido.');
+const adminErrors = {
+  401: error('Sesión ausente, inválida, expirada o revocada.'),
+  403: error('La sesión no tiene el rol admin.'),
+  500: serverError,
+};
+
+const publicArticle = schema(z.discriminatedUnion('type', [
+  cellPhoneArticleSchema.extend({ images: publicArticleImagesSchema }),
+  computerArticleSchema.extend({ images: publicArticleImagesSchema }),
+  smartGlassesArticleSchema.extend({ images: publicArticleImagesSchema }),
+]));
+const articleRef = { $ref: '#/components/schemas/Article' };
+const articleResponse = response('Artículo con sus imágenes públicas.', articleRef);
+const articleId = { name: 'id', in: 'path', required: true, schema: schema(articleIdSchema) };
+const imageId = { name: 'imageId', in: 'path', required: true, schema: schema(z.uuid()) };
+const faqId = { name: 'id', in: 'path', required: true, schema: { type: 'string' } };
+const articleFilters = articleListQuerySchema.shape;
+const articleQuery = [
+  { name: 'page', schema: { type: 'integer', minimum: 1, default: 1 } },
+  { name: 'pageSize', schema: { type: 'integer', minimum: 1, maximum: 100, default: 20 } },
+  { name: 'type', schema: schema(articleFilters.type.unwrap()) },
+  { name: 'status', schema: schema(articleFilters.status.unwrap()) },
+  { name: 'brand', schema: schema(articleFilters.brand.unwrap()) },
+  { name: 'model', schema: schema(articleFilters.model.unwrap()) },
+].map((parameter) => ({ in: 'query', ...parameter }));
+
+const imageBody = {
+  required: true,
+  description: `Un archivo JPEG, PNG o WebP de hasta ${String(MAX_IMAGE_FILE_BYTES / 1024 ** 2)} MiB.`,
+  content: {
+    'multipart/form-data': {
+      schema: {
+        type: 'object',
+        required: ['image'],
+        properties: { image: { type: 'string', format: 'binary' } },
+      },
+    },
+  },
+};
+const imageErrors = {
+  ...adminErrors,
+  400: error('Identificador o archivo multipart inválido.'),
+  404: missingResource,
+  413: payloadTooLarge,
+  415: error('Imagen inválida o formato no admitido.'),
+  503: error('Almacenamiento de imágenes temporalmente no disponible.'),
+};
+
+const articles = { tags: ['Artículos'], security: adminSecurity };
+const articleErrors = {
+  ...adminErrors,
+  400: error('ID, filtros o datos del artículo inválidos.'),
+};
+const articleConflict = error('ID de artículo ambiguo o intento de cambiar su tipo.');
+const createArticleExamples = {
+  cell_phone: {
+    summary: 'Celular',
+    value: {
+      type: 'cell_phone',
+      brand: 'Apple',
+      model: 'iPhone 17 Pro',
+      priceMxn: '25999.00',
+      storageGb: 256,
+      carrier: 'unlocked',
+      isFactoryUnlocked: true,
+      batteryPercentage: 98,
+    },
+  },
+  computer: {
+    summary: 'Computadora',
+    value: {
+      type: 'computer',
+      brand: 'Apple',
+      model: 'MacBook Air 13 M4',
+      priceMxn: '28999.00',
+      ramGb: 16,
+      storageGb: 512,
+      storageType: 'ssd',
+      processor: 'Apple M4',
+    },
+  },
+  smart_glasses: {
+    summary: 'Lentes inteligentes',
+    value: {
+      type: 'smart_glasses',
+      brand: 'Ray-Ban',
+      model: 'Ray-Ban Meta Wayfarer',
+      priceMxn: '8999.00',
+      connectivity: 'both',
+      hasIntegratedCamera: true,
+      cameraResolution: '12MP',
+      hasAudio: true,
+    },
+  },
+} satisfies {
+  [Type in ArticleType]: { summary: string; value: Extract<CreateArticleInput, { type: Type }> };
+};
+
+const articlePaths = {
+  '/api/admin/articles': {
+    get: {
+      ...articles, summary: 'Listar artículos', parameters: articleQuery,
+      responses: {
+        200: response('Página de artículos.', {
+          type: 'object',
+          required: ['articles', 'total', 'page', 'pageSize'],
+          properties: {
+            articles: { type: 'array', items: articleRef },
+            total: { type: 'integer', minimum: 0 },
+            page: { type: 'integer', minimum: 1 },
+            pageSize: { type: 'integer', minimum: 1, maximum: 100 },
+          },
+        }),
+        ...articleErrors,
+      },
+    },
+    post: {
+      ...articles, summary: 'Crear un artículo',
+      requestBody: body(
+        schema(createArticleSchema, 'input'),
+        'El campo type determina los atributos admitidos.',
+        createArticleExamples,
+      ),
+      responses: { 201: articleResponse, ...articleErrors, 413: payloadTooLarge },
+    },
+  },
+  '/api/admin/articles/{id}': {
+    parameters: [articleId],
+    get: {
+      ...articles, summary: 'Consultar un artículo',
+      responses: { 200: articleResponse, ...articleErrors, 404: missingResource, 409: articleConflict },
+    },
+    patch: {
+      ...articles, summary: 'Actualizar un artículo',
+      requestBody: body(
+        { ...schema(updateArticleSchema, 'input'), minProperties: 2 },
+        'Incluye el type actual y al menos un campo mutable.',
+      ),
+      responses: {
+        200: articleResponse, ...articleErrors, 404: missingResource, 409: articleConflict, 413: payloadTooLarge,
+      },
+    },
+    delete: {
+      ...articles, summary: 'Eliminar un artículo',
+      responses: { 204: response('Artículo eliminado.'), ...articleErrors, 404: missingResource, 409: articleConflict },
+    },
+  },
+  '/api/admin/articles/{id}/images': {
+    parameters: [articleId],
+    post: {
+      ...articles, summary: 'Agregar una imagen', requestBody: imageBody,
+      responses: {
+        201: articleResponse, ...imageErrors, 409: error('Conflicto de ID de artículo o límite de imágenes alcanzado.'),
+      },
+    },
+  },
+  '/api/admin/articles/{id}/images/{imageId}': {
+    parameters: [articleId, imageId],
+    put: {
+      ...articles, summary: 'Reemplazar una imagen', requestBody: imageBody,
+      responses: { 200: articleResponse, ...imageErrors, 409: articleConflict },
+    },
+    delete: {
+      ...articles, summary: 'Eliminar una imagen',
+      responses: { 200: articleResponse, ...articleErrors, 404: missingResource, 409: articleConflict },
+    },
+  },
+};
+
+const faqs = { tags: ['FAQs'], security: adminSecurity };
+const faqResponse = response('FAQ persistida.', schema(faqSchema));
+const faqWriteErrors = {
+  ...adminErrors,
+  400: error('Datos de FAQ inválidos.'),
+  409: error('Ya existe una FAQ con ese identificador.'),
+  413: payloadTooLarge,
+  503: error('Índice de FAQs temporalmente no disponible.'),
+};
+const faqPaths = {
+  '/api/admin/faqs': {
+    get: {
+      ...faqs, summary: 'Listar FAQs',
+      responses: { 200: response('Colección de FAQs.', schema(faqCollectionSchema)), ...adminErrors },
+    },
+    post: {
+      ...faqs, summary: 'Crear una FAQ',
+      requestBody: body(schema(createFaqSchema, 'input'), 'El identificador se genera a partir de la pregunta.'),
+      responses: { 201: faqResponse, ...faqWriteErrors },
+    },
+  },
+  '/api/admin/faqs/{id}': {
+    parameters: [faqId],
+    get: {
+      ...faqs, summary: 'Consultar una FAQ',
+      responses: { 200: faqResponse, ...adminErrors, 404: missingResource },
+    },
+    patch: {
+      ...faqs, summary: 'Actualizar una FAQ',
+      requestBody: body({ ...schema(updateFaqSchema, 'input'), minProperties: 1 }, 'Incluye al menos un campo.'),
+      responses: { 200: faqResponse, ...faqWriteErrors, 404: missingResource },
+    },
+    delete: {
+      ...faqs, summary: 'Eliminar una FAQ',
+      responses: { 204: response('FAQ eliminada.'), ...adminErrors, 404: missingResource },
+    },
+  },
+};
+
+const auth = { tags: ['Sesión'] };
+const authPaths = {
+  '/api/auth/ok': {
+    get: {
+      ...auth, summary: 'Comprobar disponibilidad de autenticación',
+      responses: { 200: response('Autenticación disponible.', schema(z.object({ ok: z.boolean() }))) },
+    },
+  },
+  '/api/auth/sign-in/email': {
+    post: {
+      ...auth, summary: 'Iniciar sesión por correo',
+      requestBody: body(schema(z.object({
+        email: z.email(),
+        password: z.string().meta({ format: 'password' }),
+        rememberMe: z.boolean().default(true),
+        callbackURL: z.string().optional(),
+      }), 'input'), 'Credenciales de una cuenta existente.'),
+      responses: {
+        200: {
+          ...response('Sesión iniciada.', schema(z.object({
+            redirect: z.boolean(), token: z.string(), url: z.string().optional(), user: z.looseObject({}),
+          }))),
+          headers: {
+            'set-auth-token': { description: 'Token para Authorize (Bearer).', schema: { type: 'string' } },
+            'Set-Cookie': { description: 'Cookie de sesión.', schema: { type: 'string' } },
+          },
+        },
+        400: response('Cuerpo inválido.'),
+        401: response('Correo o contraseña incorrectos.'),
+        403: response('Inicio de sesión no permitido.'),
+      },
+    },
+  },
+  '/api/auth/get-session': {
+    get: {
+      ...auth, summary: 'Consultar la sesión actual', security: [...adminSecurity, {}],
+      responses: {
+        200: response('Sesión y usuario, o null si no hay sesión activa.', {
+          anyOf: [
+            {
+              type: 'object',
+              required: ['session', 'user'],
+              properties: { session: { type: 'object' }, user: { type: 'object' } },
+            },
+            { type: 'null' },
+          ],
+        }),
+      },
+    },
+  },
+  '/api/auth/sign-out': {
+    post: {
+      ...auth, summary: 'Cerrar la sesión actual', security: [...adminSecurity, {}],
+      responses: { 200: response('Sesión cerrada.', schema(z.object({ success: z.boolean() }))) },
+    },
+  },
+};
+
+export function createOpenApiDocument(options: {
+  readonly auth: boolean;
+  readonly articles: boolean;
+  readonly faqs: boolean;
+}) {
+  return {
+    openapi: '3.1.0',
+    info: { title: 'Seller Agent API', version: '0.1.0' },
+    paths: {
+      '/health': {
+        get: {
+          tags: ['Estado'], summary: 'Comprobar el estado del servidor',
+          responses: { 200: response('Servidor disponible.', schema(z.object({ status: z.literal('ok') }))) },
+        },
+      },
+      '/webhooks/whatsapp': {
+        get: {
+          tags: ['WhatsApp'], summary: 'Verificar el webhook',
+          parameters: [
+            { name: 'hub.mode', schema: { type: 'string', const: 'subscribe' } },
+            { name: 'hub.verify_token', schema: { type: 'string' } },
+            { name: 'hub.challenge', schema: { type: 'string', minLength: 1 } },
+          ].map((parameter) => ({ in: 'query', required: true, ...parameter })),
+          responses: {
+            200: { description: 'Valor de hub.challenge.', content: { 'text/plain': { schema: { type: 'string' } } } },
+            403: error('Verificación rechazada.'),
+          },
+        },
+        post: {
+          tags: ['WhatsApp'], summary: 'Recibir eventos de WhatsApp',
+          requestBody: body(schema(whatsAppWebhookSchema, 'input'), 'Evento JSON firmado por Meta (hasta 3 MiB).'),
+          security: [{ whatsAppSignature: [] }],
+          responses: {
+            200: response('Evento recibido.', schema(z.object({
+              status: z.literal('received'), messagesProcessed: z.number().int().nonnegative(),
+            }))),
+            400: error('JSON o evento inválido.'),
+            401: error('Firma ausente o inválida.'),
+            413: payloadTooLarge,
+            500: serverError,
+          },
+        },
+      },
+      ...(options.auth && authPaths),
+      ...(options.articles && articlePaths),
+      ...(options.faqs && faqPaths),
+    },
+    components: {
+      schemas: options.articles ? { Article: publicArticle } : {},
+      securitySchemes: {
+        bearerSession: { type: 'http', scheme: 'bearer' },
+        cookieSession: {
+          type: 'apiKey', in: 'cookie', name: 'better-auth.session_token',
+          description: 'El navegador envía la cookie al iniciar sesión en el mismo origen. En HTTPS lleva el prefijo __Secure-.',
+        },
+        whatsAppSignature: {
+          type: 'apiKey', in: 'header', name: 'X-Hub-Signature-256',
+          description: 'Firma HMAC-SHA256 del cuerpo original con el prefijo sha256=.',
+        },
+      },
+    },
+  };
+}
