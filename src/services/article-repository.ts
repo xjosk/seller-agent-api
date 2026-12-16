@@ -5,6 +5,11 @@ import type {
   CreateArticleInput,
 } from '../models/article.model.js';
 
+export interface ArticleActivityDay {
+  readonly date: string;
+  readonly timeZone: string;
+}
+
 export interface ArticleListQuery {
   readonly page: number;
   readonly pageSize: number;
@@ -12,6 +17,7 @@ export interface ArticleListQuery {
   readonly status?: ArticleStatus;
   readonly brand?: string;
   readonly model?: string;
+  readonly activityDay?: ArticleActivityDay;
 }
 
 export interface ArticlePage {

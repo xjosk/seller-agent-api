@@ -1,0 +1,42 @@
+import type {
+  ArticleListQuery,
+  ArticlePage,
+  ArticleRepository,
+} from './article-repository.js';
+
+export const ARTICLE_CATALOG_TIME_ZONE = 'America/Mexico_City';
+
+export type DailyArticleCatalogQuery = Omit<ArticleListQuery, 'status' | 'activityDay'>;
+
+export interface DailyArticleCatalogPage extends ArticlePage {
+  readonly date: string;
+  readonly timeZone: typeof ARTICLE_CATALOG_TIME_ZONE;
+}
+
+function localDate(date: Date): string {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: ARTICLE_CATALOG_TIME_ZONE,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(date);
+  const values = Object.fromEntries(parts.map((part) => [part.type, part.value]));
+  return `${values['year'] ?? ''}-${values['month'] ?? ''}-${values['day'] ?? ''}`;
+}
+
+export class DailyArticleCatalogService {
+  constructor(
+    private readonly repository: ArticleRepository,
+    private readonly now: () => Date = () => new Date(),
+  ) {}
+
+  async list(query: DailyArticleCatalogQuery): Promise<DailyArticleCatalogPage> {
+    const date = localDate(this.now());
+    const result = await this.repository.list({
+      ...query,
+      status: 'available',
+      activityDay: { date, timeZone: ARTICLE_CATALOG_TIME_ZONE },
+    });
+    return { ...result, date, timeZone: ARTICLE_CATALOG_TIME_ZONE };
+  }
+}

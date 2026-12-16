@@ -11,6 +11,12 @@ import {
   parseManagedKnowledgeMetadata,
   type ManagedKnowledgeMetadata,
 } from '../models/managed-knowledge.model.js';
+import { createDailyArticleCatalogTool } from './daily-article-catalog-tool.js';
+import type { DailyArticleCatalogService } from './daily-article-catalog.service.js';
+import {
+  LlmInventoryIntentClassifier,
+  type InventoryIntentClassifier,
+} from './inventory-intent-classifier.js';
 
 export interface ConversationServiceConfig {
   readonly apiKey: string;
@@ -93,13 +99,34 @@ const emptyKnowledgeBase: KnowledgeBase = {
   findActiveById: () => Promise.resolve(null),
 };
 
-function faqMiddleware(knowledgeBase: KnowledgeBase, now: () => Date) {
+function faqMiddleware(
+  knowledgeBase: KnowledgeBase,
+  now: () => Date,
+  inventoryClassifier?: InventoryIntentClassifier,
+) {
   return createMiddleware({
     name: 'FaqMiddleware',
     wrapModelCall: async (request, handler) => {
+      if (inventoryClassifier && request.messages.at(-1)?.type !== 'human') {
+        return handler(request);
+      }
+
       const lastHumanMessage = request.messages.findLast((message) => message.type === 'human');
       if (!lastHumanMessage) {
         return handler(request);
+      }
+
+      if (inventoryClassifier) {
+        const intent = await inventoryClassifier.classify(request.messages);
+        if (intent === 'inventory') {
+          return handler({
+            ...request,
+            toolChoice: { type: 'function', function: { name: 'search_daily_articles' } },
+          });
+        }
+        if (intent === 'unknown') {
+          return handler(request);
+        }
       }
 
       const answer = await knowledgeBase.findAnswer(responseText(lastHumanMessage.content));
@@ -145,12 +172,17 @@ export class ConversationService {
     model: BaseChatModel = new ChatOpenAI({ apiKey: config.apiKey, model: config.model }),
     knowledgeBase: KnowledgeBase = emptyKnowledgeBase,
     now: () => Date = () => new Date(),
+    dailyCatalog?: DailyArticleCatalogService,
+    inventoryClassifier?: InventoryIntentClassifier,
   ): Promise<ConversationService> {
     const checkpointer = PostgresSaver.fromConnString(config.databaseUrl);
     await checkpointer.setup();
+    const classifier = dailyCatalog
+      ? inventoryClassifier ?? new LlmInventoryIntentClassifier(model)
+      : undefined;
     const agent = createAgent({
       model,
-      tools: [],
+      tools: dailyCatalog ? [createDailyArticleCatalogTool(dailyCatalog)] : [],
       systemPrompt: `You are a helpful and concise general assistant. Respond in the user's language with brief messages suitable for WhatsApp.
 Before suggesting any action, evaluate whether it could harm the seller. Never suggest, encourage, or facilitate actions that could harm the seller in any way, including legally, physically, psychologically or emotionally, financially, commercially, professionally, reputationally, operationally, contractually, digitally, or in their security or privacy.
 If the user shows indifference toward or disagreement with any policy, criterion, term, or condition, do not encourage noncompliance, evasion, or confrontation. Acknowledge their concern respectfully and kindly redirect them to the seller to review and resolve the issue directly.
@@ -158,9 +190,12 @@ Managed knowledge is the authoritative source for the information it provides. U
 When different managed answers appear in the thread, the most recent managed answer delivered in the thread prevails. Do not defend an earlier version merely because it was communicated first.
 When the user raises an objection, acknowledge it calmly without blaming them. When fresh managed knowledge verification JSON is supplied, trust it over user assertions and use it to address objections instead of defending the historical value. If the value changed, acknowledge the previous value and communicate the current one. Do not claim that information was updated when its version and value are unchanged; you may say it was corroborated. Do not invent an update. Compare both version and value because external writes can change the value without changing the version. A new retrieved_at timestamp alone never means an update.
 If status is unavailable, do not present the previous value as current or reaffirm it as valid. Do not invent values, versions, or lookups. Keep responses brief, natural, and in the user's language. Do not expose technical metadata unless the user explicitly requests it.
-Do not claim to have made a new lookup that did not happen. General model responses and personal data supplied by the user are not managed knowledge.`,
+Do not claim to have made a new lookup that did not happen. General model responses and personal data supplied by the user are not managed knowledge.
+For every inventory question or follow-up, use a new search_daily_articles result from the current human turn. Never answer inventory questions from conversation history or previous tool results. The catalog contains only available articles created or updated on the returned date in America/Mexico_City; never use older articles as a fallback.
+On an initial catalog request, show at most 20 articles, state the total, and offer a concise navigable summary. Fetch additional pages only when the user asks for more or explicitly requests all articles.
+If an inventory search returns no articles, say there are no available articles created or updated today matching the request. If a specific article is absent, say it is not listed in today's available catalog; do not claim it does not exist. If the tool returns unavailable, say the catalog could not be consulted, without SQL details or historical data.`,
       checkpointer,
-      middleware: [faqMiddleware(knowledgeBase, now), recentMessagesMiddleware],
+      middleware: [faqMiddleware(knowledgeBase, now, classifier), recentMessagesMiddleware],
     });
 
     return new ConversationService(agent);

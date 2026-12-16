@@ -426,6 +426,62 @@ describePostgres('PostgresArticleRepository listing (requires TEST_DATABASE_URL)
     expect(modelMatches.articles[0]?.id).toBe(third.id);
     expect(modelMatches.pageSize).toBe(100);
   });
+
+  it('filters activity by the local day, including creations, updates and midnight boundaries', async () => {
+    const brand = `Daily-${randomUUID()}`;
+    const articles = await Promise.all([
+      repository.create({ type: 'cell_phone', brand, model: 'Created today', priceMxn: '100.00' }),
+      repository.create({ type: 'computer', brand, model: 'Updated today', priceMxn: '200.00' }),
+      repository.create({ type: 'smart_glasses', brand, model: 'Other day', priceMxn: '300.00' }),
+      repository.create({ type: 'cell_phone', brand, model: 'Local midnight', priceMxn: '400.00' }),
+      repository.create({ type: 'cell_phone', brand, model: 'Before midnight', priceMxn: '500.00' }),
+      repository.create({ type: 'cell_phone', brand, model: 'Next midnight', priceMxn: '600.00' }),
+      repository.create({
+        type: 'cell_phone', brand, model: 'Reserved today', priceMxn: '700.00', status: 'reserved',
+      }),
+    ]);
+    const timestamps = [
+      ['2026-12-01T12:00:00Z', '2026-12-16T12:00:00Z'],
+      ['2026-12-01T12:00:00Z', '2026-12-16T18:00:00Z'],
+      ['2026-12-15T12:00:00Z', '2026-12-15T18:00:00Z'],
+      ['2026-12-16T06:00:00Z', '2026-12-16T06:00:00Z'],
+      ['2026-12-16T05:59:59Z', '2026-12-16T05:59:59Z'],
+      ['2026-12-17T06:00:00Z', '2026-12-17T06:00:00Z'],
+      ['2026-12-16T12:00:00Z', '2026-12-16T12:00:00Z'],
+    ];
+    await Promise.all(articles.map((article, index) => pool.query(
+      'UPDATE articles SET created_at = $1, updated_at = $2 WHERE id = $3',
+      [...(timestamps[index] ?? []), article.id],
+    )));
+
+    const result = await repository.list({
+      page: 1,
+      pageSize: 20,
+      brand,
+      status: 'available',
+      activityDay: { date: '2026-12-16', timeZone: 'America/Mexico_City' },
+    });
+
+    expect(result.total).toBe(4);
+    expect(result.articles.map(({ id }) => id)).toEqual(expect.arrayContaining(
+      articles.slice(0, 4).map(({ id }) => id),
+    ));
+    expect(result.articles.map(({ id }) => id)).not.toEqual(expect.arrayContaining(
+      articles.slice(4).map(({ id }) => id),
+    ));
+
+    const updatedComputers = await repository.list({
+      page: 1,
+      pageSize: 20,
+      brand,
+      status: 'available',
+      type: 'computer',
+      model: 'updated',
+      activityDay: { date: '2026-12-16', timeZone: 'America/Mexico_City' },
+    });
+    expect(updatedComputers.total).toBe(1);
+    expect(updatedComputers.articles[0]?.id).toBe(articles[1].id);
+  });
 });
 
 describePostgres('PostgresArticleRepository mutations (requires TEST_DATABASE_URL)', () => {

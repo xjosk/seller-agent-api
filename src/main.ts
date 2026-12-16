@@ -3,6 +3,7 @@ import { createAuth } from './auth.js';
 import { AdminAuthService } from './services/admin-auth.service.js';
 import { ArticleAdministrationService } from './services/article-administration.service.js';
 import { ConversationService } from './services/conversation.service.js';
+import { DailyArticleCatalogService } from './services/daily-article-catalog.service.js';
 import { FaqAdministrationService } from './services/faq-administration.service.js';
 import {
   parseFaqSimilarityThreshold,
@@ -39,6 +40,7 @@ const apiKey = requiredEnvironmentVariable('OPENAI_API_KEY');
 const postgresPool = createPostgresPool(databaseUrl);
 const faqRepository = new PostgresFaqRepository(postgresPool);
 const articleRepository = new PostgresArticleRepository(postgresPool);
+const dailyArticleCatalog = new DailyArticleCatalogService(articleRepository);
 const auth = createAuth(postgresPool);
 const adminAuthService = new AdminAuthService(auth);
 const knowledgeBase = await SemanticFaqKnowledgeBase.create(
@@ -69,6 +71,8 @@ const conversationService = await ConversationService.create(
   },
   undefined,
   knowledgeBase,
+  undefined,
+  dailyArticleCatalog,
 );
 const messageService = new WhatsAppMessageService({
   accessToken: requiredEnvironmentVariable('WHATSAPP_ACCESS_TOKEN'),

@@ -179,6 +179,18 @@ Un código nuevo en `article_types` no es suficiente. Cada extensión debe compl
 5. Registrar la tabla en el mapa interno y en las consultas del repositorio.
 6. Añadir pruebas de validación, persistencia, filtros, triggers y constraints.
 
+## Catálogo diario de WhatsApp
+
+Las consultas de inventario usan exclusivamente artículos con `status = available` cuyo `created_at` o `updated_at` pertenezca al día local en curso en `America/Mexico_City`. PostgreSQL realiza la conversión de los `TIMESTAMPTZ`; la fecha no depende de la zona horaria del proceso ni del servidor de base de datos. Los artículos reservados o vendidos y los catálogos de días anteriores nunca se usan como disponibles ni como fallback.
+
+Antes de buscar una FAQ, un clasificador LLM evalúa el último mensaje humano con un máximo de 20 mensajes recientes. Reconoce tanto preguntas directas como seguimientos contextuales de inventario. Una intención de inventario omite la FAQ y fuerza una nueva llamada a `search_daily_articles`; los seguimientos vuelven a consultar PostgreSQL aunque el hilo contenga resultados anteriores. Si el clasificador falla, se omite la FAQ y continúa el agente general sin forzar la herramienta. Los mensajes ajenos a inventario conservan las coincidencias FAQ exactas.
+
+La herramienta acepta filtros opcionales por `type`, `brand` y `model`, siempre combinados con disponibilidad y día. Devuelve `date`, `timeZone`, `articles`, `total`, `page` y `pageSize`. La página inicial es la 1 con 20 artículos, el máximo por página es 100 y el agente informa el total para permitir navegar. Solo consulta páginas adicionales cuando el usuario pide más o solicita explícitamente todo.
+
+Sin coincidencias, el agente indica que no hay artículos disponibles creados o actualizados hoy que cumplan los filtros. Si falta un artículo concreto, explica que no figura en el catálogo disponible de hoy, no que sea inexistente. Un fallo de PostgreSQL produce `{ "status": "unavailable" }`; el agente informa que no pudo consultar el catálogo, sin detalles SQL ni datos históricos.
+
+Este comportamiento no modifica el contrato de `/api/admin/articles` ni añade `activityDay` como parámetro HTTP, migraciones o variables de entorno.
+
 ## Base de conocimiento FAQ
 
 Las FAQs, preguntas alternativas y embeddings se almacenan en PostgreSQL, configurado mediante `DATABASE_URL`. La misma base contiene los checkpoints de LangGraph, pero sus tablas son administradas exclusivamente por `PostgresSaver`. PostgreSQL comienza vacío: no se importan datos ni historiales desde los archivos SQLite anteriores, que se conservan fuera de uso.
@@ -187,7 +199,7 @@ Las migraciones SQL versionadas de `migrations/` habilitan pgvector y crean `faq
 
 No se calculan embeddings al arrancar ni se mantiene un índice vectorial en memoria. La búsqueda calcula `1 - (embedding <=> consulta)` dentro de PostgreSQL, toma la mejor pregunta por FAQ y compara las dos mejores FAQs para conservar la detección de empates. Las mutaciones generan únicamente los vectores de preguntas nuevas o modificadas y confirman datos y vectores en una sola transacción. Los cambios exclusivos de respuesta o disponibilidad reutilizan los vectores persistidos. Un fallo del proveedor o de PostgreSQL impide la mutación parcial.
 
-Para cada mensaje se busca únicamente con el texto actual. Si la mejor similitud de coseno alcanza el umbral, WhatsApp recibe exactamente `answer`, sin IDs ni metadatos. Un empate exacto entre FAQs distintas o una puntuación inferior al umbral deriva la consulta al agente general.
+Para mensajes clasificados como ajenos a inventario se busca únicamente con el texto actual. Si la mejor similitud de coseno alcanza el umbral, WhatsApp recibe exactamente `answer`, sin IDs ni metadatos. Un empate exacto entre FAQs distintas o una puntuación inferior al umbral deriva la consulta al agente general. Las intenciones de inventario y las clasificaciones desconocidas omiten esta búsqueda directa.
 
 ### Autoridad, procedencia y revalidación del conocimiento administrado
 
@@ -199,7 +211,7 @@ Si un seguimiento no produce coincidencia directa y el hilo contiene metadata ad
 
 El modelo debe comparar versión y valor: puede afirmar que un valor sin cambios fue corroborado, pero no que se actualizó solo porque cambió `retrieved_at`. Si el registro fue eliminado o desactivado recibe `status: "unavailable"`, valor y versión nulos, y no debe presentar el valor anterior como vigente. Un error durante esta lectura interrumpe la generación en lugar de responder con información histórica como si estuviera corroborada.
 
-Una coincidencia directa no ejecuta revalidación ni llama al modelo; un seguimiento sin metadata previa tampoco consulta PostgreSQL por ID. Solo se revalida el último registro administrado del hilo, incluso cuando el seguimiento no es una objeción. No se utilizan clasificadores, herramientas de function calling ni llamadas adicionales al LLM.
+Una coincidencia directa no ejecuta revalidación ni llama al modelo conversacional; un seguimiento sin metadata previa tampoco consulta PostgreSQL por ID. Solo se revalida el último registro administrado del hilo, incluso cuando el seguimiento no es una objeción. La clasificación de intención sí ejecuta una llamada adicional al LLM antes de decidir la FAQ, y el catálogo diario utiliza function calling para las consultas de inventario.
 
 Las pruebas automáticas verifican la instrucción, el contexto histórico entregado al modelo y la integración de estos flujos. No garantizan todas las redacciones posibles de un modelo real ni requieren credenciales o acceso a OpenAI.
 
@@ -415,7 +427,7 @@ El flujo TDD seguido fue: escribir pruebas, comprobar su fallo (`Red`), implemen
 
 ## Alcance actual
 
-El servicio responde primero desde la base de conocimiento FAQ cuando encuentra una coincidencia fiable y, en caso contrario, genera respuestas con OpenAI mediante LangChain y LangGraph. Cada remitente tiene un hilo independiente (`whatsapp:${from_user_id ?? from}`), y los turnos simultáneos del mismo remitente se procesan en orden. Los mensajes que no contienen texto reciben una respuesta fija sin llamar a OpenAI.
+El servicio clasifica cada mensaje para distinguir inventario de otros temas. Las consultas de inventario consultan el catálogo diario mediante una herramienta; para los demás mensajes responde primero desde la base de conocimiento FAQ cuando encuentra una coincidencia fiable y, en caso contrario, genera respuestas con OpenAI mediante LangChain y LangGraph. Cada remitente tiene un hilo independiente (`whatsapp:${from_user_id ?? from}`), y los turnos simultáneos del mismo remitente se procesan en orden. Los mensajes que no contienen texto reciben una respuesta fija sin llamar a OpenAI.
 
 El historial se conserva mediante `PostgresSaver` y sobrevive a los reinicios del proceso. `DATABASE_URL` define la conexión y `PostgresSaver.setup()` crea sus tablas durante el arranque. Solo los últimos 20 mensajes se envían al modelo, sin contar la instrucción del sistema.
 

@@ -168,6 +168,10 @@ const filteredArticlesCte = `
       AND ($2::article_status IS NULL OR status = $2)
       AND ($3::TEXT IS NULL OR brand ILIKE '%' || $3 || '%')
       AND ($4::TEXT IS NULL OR model ILIKE '%' || $4 || '%')
+      AND ($5::DATE IS NULL OR (
+        (created_at AT TIME ZONE $6)::DATE = $5::DATE
+        OR (updated_at AT TIME ZONE $6)::DATE = $5::DATE
+      ))
   )
 `;
 
@@ -260,7 +264,14 @@ export class PostgresArticleRepository implements ArticleRepository {
     const pageSize = Number.isFinite(query.pageSize)
       ? Math.min(100, Math.max(1, Math.trunc(query.pageSize)))
       : 20;
-    const filterValues = [query.type ?? null, query.status ?? null, query.brand ?? null, query.model ?? null];
+    const filterValues = [
+      query.type ?? null,
+      query.status ?? null,
+      query.brand ?? null,
+      query.model ?? null,
+      query.activityDay?.date ?? null,
+      query.activityDay?.timeZone ?? null,
+    ];
     const [countRows, rows] = await Promise.all([
       queryRows<{ total: number }>(this.pool,
         `${filteredArticlesCte} SELECT COUNT(*)::INT AS total FROM filtered_articles`, filterValues),
@@ -268,7 +279,7 @@ export class PostgresArticleRepository implements ArticleRepository {
         ${filteredArticlesCte}
         SELECT * FROM filtered_articles
         ORDER BY created_at DESC, id DESC
-        LIMIT $5 OFFSET $6
+        LIMIT $7 OFFSET $8
       `, [...filterValues, pageSize, (page - 1) * pageSize]),
     ]);
 

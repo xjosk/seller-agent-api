@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { AIMessage, fakeModel } from 'langchain';
+import { AIMessage, FakeToolCallingModel, fakeModel } from 'langchain';
 import { MemorySaver } from '@langchain/langgraph';
 
 const checkpointers = new Map<string, MemorySaver>();
@@ -20,6 +20,8 @@ import type {
   KnowledgeBase,
   KnowledgeRecord,
 } from '../../src/services/faq-knowledge-base.service.js';
+import type { DailyArticleCatalogService } from '../../src/services/daily-article-catalog.service.js';
+import type { InventoryIntentClassifier } from '../../src/services/inventory-intent-classifier.js';
 
 let connectionSequence = 0;
 function databaseUrl(): Promise<string> {
@@ -36,6 +38,26 @@ function knowledgeBase(
   findActiveById: KnowledgeBase['findActiveById'] = () => Promise.resolve(null),
 ): KnowledgeBase {
   return { findAnswer, findActiveById };
+}
+
+function dailyCatalog(list: ReturnType<typeof vi.fn>): DailyArticleCatalogService {
+  return { list } as unknown as DailyArticleCatalogService;
+}
+
+function intentClassifier(intent: 'inventory' | 'other' | 'unknown') {
+  const classify = vi.fn().mockResolvedValue(intent);
+  return { classifier: { classify } satisfies InventoryIntentClassifier, classify };
+}
+
+function emptyCatalogPage() {
+  return {
+    articles: [],
+    total: 0,
+    page: 1,
+    pageSize: 20,
+    date: '2026-12-16',
+    timeZone: 'America/Mexico_City' as const,
+  };
 }
 
 describe('ConversationService', () => {
@@ -641,5 +663,127 @@ describe('ConversationService', () => {
     expect(lastCallMessages).toHaveLength(20);
     expect(lastCallMessages[0]?.content).toBe('response-0');
     expect(lastCallMessages.at(-1)?.content).toBe('message-10');
+  });
+
+  it('skips FAQs and forces a fresh daily catalog call for inventory turns', async () => {
+    const model = new FakeToolCallingModel({
+      toolCalls: [
+        [{ name: 'search_daily_articles', args: {}, id: 'inventory-call' }],
+        [],
+      ],
+    });
+    const bindTools = vi.spyOn(model, 'bindTools');
+    const findAnswer = vi.fn().mockResolvedValue(knowledgeRecord('No debe usarse'));
+    const list = vi.fn().mockResolvedValue(emptyCatalogPage());
+    const { classifier, classify } = intentClassifier('inventory');
+    const service = await ConversationService.create(
+      { apiKey: 'test-key', model: 'test-model', databaseUrl: await databaseUrl() },
+      model,
+      knowledgeBase(findAnswer),
+      undefined,
+      dailyCatalog(list),
+      classifier,
+    );
+
+    await service.generateReply('whatsapp:sender', '¿Qué equipos hay hoy?');
+
+    expect(findAnswer).not.toHaveBeenCalled();
+    expect(list).toHaveBeenCalledExactlyOnceWith({ page: 1, pageSize: 20 });
+    expect(classify).toHaveBeenCalledOnce();
+    const bindOptions = bindTools.mock.calls.map(
+      (call) => Reflect.get(call, '1') as Record<string, unknown>,
+    );
+    expect(bindOptions[0]).toMatchObject({
+      tool_choice: { type: 'function', function: { name: 'search_daily_articles' } },
+    });
+    expect(bindOptions[1]).not.toMatchObject({
+      tool_choice: { type: 'function', function: { name: 'search_daily_articles' } },
+    });
+  });
+
+  it('consults PostgreSQL again for inventory follow-ups despite earlier tool results', async () => {
+    const model = new FakeToolCallingModel({
+      toolCalls: [
+        [{ name: 'search_daily_articles', args: {}, id: 'initial-call' }],
+        [],
+        [{ name: 'search_daily_articles', args: {}, id: 'follow-up-call' }],
+        [],
+      ],
+    });
+    const list = vi.fn().mockResolvedValue(emptyCatalogPage());
+    const { classifier, classify } = intentClassifier('inventory');
+    const service = await ConversationService.create(
+      { apiKey: 'test-key', model: 'test-model', databaseUrl: await databaseUrl() },
+      model,
+      knowledgeBase(() => Promise.resolve(null)),
+      undefined,
+      dailyCatalog(list),
+      classifier,
+    );
+
+    await service.generateReply('whatsapp:sender', '¿Hay iPhones hoy?');
+    await service.generateReply('whatsapp:sender', '¿Y en 256 GB?');
+
+    expect(list).toHaveBeenCalledTimes(2);
+    expect(classify).toHaveBeenCalledTimes(2);
+  });
+
+  it('omits FAQs without forcing a tool when classification is unknown', async () => {
+    const model = fakeModel().respond(new AIMessage('Respuesta general'));
+    const findAnswer = vi.fn().mockResolvedValue(knowledgeRecord('FAQ potencialmente incorrecta'));
+    const list = vi.fn();
+    const { classifier } = intentClassifier('unknown');
+    const service = await ConversationService.create(
+      { apiKey: 'test-key', model: 'test-model', databaseUrl: await databaseUrl() },
+      model,
+      knowledgeBase(findAnswer),
+      undefined,
+      dailyCatalog(list),
+      classifier,
+    );
+
+    await expect(service.generateReply('whatsapp:sender', 'Consulta ambigua'))
+      .resolves.toBe('Respuesta general');
+    expect(findAnswer).not.toHaveBeenCalled();
+    expect(list).not.toHaveBeenCalled();
+  });
+
+  it('preserves exact FAQ answers for non-inventory messages with catalog enabled', async () => {
+    const model = fakeModel();
+    const findAnswer = vi.fn().mockResolvedValue(knowledgeRecord('Respuesta exacta de FAQ'));
+    const { classifier } = intentClassifier('other');
+    const service = await ConversationService.create(
+      { apiKey: 'test-key', model: 'test-model', databaseUrl: await databaseUrl() },
+      model,
+      knowledgeBase(findAnswer),
+      undefined,
+      dailyCatalog(vi.fn()),
+      classifier,
+    );
+
+    await expect(service.generateReply('whatsapp:sender', '¿Cuál es el horario?'))
+      .resolves.toBe('Respuesta exacta de FAQ');
+    expect(model.callCount).toBe(0);
+  });
+
+  it('instructs fresh daily results, safe empty states and bounded pagination', async () => {
+    const model = fakeModel().respond(new AIMessage('Respuesta general'));
+    const { classifier } = intentClassifier('unknown');
+    const service = await ConversationService.create(
+      { apiKey: 'test-key', model: 'test-model', databaseUrl: await databaseUrl() },
+      model,
+      knowledgeBase(() => Promise.resolve(null)),
+      undefined,
+      dailyCatalog(vi.fn()),
+      classifier,
+    );
+
+    await service.generateReply('whatsapp:sender', 'Consulta');
+    const instructions = model.calls[0]?.messages.find((message) => message.type === 'system')?.text ?? '';
+    expect(instructions).toMatch(/new search_daily_articles result.*current human turn/i);
+    expect(instructions).toMatch(/Never answer inventory questions.*previous tool results/i);
+    expect(instructions).toMatch(/at most 20 articles.*state the total/i);
+    expect(instructions).toMatch(/not listed in today's available catalog.*do not claim it does not exist/i);
+    expect(instructions).toMatch(/unavailable.*without SQL details or historical data/i);
   });
 });
