@@ -728,6 +728,42 @@ describe('ConversationService', () => {
     expect(classify).toHaveBeenCalledTimes(2);
   });
 
+  it('selects a catalog image from the current turn and rejects the same ID when it is stale', async () => {
+    const id = '7f58d44d-93f8-45ed-a2a4-e08a8dbd2e52';
+    const key = 'articles/42/photo.webp';
+    const caption = `Así se ve el iPhone rojo.\n[photo:${id}]`;
+    const model = fakeModel()
+      .respond(new AIMessage({
+        content: '',
+        tool_calls: [{ name: 'search_daily_articles', args: {}, id: 'photo-call' }],
+      }))
+      .respond(new AIMessage(caption))
+      .respond(new AIMessage({
+        content: '',
+        tool_calls: [{ name: 'search_daily_articles', args: {}, id: 'fresh-photo-call' }],
+      }))
+      .respond(new AIMessage(caption));
+    const list = vi.fn().mockResolvedValueOnce({
+      ...emptyCatalogPage(),
+      articles: [{ id: '42', model: 'iPhone', images: [{ id, key }] }],
+      total: 1,
+    }).mockResolvedValueOnce(emptyCatalogPage());
+    const { classifier } = intentClassifier('inventory');
+    const service = await ConversationService.create(
+      { apiKey: 'test-key', model: 'test-model', databaseUrl: await databaseUrl() },
+      model,
+      undefined,
+      undefined,
+      dailyCatalog(list),
+      classifier,
+    );
+
+    await expect(service.generateReplyWithMedia('whatsapp:sender', 'Muéstrame el iPhone rojo'))
+      .resolves.toEqual({ text: 'Así se ve el iPhone rojo.', imageKey: key });
+    await expect(service.generateReplyWithMedia('whatsapp:sender', 'Mándame la foto otra vez'))
+      .resolves.toEqual({ text: 'Por ahora no pude mostrarte la foto.' });
+  });
+
   it('omits FAQs without forcing a tool when classification is unknown', async () => {
     const model = fakeModel().respond(new AIMessage('Respuesta general'));
     const findAnswer = vi.fn().mockResolvedValue(knowledgeRecord('FAQ potencialmente incorrecta'));

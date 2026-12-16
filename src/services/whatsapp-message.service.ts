@@ -1,4 +1,13 @@
+import sharp from 'sharp';
+import { z } from 'zod';
 import type { WhatsAppMessage } from '../models/whatsapp-webhook.model.js';
+import { MAX_INPUT_PIXELS } from './article-image-processor.js';
+
+const mediaUploadSchema = z.object({ id: z.string().min(1) });
+
+type WhatsAppReplyContent =
+  | { type: 'text'; text: { body: string } }
+  | { type: 'image'; image: { id: string; caption: string } };
 
 function normalizeRecipientPhoneNumber(phoneNumber: string): string {
   return phoneNumber.replace(/^521(\d{10})$/, '52$1');
@@ -17,23 +26,51 @@ export class WhatsAppMessageService {
   ) {}
 
   async sendTextReply(message: WhatsAppMessage, body: string): Promise<void> {
+    await this.sendReply(message, { type: 'text', text: { body } });
+  }
+
+  async sendImageReply(message: WhatsAppMessage, source: Buffer, caption: string): Promise<void> {
+    const jpeg = await sharp(source, { limitInputPixels: MAX_INPUT_PIXELS })
+      .flatten({ background: '#fff' })
+      .jpeg({ quality: 85 })
+      .toBuffer();
+    const form = new FormData();
+    form.set('messaging_product', 'whatsapp');
+    form.set('type', 'image/jpeg');
+    form.set('file', new Blob([Uint8Array.from(jpeg)], { type: 'image/jpeg' }), 'photo.jpg');
+    const response = await this.post('media', { body: form });
+    const { id } = mediaUploadSchema.parse(await response.json());
+
+    await this.sendReply(message, { type: 'image', image: { id, caption: caption.slice(0, 1024) } });
+  }
+
+  private async sendReply(message: WhatsAppMessage, content: WhatsAppReplyContent): Promise<void> {
     const recipient = this.recipient(message);
+    await this.post('messages', {
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        messaging_product: 'whatsapp',
+        recipient_type: 'individual',
+        ...recipient,
+        context: { message_id: message.id },
+        ...content,
+      }),
+    });
+  }
+
+  private async post(
+    endpoint: 'media' | 'messages',
+    options: { body: string | FormData; headers?: Record<string, string> },
+  ): Promise<Response> {
     const response = await this.fetchImplementation(
-      `https://graph.facebook.com/${this.config.graphApiVersion}/${this.config.phoneNumberId}/messages`,
+      `https://graph.facebook.com/${this.config.graphApiVersion}/${this.config.phoneNumberId}/${endpoint}`,
       {
+        ...options,
         method: 'POST',
         headers: {
+          ...options.headers,
           Authorization: `Bearer ${this.config.accessToken}`,
-          'Content-Type': 'application/json',
         },
-        body: JSON.stringify({
-          messaging_product: 'whatsapp',
-          recipient_type: 'individual',
-          ...recipient,
-          context: { message_id: message.id },
-          type: 'text',
-          text: { body },
-        }),
       },
     );
 
@@ -43,6 +80,7 @@ export class WhatsAppMessageService {
         `WhatsApp Cloud API request failed (${String(response.status)}): ${responseBody}`,
       );
     }
+    return response;
   }
 
   private recipient(message: WhatsAppMessage): { to: string } | { recipient: string } {

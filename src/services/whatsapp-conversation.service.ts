@@ -1,5 +1,6 @@
 import type { WhatsAppMessage } from '../models/whatsapp-webhook.model.js';
 import type { ConversationService } from './conversation.service.js';
+import type { S3ArticleImageStorage } from './s3-article-image-storage.js';
 import type { WhatsAppMessageService } from './whatsapp-message.service.js';
 
 const unsupportedContentReply = 'Por ahora solo puedo responder mensajes de texto.';
@@ -8,8 +9,9 @@ export class WhatsAppConversationService {
   private readonly queues = new Map<string, Promise<void>>();
 
   constructor(
-    private readonly conversation: Pick<ConversationService, 'generateReply'>,
-    private readonly messages: Pick<WhatsAppMessageService, 'sendTextReply'>,
+    private readonly conversation: Pick<ConversationService, 'generateReplyWithMedia'>,
+    private readonly messages: Pick<WhatsAppMessageService, 'sendTextReply' | 'sendImageReply'>,
+    private readonly images: Pick<S3ArticleImageStorage, 'download'>,
   ) {}
 
   get activeThreadCount(): number {
@@ -40,8 +42,18 @@ export class WhatsAppConversationService {
       return;
     }
 
-    const reply = await this.conversation.generateReply(threadId, text);
-    await this.messages.sendTextReply(message, reply);
+    const reply = await this.conversation.generateReplyWithMedia(threadId, text);
+    if (!reply.imageKey) {
+      await this.messages.sendTextReply(message, reply.text);
+      return;
+    }
+
+    try {
+      const image = await this.images.download(reply.imageKey);
+      await this.messages.sendImageReply(message, image, reply.text);
+    } catch {
+      await this.messages.sendTextReply(message, 'Por ahora no pude mostrarte la foto.');
+    }
   }
 
   private threadId(message: WhatsAppMessage): string {

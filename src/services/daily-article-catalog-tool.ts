@@ -1,7 +1,6 @@
 import { tool } from 'langchain';
 import { z } from 'zod';
 import { articleTypeSchema } from '../models/article.model.js';
-import { toPublicArticle } from '../models/article-public.model.js';
 import type { DailyArticleCatalogService } from './daily-article-catalog.service.js';
 
 const searchDailyArticlesSchema = z.object({
@@ -12,6 +11,12 @@ const searchDailyArticlesSchema = z.object({
   pageSize: z.number().int().min(1).max(100).default(20)
     .describe('Results per page, between 1 and 100'),
 });
+
+export const dailyArticleCatalogToolName = 'search_daily_articles';
+export const catalogImageReferencesSchema = z.array(z.object({
+  id: z.uuid(),
+  key: z.string().min(1),
+}));
 
 export function createDailyArticleCatalogTool(catalog: DailyArticleCatalogService) {
   return tool(
@@ -24,23 +29,30 @@ export function createDailyArticleCatalogTool(catalog: DailyArticleCatalogServic
           ...(filters.brand === undefined ? {} : { brand: filters.brand }),
           ...(filters.model === undefined ? {} : { model: filters.model }),
         });
-        return JSON.stringify({
+        const content = JSON.stringify({
           status: 'ok',
           date: result.date,
           timeZone: result.timeZone,
-          articles: result.articles.map(toPublicArticle),
+          articles: result.articles.map(({ images, ...article }) => ({
+            ...article,
+            images: images.map(({ id }) => ({ id })),
+          })),
           total: result.total,
           page: result.page,
           pageSize: result.pageSize,
         });
+        return [content, result.articles.flatMap(({ images }) =>
+          images.map(({ id, key }) => ({ id, key })),
+        )];
       } catch {
-        return JSON.stringify({ status: 'unavailable' });
+        return [JSON.stringify({ status: 'unavailable' }), []];
       }
     },
     {
-      name: 'search_daily_articles',
+      name: dailyArticleCatalogToolName,
       description: 'Search only articles available that were created or updated today in America/Mexico_City. Always call this tool for each inventory turn, including follow-ups and pagination. Never answer inventory questions from prior tool results.',
       schema: searchDailyArticlesSchema,
+      responseFormat: 'content_and_artifact',
     },
   );
 }

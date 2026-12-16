@@ -1,7 +1,7 @@
 import { ChatOpenAI } from '@langchain/openai';
 import { PostgresSaver } from '@langchain/langgraph-checkpoint-postgres';
 import type { BaseChatModel } from '@langchain/core/language_models/chat_models';
-import { AIMessage, SystemMessage, type BaseMessage } from '@langchain/core/messages';
+import { AIMessage, SystemMessage, ToolMessage, type BaseMessage } from '@langchain/core/messages';
 import { createAgent, createMiddleware } from 'langchain';
 import type {
   KnowledgeBase,
@@ -11,7 +11,11 @@ import {
   parseManagedKnowledgeMetadata,
   type ManagedKnowledgeMetadata,
 } from '../models/managed-knowledge.model.js';
-import { createDailyArticleCatalogTool } from './daily-article-catalog-tool.js';
+import {
+  catalogImageReferencesSchema,
+  createDailyArticleCatalogTool,
+  dailyArticleCatalogToolName,
+} from './daily-article-catalog-tool.js';
 import type { DailyArticleCatalogService } from './daily-article-catalog.service.js';
 import {
   LlmInventoryIntentClassifier,
@@ -23,6 +27,13 @@ export interface ConversationServiceConfig {
   readonly model: string;
   readonly databaseUrl: string;
 }
+
+export interface ConversationReply {
+  readonly text: string;
+  readonly imageKey?: string;
+}
+
+const unavailablePhotoReply = 'Por ahora no pude mostrarte la foto.';
 
 interface ConversationAgent {
   invoke(
@@ -121,7 +132,7 @@ function faqMiddleware(
         if (intent === 'inventory') {
           return handler({
             ...request,
-            toolChoice: { type: 'function', function: { name: 'search_daily_articles' } },
+            toolChoice: { type: 'function', function: { name: dailyArticleCatalogToolName } },
           });
         }
         if (intent === 'unknown') {
@@ -193,6 +204,7 @@ If status is unavailable, do not present the previous value as current or reaffi
 Do not claim to have made a new lookup that did not happen. General model responses and personal data supplied by the user are not managed knowledge.
 For every inventory question or follow-up, use a new search_daily_articles result from the current human turn. Never answer inventory questions from conversation history or previous tool results. The catalog contains only available articles created or updated on the returned date in America/Mexico_City; never use older articles as a fallback.
 On an initial catalog request, show at most 20 articles, state the total, and offer a concise navigable summary. Fetch additional pages only when the user asks for more or explicitly requests all articles.
+If the user asks for a photo or to see how a catalog product looks, identify the product from context and verify it with a fresh catalog search. If it is ambiguous, ask which product. If it has no photo, say so. Otherwise reply with a short caption and one marker on its own line: [photo:IMAGE_ID], using an image ID from that product in the current results. Never include catalog image links or use a marker when the user has not asked for a photo.
 If an inventory search returns no articles, say there are no available articles created or updated today matching the request. If a specific article is absent, say it is not listed in today's available catalog; do not claim it does not exist. If the tool returns unavailable, say the catalog could not be consulted, without SQL details or historical data.`,
       checkpointer,
       middleware: [faqMiddleware(knowledgeBase, now, classifier), recentMessagesMiddleware],
@@ -202,6 +214,10 @@ If an inventory search returns no articles, say there are no available articles 
   }
 
   async generateReply(threadId: string, text: string): Promise<string> {
+    return (await this.generateReplyWithMedia(threadId, text)).text;
+  }
+
+  async generateReplyWithMedia(threadId: string, text: string): Promise<ConversationReply> {
     const result = await this.agent.invoke(
       { messages: [{ role: 'user', content: text }] },
       { configurable: { thread_id: threadId } },
@@ -213,6 +229,26 @@ If an inventory search returns no articles, say there are no available articles 
       throw new Error('Agent returned an empty response');
     }
 
-    return reply;
+    const photoMarker = /\[photo:([^\]\r\n]*)\]/gi;
+    const [selection] = reply.matchAll(photoMarker);
+    if (!selection) {
+      return { text: reply };
+    }
+
+    const currentTurn = result.messages.slice(
+      result.messages.findLastIndex((message) => message.type === 'human') + 1,
+    );
+    for (const message of currentTurn) {
+      if (!ToolMessage.isInstance(message) || message.name !== dailyArticleCatalogToolName) {
+        continue;
+      }
+      const images = catalogImageReferencesSchema.safeParse(message.artifact);
+      const image = images.data?.find(({ id }) => id === selection[1]?.trim());
+      if (image) {
+        return { text: reply.replace(photoMarker, '').trim(), imageKey: image.key };
+      }
+    }
+
+    return { text: unavailablePhotoReply };
   }
 }

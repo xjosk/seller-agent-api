@@ -106,6 +106,7 @@ const messageService = new WhatsAppMessageService({
 const whatsAppConversationService = new WhatsAppConversationService(
   conversationService,
   messageService,
+  articleImageStorage,
 );
 const app = createApp({
   auth,
@@ -144,7 +145,7 @@ const app = createApp({
         JSON.stringify({
           event: 'whatsapp.message.reply.failed',
           replyTo: message.id,
-          error: error instanceof Error ? error.name : 'UnknownError',
+          error: error instanceof Error ? error.message : 'UnknownError',
         }),
       );
     }
