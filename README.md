@@ -63,6 +63,13 @@ Respuesta:
 { "status": "ok" }
 ```
 
+## Documentación interactiva de la API
+
+- [Swagger UI](http://localhost:3000/api-docs/) permite explorar y probar las rutas de estado, sesión, WhatsApp, artículos, imágenes y FAQs.
+- [OpenAPI JSON](http://localhost:3000/openapi.json) publica la especificación para importarla en otras herramientas.
+
+Para probar las rutas administrativas, ejecuta `POST /api/auth/sign-in/email` en Swagger UI con una cuenta con rol `admin`. El navegador enviará la cookie de sesión en el mismo origen. También puedes copiar el valor del encabezado `set-auth-token` de la respuesta y pegarlo en **Authorize → bearerSession**.
+
 ## Catálogo polimórfico de artículos
 
 La migración `migrations/003_article_inheritance.sql` implementa herencia nativa de PostgreSQL. Cada artículo ocupa una única fila física en una de estas tablas hijas:
