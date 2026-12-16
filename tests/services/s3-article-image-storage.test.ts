@@ -1,4 +1,4 @@
-import { DeleteObjectCommand, PutObjectCommand } from '@aws-sdk/client-s3';
+import { DeleteObjectCommand, GetObjectCommand, PutObjectCommand } from '@aws-sdk/client-s3';
 import { describe, expect, it, vi } from 'vitest';
 import { ArticleImageStorageUnavailableError } from '../../src/services/article-image-storage.js';
 import { S3ArticleImageStorage } from '../../src/services/s3-article-image-storage.js';
@@ -36,6 +36,20 @@ describe('S3ArticleImageStorage', () => {
     expect(storage.publicUrl('articles/42/a b.webp')).toBe(
       'https://files.example.com/seller-agent-articles/articles/42/a%20b.webp',
     );
+  });
+
+  it('downloads image bytes from the configured bucket using the stored key', async () => {
+    const key = 'articles/42/photo.webp';
+    const image = Buffer.from('webp');
+    const send = vi.fn().mockResolvedValue({
+      Body: { transformToByteArray: () => Promise.resolve(Uint8Array.from(image)) },
+    });
+    const storage = new S3ArticleImageStorage(config, { send });
+
+    await expect(storage.download(key)).resolves.toEqual(image);
+    expect(send).toHaveBeenCalledExactlyOnceWith(expect.any(GetObjectCommand));
+    const command = send.mock.calls[0]?.[0] as GetObjectCommand;
+    expect(command.input).toEqual({ Bucket: config.bucket, Key: key });
   });
 
   it('uses idempotent DeleteObject and does not expose SDK errors', async () => {

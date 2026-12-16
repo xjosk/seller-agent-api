@@ -11,7 +11,7 @@ export interface InventoryIntentClassifier {
 const inventoryIntentSchema = z.object({ inventory: z.boolean() });
 
 const classifierInstructions = `Classify whether the latest human message is an inventory request about articles for sale.
-Return inventory=true for direct requests about availability, articles, prices, types, brands, models, or today's catalog. Also return true for contextual follow-ups such as requests for more results, another page, details, filtering, or references to previously listed articles.
+Return inventory=true for direct requests about availability, articles, prices, types, brands, models, product photos, or today's catalog. Also return true for contextual follow-ups such as requests for more results, another page, details, filtering, or to see how a previously listed product looks.
 Return inventory=false only when the latest human message is clearly unrelated to inventory, including when earlier inventory messages exist but the user has changed topic. Base the decision on the recent conversation rather than isolated keywords.`;
 
 export class LlmInventoryIntentClassifier implements InventoryIntentClassifier {

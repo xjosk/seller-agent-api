@@ -1,4 +1,10 @@
-import { DeleteObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
+import {
+  DeleteObjectCommand,
+  GetObjectCommand,
+  PutObjectCommand,
+  S3Client,
+  type GetObjectCommandOutput,
+} from '@aws-sdk/client-s3';
 import {
   ArticleImageStorageUnavailableError,
   type ArticleImageStorage,
@@ -15,6 +21,7 @@ export interface S3ArticleImageStorageConfig {
 }
 
 interface S3ClientLike {
+  send(command: GetObjectCommand): Promise<GetObjectCommandOutput>;
   send(command: PutObjectCommand | DeleteObjectCommand): Promise<unknown>;
 }
 
@@ -54,6 +61,18 @@ export class S3ArticleImageStorage implements ArticleImageStorage {
   async delete(key: string): Promise<void> {
     try {
       await this.client.send(new DeleteObjectCommand({ Bucket: this.bucket, Key: key }));
+    } catch (error) {
+      throw new ArticleImageStorageUnavailableError({ cause: error });
+    }
+  }
+
+  async download(key: string): Promise<Buffer> {
+    try {
+      const { Body } = await this.client.send(new GetObjectCommand({ Bucket: this.bucket, Key: key }));
+      if (!Body) {
+        throw new Error('Image object has no body');
+      }
+      return Buffer.from(await Body.transformToByteArray());
     } catch (error) {
       throw new ArticleImageStorageUnavailableError({ cause: error });
     }
