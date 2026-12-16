@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
 import { describe, expect, it } from 'vitest';
 import {
+  articleIdSchema,
+  articleListQuerySchema,
   articleSchema,
   articleStatusSchema,
   articleTypeSchema,
   baseArticleSchema,
   baseCreateArticleSchema,
+  baseUpdateArticleSchema,
   cellPhoneArticleSchema,
   computerArticleSchema,
   createArticleSchema,
@@ -13,6 +16,10 @@ import {
   createComputerArticleSchema,
   createSmartGlassesArticleSchema,
   smartGlassesArticleSchema,
+  updateArticleSchema,
+  updateCellPhoneArticleSchema,
+  updateComputerArticleSchema,
+  updateSmartGlassesArticleSchema,
 } from '../../src/models/article.model.js';
 
 const persistedArticle = {
@@ -40,6 +47,120 @@ const createArticle = {
   description: 'Equipo liberado',
   priceMxn: '25999.00',
 };
+
+describe('article administration update contracts', () => {
+  it.each([
+    '1',
+    '42',
+    '9007199254740993',
+    '9223372036854775807',
+  ])('accepts the positive BIGINT string ID %s', (id) => {
+    expect(articleIdSchema.safeParse(id).success).toBe(true);
+  });
+
+  it.each([
+    1,
+    0,
+    '0',
+    '-1',
+    '1.5',
+    ' 1',
+    '1 ',
+    '1e3',
+    '01',
+    '9223372036854775808',
+    '',
+  ])('rejects the invalid article ID %s', (id) => {
+    expect(articleIdSchema.safeParse(id).success).toBe(false);
+  });
+
+  it('requires the base discriminator while making every mutable common field optional', () => {
+    expect(baseUpdateArticleSchema.parse({ type: 'cell_phone' })).toEqual({ type: 'cell_phone' });
+    expect(baseUpdateArticleSchema.parse({
+      type: 'cell_phone', status: 'reserved', description: null,
+    })).toEqual({ type: 'cell_phone', status: 'reserved', description: null });
+    expect(baseUpdateArticleSchema.safeParse({ status: 'sold' }).success).toBe(false);
+  });
+
+  it.each(['id', 'createdAt', 'updatedAt'])('rejects immutable base field %s', (field) => {
+    expect(baseUpdateArticleSchema.safeParse({ type: 'cell_phone', [field]: '1' }).success).toBe(false);
+  });
+
+  it('accepts partial common and cell-phone-specific fields, including nullable values', () => {
+    expect(updateCellPhoneArticleSchema.parse({
+      type: 'cell_phone', priceMxn: '24999.00', carrier: null, storageGb: 512,
+    })).toEqual({ type: 'cell_phone', priceMxn: '24999.00', carrier: null, storageGb: 512 });
+    expect(updateCellPhoneArticleSchema.safeParse({ type: 'computer', status: 'sold' }).success).toBe(false);
+    expect(updateCellPhoneArticleSchema.safeParse({ type: 'cell_phone', processor: 'M4' }).success).toBe(false);
+  });
+
+  it('accepts partial computer-specific fields and rejects another subtype field', () => {
+    expect(updateComputerArticleSchema.parse({
+      type: 'computer', processor: null, batteryCycles: 25,
+    })).toEqual({ type: 'computer', processor: null, batteryCycles: 25 });
+    expect(updateComputerArticleSchema.safeParse({ type: 'computer', carrier: 'telcel' }).success).toBe(false);
+  });
+
+  it('accepts partial smart-glasses-specific fields and rejects unknown fields', () => {
+    expect(updateSmartGlassesArticleSchema.parse({
+      type: 'smart_glasses', hasAudio: false, cameraResolution: null,
+    })).toEqual({ type: 'smart_glasses', hasAudio: false, cameraResolution: null });
+    expect(updateSmartGlassesArticleSchema.safeParse({ type: 'smart_glasses', gpu: null }).success).toBe(false);
+    expect(updateSmartGlassesArticleSchema.safeParse({ type: 'smart_glasses', extra: true }).success).toBe(false);
+  });
+});
+
+describe('polymorphic article update contract', () => {
+  it.each([
+    { type: 'cell_phone', status: 'reserved' },
+    { type: 'computer', processor: 'Apple M4' },
+    { type: 'smart_glasses', hasIntegratedCamera: true },
+  ])('selects the update schema for $type', (patch) => {
+    expect(updateArticleSchema.parse(patch)).toEqual(patch);
+  });
+
+  it.each(['cell_phone', 'computer', 'smart_glasses'])('requires a mutable field for %s', (type) => {
+    expect(updateArticleSchema.safeParse({ type }).success).toBe(false);
+    expect(updateArticleSchema.safeParse({ type, status: undefined }).success).toBe(false);
+  });
+
+  it('rejects a missing or invalid discriminator and subtype mismatches', () => {
+    expect(updateArticleSchema.safeParse({ status: 'sold' }).success).toBe(false);
+    expect(updateArticleSchema.safeParse({ type: 'tablet', status: 'sold' }).success).toBe(false);
+    expect(updateArticleSchema.safeParse({ type: 'cell_phone', processor: 'M4' }).success).toBe(false);
+  });
+
+  it.each(['id', 'createdAt', 'updatedAt'])('rejects immutable field %s', (field) => {
+    expect(updateArticleSchema.safeParse({
+      type: 'cell_phone', status: 'sold', [field]: '1',
+    }).success).toBe(false);
+  });
+});
+
+describe('article list query contract', () => {
+  it('defaults page and pageSize', () => {
+    expect(articleListQuerySchema.parse({})).toEqual({ page: 1, pageSize: 20 });
+  });
+
+  it('accepts filters and trims brand and model', () => {
+    expect(articleListQuerySchema.parse({
+      page: '2', pageSize: '100', type: 'computer', status: 'reserved',
+      brand: '  Apple  ', model: ' MacBook ',
+    })).toEqual({
+      page: 2, pageSize: 100, type: 'computer', status: 'reserved',
+      brand: 'Apple', model: 'MacBook',
+    });
+  });
+
+  it.each([
+    { page: '0' }, { page: '-1' }, { page: '1.5' }, { page: '1e2' }, { page: '' },
+    { pageSize: '0' }, { pageSize: '101' }, { pageSize: '2.5' }, { pageSize: ' 20' },
+    { page: ['1', '2'] }, { page: 1 }, { type: 'tablet' }, { status: 'archived' },
+    { brand: '   ' }, { model: '' }, { brand: ['Apple', 'Dell'] }, { unknown: 'value' },
+  ])('rejects invalid query %#', (query) => {
+    expect(articleListQuerySchema.safeParse(query).success).toBe(false);
+  });
+});
 
 describe('article base contracts', () => {
   it('defines the supported article types and statuses', () => {

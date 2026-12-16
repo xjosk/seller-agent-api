@@ -1,6 +1,7 @@
 import { createApp } from './app.js';
 import { createAuth } from './auth.js';
 import { AdminAuthService } from './services/admin-auth.service.js';
+import { ArticleAdministrationService } from './services/article-administration.service.js';
 import { ConversationService } from './services/conversation.service.js';
 import { FaqAdministrationService } from './services/faq-administration.service.js';
 import {
@@ -10,6 +11,7 @@ import {
 import { OpenAIFaqEmbeddingModel } from './services/openai-faq-embedding-model.js';
 import { createPostgresPool } from './services/postgres-database.js';
 import { PostgresFaqRepository } from './services/postgres-faq-repository.js';
+import { PostgresArticleRepository } from './services/postgres-article-repository.js';
 import { WhatsAppConversationService } from './services/whatsapp-conversation.service.js';
 import { WhatsAppMessageService } from './services/whatsapp-message.service.js';
 
@@ -36,6 +38,7 @@ const databaseUrl = requiredEnvironmentVariable('DATABASE_URL');
 const apiKey = requiredEnvironmentVariable('OPENAI_API_KEY');
 const postgresPool = createPostgresPool(databaseUrl);
 const faqRepository = new PostgresFaqRepository(postgresPool);
+const articleRepository = new PostgresArticleRepository(postgresPool);
 const auth = createAuth(postgresPool);
 const adminAuthService = new AdminAuthService(auth);
 const knowledgeBase = await SemanticFaqKnowledgeBase.create(
@@ -49,6 +52,13 @@ const faqAdministrationService = new FaqAdministrationService(
   () => new Date(),
   (event) => {
     console.info(JSON.stringify({ event: 'faq.administration.mutation', ...event }));
+  },
+);
+const articleAdministrationService = new ArticleAdministrationService(
+  articleRepository,
+  () => new Date(),
+  (event) => {
+    console.info(JSON.stringify({ event: 'article.administration.mutation', ...event }));
   },
 );
 const conversationService = await ConversationService.create(
@@ -77,6 +87,10 @@ const app = createApp({
   },
   faqAdmin: {
     administration: faqAdministrationService,
+    authentication: adminAuthService,
+  },
+  articleAdmin: {
+    administration: articleAdministrationService,
     authentication: adminAuthService,
   },
   onWhatsAppMessage: async (message) => {

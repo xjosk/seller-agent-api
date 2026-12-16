@@ -2,6 +2,8 @@ import request from 'supertest';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../src/app.js';
 import type { Auth } from '../src/auth.js';
+import type { AdminAuthService } from '../src/services/admin-auth.service.js';
+import type { ArticleAdministrationService } from '../src/services/article-administration.service.js';
 
 function authHandler(handle: (request: Request) => Promise<Response>) {
   const handler = vi.fn(handle);
@@ -97,6 +99,32 @@ describe('CORS', () => {
       .set('Origin', 'https://two.example.com')
       .expect('access-control-allow-origin', 'https://two.example.com')
       .expect(200);
+  });
+});
+
+describe('article administration composition', () => {
+  it('keeps the existing application behavior when articleAdmin is omitted', async () => {
+    const app = createApp({ whatsApp });
+    await request(app).get('/health').expect(200, { status: 'ok' });
+    await request(app).get('/api/admin/articles').expect(404, { error: 'Not found' });
+  });
+
+  it('mounts the optional article administration router', async () => {
+    const page = { articles: [], total: 0, page: 1, pageSize: 20 };
+    const administration = { list: vi.fn().mockResolvedValue(page) };
+    const authentication = {
+      authenticate: vi.fn().mockResolvedValue({ status: 'authenticated', actor: 'admin@example.com' }),
+    };
+    const app = createApp({
+      whatsApp,
+      articleAdmin: {
+        administration: administration as unknown as ArticleAdministrationService,
+        authentication: authentication as unknown as AdminAuthService,
+      },
+    });
+
+    await request(app).get('/api/admin/articles').expect(200, page);
+    expect(administration.list).toHaveBeenCalledWith({ page: 1, pageSize: 20 });
   });
 });
 

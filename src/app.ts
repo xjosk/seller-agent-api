@@ -9,7 +9,9 @@ import {
   type WhatsAppWebhookConfig,
 } from './routes/whatsapp-webhook.routes.js';
 import { createFaqAdminRouter } from './routes/faq-admin.routes.js';
+import { createArticleAdminRouter } from './routes/article-admin.routes.js';
 import type { AdminAuthService } from './services/admin-auth.service.js';
+import type { ArticleAdministrationService } from './services/article-administration.service.js';
 import type { FaqAdministrationService } from './services/faq-administration.service.js';
 import { WhatsAppWebhookService } from './services/whatsapp-webhook.service.js';
 
@@ -22,6 +24,10 @@ export interface CreateAppOptions {
   };
   readonly faqAdmin?: {
     readonly administration: FaqAdministrationService;
+    readonly authentication: AdminAuthService;
+  };
+  readonly articleAdmin?: {
+    readonly administration: ArticleAdministrationService;
     readonly authentication: AdminAuthService;
   };
 }
@@ -66,6 +72,15 @@ export function createApp(options: CreateAppOptions): Express {
     '/webhooks/whatsapp',
     createWhatsAppWebhookRouter(options.whatsApp, webhookService),
   );
+  if (options.articleAdmin) {
+    app.use(
+      '/api/admin/articles',
+      createArticleAdminRouter(
+        options.articleAdmin.administration,
+        options.articleAdmin.authentication,
+      ),
+    );
+  }
   if (options.faqAdmin) {
     app.use(
       '/api/admin/faqs',

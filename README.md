@@ -73,7 +73,100 @@ Los triggers rechazan inserciones directas en el padre, exigen el discriminador 
 
 `PostgresArticleRepository` implementa creación, consulta, listado, actualización y borrado físico. El listado une las tablas conocidas, filtra por tipo/estado y por coincidencias parciales de marca/modelo sin distinguir mayúsculas, ordena por `createdAt DESC, id DESC` y pagina con un máximo de 100 elementos. Las actualizaciones reciben la entidad completa y conservan ID, tipo y fecha de creación. Un ID duplicado manualmente entre hijas produce `ArticleIdConflictError`; el repositorio nunca escoge ni borra arbitrariamente una de las filas.
 
-Esta capa no expone endpoints HTTP ni modifica la composición de la aplicación. El CRUD administrativo pertenece a SPEC 02.
+### CRUD administrativo de artículos
+
+Todas las rutas `/api/admin/articles` exigen la misma sesión Better Auth y rol `admin` que las FAQs, tanto con cookie como con Bearer. El recurso es polimórfico: `type` selecciona `cell_phone`, `computer` o `smart_glasses`; no existen rutas independientes por subtipo.
+
+| Método | Ruta | Resultado |
+|---|---|---|
+| `GET` | `/api/admin/articles` | Devuelve `articles`, `total`, `page` y `pageSize` |
+| `POST` | `/api/admin/articles` | Crea un artículo y devuelve `201` con la entidad persistida |
+| `GET` | `/api/admin/articles/:id` | Devuelve todos los campos comunes y específicos |
+| `PATCH` | `/api/admin/articles/:id` | Aplica cambios parciales y devuelve la entidad actualizada |
+| `DELETE` | `/api/admin/articles/:id` | Borra físicamente y devuelve `204` sin cuerpo |
+
+El listado admite `page` (desde 1, default 1), `pageSize` (1–100, default 20), `type`, `status`, `brand` y `model`. Tipo y estado son coincidencias exactas; marca y modelo son parciales y no distinguen mayúsculas. Los parámetros desconocidos, repetidos o inválidos reciben `400`. Una página fuera de rango conserva `total` y devuelve `articles: []`.
+
+Ejemplos con el token de sesión obtenido al iniciar sesión:
+
+```bash
+# Crear un celular; status queda en "available" si se omite.
+curl -X POST http://localhost:3000/api/admin/articles \
+  -H "Authorization: Bearer $ADMIN_SESSION_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "type":"cell_phone", "brand":"Apple", "productLine":"iPhone",
+    "generation":"17", "model":"iPhone 17 Pro", "variant":"PRO",
+    "description":"Equipo liberado", "priceMxn":"25999.00",
+    "storageGb":256, "ramGb":12, "carrier":"unlocked",
+    "isFactoryUnlocked":true, "simType":"both",
+    "batteryPercentage":98, "screenSizeInches":6.3
+  }'
+
+# Crear una computadora.
+curl -X POST http://localhost:3000/api/admin/articles \
+  -H "Authorization: Bearer $ADMIN_SESSION_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "type":"computer", "brand":"Apple", "productLine":"MacBook",
+    "generation":"M4", "model":"MacBook Air 13 M4", "variant":"Air",
+    "priceMxn":"28999.00", "ramGb":16, "storageGb":512,
+    "storageType":"ssd", "processor":"Apple M4", "gpu":"Apple 10-core GPU",
+    "screenSizeInches":13.6, "operatingSystem":"macOS", "modelYear":2025,
+    "batteryCycles":24, "batteryPercentage":100
+  }'
+
+# Crear lentes inteligentes.
+curl -X POST http://localhost:3000/api/admin/articles \
+  -H "Authorization: Bearer $ADMIN_SESSION_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "type":"smart_glasses", "brand":"Ray-Ban", "productLine":"Ray-Ban Meta",
+    "generation":"2nd gen", "model":"Ray-Ban Meta Wayfarer", "priceMxn":"8999.00",
+    "connectivity":"both", "hasIntegratedCamera":true, "cameraResolution":"12MP",
+    "batteryMah":300, "batteryLifeHours":4, "storageGb":32, "hasAudio":true
+  }'
+
+# Filtrar y paginar.
+curl -G http://localhost:3000/api/admin/articles \
+  -H "Authorization: Bearer $ADMIN_SESSION_TOKEN" \
+  --data-urlencode 'type=cell_phone' \
+  --data-urlencode 'status=available' \
+  --data-urlencode 'brand=apple' \
+  --data-urlencode 'page=1' \
+  --data-urlencode 'pageSize=20'
+
+# Consultar, actualizar y eliminar; sustituir 42 por el ID devuelto.
+curl http://localhost:3000/api/admin/articles/42 \
+  -H "Authorization: Bearer $ADMIN_SESSION_TOKEN"
+
+curl -X PATCH http://localhost:3000/api/admin/articles/42 \
+  -H "Authorization: Bearer $ADMIN_SESSION_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"type":"cell_phone","status":"reserved","priceMxn":"24999.00","description":null}'
+
+curl -X DELETE http://localhost:3000/api/admin/articles/42 \
+  -H "Authorization: Bearer $ADMIN_SESSION_TOKEN"
+```
+
+`id` y `priceMxn` se representan como strings. PostgreSQL genera `id`, `createdAt` y `updatedAt`, y renueva `updatedAt` en cada actualización. Un `PATCH` debe incluir el `type` persistido y al menos otro campo mutable; no permite cambiar el tipo ni enviar `id`, `createdAt`, `updatedAt`, propiedades desconocidas o atributos de otro subtipo. Los campos nullable aceptan `null`. Las actualizaciones concurrentes siguen una política de última escritura ganadora.
+
+Las respuestas de error usan `{ "error": "..." }` sin detalles SQL:
+
+| HTTP | Condición | Mensaje |
+|---:|---|---|
+| 400 | JSON o cuerpo inválido | `Invalid article payload` |
+| 400 | Query inválida | `Invalid article query` |
+| 400 | ID fuera del formato `BIGINT` positivo | `Invalid article ID` |
+| 401 | Sesión ausente o inválida | `Unauthorized` |
+| 403 | Sesión sin rol `admin` | `Forbidden` |
+| 404 | Artículo inexistente | `Article not found` |
+| 409 | Intento de cambiar el tipo | `Article type cannot be changed` |
+| 409 | ID ambiguo entre tablas hijas | `Article ID conflict` |
+| 413 | Cuerpo mayor de 64 KiB | `Request body too large` |
+| 500 | Error no previsto | `Internal server error` |
+
+Cada creación, actualización o eliminación exitosa registra JSON con `event: "article.administration.mutation"`, actor, acción, ID, tipo, timestamp ISO y `result: "success"`. Las lecturas y mutaciones fallidas no emiten eventos de éxito.
 
 ### Añadir un tipo de artículo
 
@@ -178,7 +271,7 @@ curl http://localhost:3000/api/admin/faqs \
   -H "Authorization: Bearer $ADMIN_SESSION_TOKEN"
 ```
 
-Todas las rutas `/api/admin/faqs` exigen una sesión válida y rol `admin`, tanto con cookie como con Bearer. Una sesión ausente, inválida, expirada o revocada recibe `401`; una sesión válida sin rol administrativo recibe `403`. Las mutaciones registran el email autenticado como actor de auditoría. Todos los administradores tienen los mismos permisos sobre FAQs. Los antiguos tokens de API estáticos ya no se aceptan.
+Todas las rutas `/api/admin/faqs` y `/api/admin/articles` exigen una sesión válida y rol `admin`, tanto con cookie como con Bearer. Una sesión ausente, inválida, expirada o revocada recibe `401`; una sesión válida sin rol administrativo recibe `403`. Las mutaciones registran el email autenticado como actor de auditoría. Todos los administradores tienen los mismos permisos sobre FAQs. Los antiguos tokens de API estáticos ya no se aceptan.
 
 ### CRUD administrativo
 
@@ -255,6 +348,8 @@ Los errores usan `401` para sesiones ausentes o inválidas, `403` para usuarios 
 | `GET` | `/health` | Comprobación de disponibilidad |
 | `GET, POST` | `/api/admin/faqs` | Listado y creación protegidos de FAQs |
 | `GET, PATCH, DELETE` | `/api/admin/faqs/:id` | Consulta, modificación y eliminación protegidas |
+| `GET, POST` | `/api/admin/articles` | Listado filtrado y creación polimórfica protegidos |
+| `GET, PATCH, DELETE` | `/api/admin/articles/:id` | Consulta, modificación y eliminación protegidas |
 
 La guía completa, incluidos los ejemplos cURL y la configuración en Meta, está en **[docs/whatsapp-webhook.md](docs/whatsapp-webhook.md)**.
 
@@ -272,10 +367,12 @@ src/
 │   ├── managed-knowledge.model.ts       # Metadata de procedencia y revalidación
 │   └── whatsapp-webhook.model.ts        # Contratos y esquemas de Meta
 ├── routes/
+│   ├── article-admin.routes.ts          # CRUD HTTP polimórfico protegido
 │   ├── faq-admin.routes.ts              # CRUD HTTP protegido
 │   └── whatsapp-webhook.routes.ts       # GET de verificación y POST firmado
 └── services/
     ├── admin-auth.service.ts            # Resolución de sesión y rol admin
+    ├── article-administration.service.ts # Casos de uso y auditoría de artículos
     ├── article-repository.ts            # Contratos CRUD, listado y error de IDs ambiguos
     ├── conversation.service.ts          # Agente, middleware FAQ y memoria LangGraph
     ├── faq-administration.service.ts    # Mutaciones, auditoría y coordinación
