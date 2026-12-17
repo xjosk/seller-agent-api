@@ -4,7 +4,10 @@ import type { Order } from '../models/order.model.js';
 import type { ArticleRepository } from './article-repository.js';
 import type { ConversationService } from './conversation.service.js';
 import type { DailyArticleCatalogService } from './daily-article-catalog.service.js';
-import { OrderArticleNotFoundError, OrderArticleUnavailableError } from './order-repository.js';
+import {
+  OrderArticleNotFoundError, OrderArticleUnavailableError, OrderNotFoundError, OrderStateConflictError,
+  type OrderSummaryArticle,
+} from './order-repository.js';
 import type { OrderService } from './order.service.js';
 import type {
   PostgresWhatsAppCatalogSelectionRepository,
@@ -19,6 +22,12 @@ const staleSelectionReply = 'La lista cambió o ya no está vigente. Consulta la
 const unavailableArticleReply = 'Ese artículo ya no está disponible. Puedes elegir otro número.';
 const continueReply = 'Puedes continuar con otra petición.';
 const photoOfferReply = '¿Quieres ver la foto del producto o continuar con otra petición?';
+const closeOrderQuestion = '¿Quieres finalizar tu pedido?';
+const noPendingOrderReply = 'No tienes un pedido pendiente con artículos para finalizar.';
+const unavailableOrderReply = 'Un artículo de tu pedido ya no está disponible. Tu pedido sigue pendiente para que puedas ajustarlo.';
+const oversizedOrderReply = 'El resumen completo no cabe en un solo mensaje de WhatsApp. Tu pedido sigue pendiente.';
+const forwardOrderLine = 'Reenvia este mensaje al vendedor para la compra';
+const maxTextLength = 4096;
 const currency = new Intl.NumberFormat('es-MX', { style: 'currency', currency: 'MXN' });
 const numberWords = [
   'cero', 'uno', 'dos', 'tres', 'cuatro', 'cinco', 'seis', 'siete', 'ocho', 'nueve',
@@ -32,17 +41,35 @@ const numberToken = `(?:\\d+|${numberWords.join('|')}|${ordinals.slice(1).map((w
 const multipleChoices = new RegExp(
   `^${numberToken}\\b.*(?:\\by\\b|\\bo\\b|[.,/;+-]|\\s)\\s*(?:(?:el|la|numero|opcion)\\s+)*${numberToken}\\b`,
 );
+const ownOrderTarget = '(?:(?:mi|el) pedido|(?:mi|la) orden)';
+const explicitOrderClose = new RegExp([
+  '^(?:si,? )?',
+  '(?:(?:deseo|quiero|quisiera|me gustaria) (?:finalizar|concluir|confirmar|terminar|continuar con)',
+  '|(?:pasemos a (?:concluir|finalizar)|hagamos|finalicemos|confirmo)) ',
+  `${ownOrderTarget}(?:,? por favor)?$`,
+].join(''));
+
+class OrderSummaryTooLongError extends Error {}
 
 interface WhatsAppCart {
-  readonly orders: Pick<OrderService, 'addToPending' | 'getPending'>;
+  readonly orders: Pick<OrderService, 'addToPending' | 'getPending' | 'confirm'>;
   readonly articles: Pick<ArticleRepository, 'findById'>;
 }
 
-type SelectionRepository = Pick<PostgresWhatsAppCatalogSelectionRepository, 'save' | 'getCurrent' | 'updateFollowUp'>;
+type SelectionRepository = Pick<PostgresWhatsAppCatalogSelectionRepository,
+  'save' | 'getCurrent' | 'updateFollowUp' | 'expectOrderClose' | 'clearOrderClosePrompt' |
+  'beginOrderClose' | 'getOrderCloseAttempt' | 'saveOrderCloseFailure' | 'markOrderCloseSent' |
+  'needsOrderCloseCleanup' | 'finishOrderCloseCleanup'>;
 
 function normalizeText(text: string): string {
   return text.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase().trim()
     .replace(/\s+/g, ' ');
+}
+
+function orderCloseIntent(text: string): 'explicit' | 'brief' | null {
+  const input = normalizeText(text).replace(/^¡+|[.!]+$/g, '').trim();
+  if (/^si(?:,? por favor)?$/.test(input)) return 'brief';
+  return explicitOrderClose.test(input) ? 'explicit' : null;
 }
 
 function cartQuery(text: string): 'count' | 'detail' | 'clarify' | null {
@@ -160,7 +187,8 @@ export class WhatsAppConversationService {
   private readonly queues = new Map<string, Promise<void>>();
 
   constructor(
-    private readonly conversation: Pick<ConversationService, 'tryKnowledgeReply' | 'generateFallbackReplyWithMedia'>,
+    private readonly conversation: Pick<ConversationService,
+      'tryKnowledgeReply' | 'generateFallbackReplyWithMedia' | 'deleteThread'>,
     private readonly messages: Pick<WhatsAppMessageService, 'sendTextReply' | 'sendImageReply'>,
     private readonly images: Pick<S3ArticleImageStorage, 'download'>,
     private readonly selections?: SelectionRepository,
@@ -193,6 +221,13 @@ export class WhatsAppConversationService {
 
   private async processMessage(message: WhatsAppMessage, threadId: string, senderId: string): Promise<void> {
     const text = message.text?.body;
+    if (this.cart && this.selections) {
+      // Finish interrupted cleanup before this sender can start another conversation.
+      await this.cleanClosedOrder(threadId, senderId, this.selections);
+      const intent = message.type === 'text' && text ? orderCloseIntent(text) : null;
+      if (intent && await this.confirmOrder(message, threadId, senderId, intent, this.cart.orders, this.selections)) return;
+    }
+    await this.selections?.clearOrderClosePrompt(senderId);
     if (message.type !== 'text' || !text?.trim()) {
       await this.messages.sendTextReply(message, unsupportedContentReply);
       return;
@@ -269,6 +304,67 @@ export class WhatsAppConversationService {
     }
 
     await this.sendPhoto(message, reply.imageKey, reply.text, 'Por ahora no pude mostrarte la foto.');
+  }
+
+  private async confirmOrder(
+    message: WhatsAppMessage,
+    threadId: string,
+    senderId: string,
+    intent: 'explicit' | 'brief',
+    checkout: Pick<OrderService, 'confirm'>,
+    selections: SelectionRepository,
+  ): Promise<boolean> {
+    const { attempt, created } = await selections.beginOrderClose(senderId, message.id, intent === 'explicit');
+    if (attempt.ignored) return !created;
+    if (attempt.sent) return true;
+    let outcome = attempt;
+    if (attempt.reply === null) {
+      const failure = await this.tryConfirmOrder(message.id, senderId, attempt.order_id, checkout);
+      if (failure) await selections.saveOrderCloseFailure(senderId, message.id, failure);
+      outcome = await selections.getOrderCloseAttempt(senderId, message.id);
+    }
+    await this.cleanClosedOrder(threadId, senderId, selections);
+    if (!outcome.sent && outcome.reply !== null) {
+      await this.messages.sendTextReply(message, outcome.reply);
+      await selections.markOrderCloseSent(senderId, message.id);
+    }
+    return true;
+  }
+
+  private async tryConfirmOrder(
+    messageId: string,
+    senderId: string,
+    orderId: string | null,
+    checkout: Pick<OrderService, 'confirm'>,
+  ): Promise<string | null> {
+    if (!orderId) return noPendingOrderReply;
+    try {
+      await checkout.confirm(senderId, orderId, {
+        messageId,
+        summarize: (order, articles) => {
+          const summary = `Pedido #${order.id} confirmado\n${this.cartSummary(articles)}\n\n${forwardOrderLine}`;
+          if (summary.length > maxTextLength) throw new OrderSummaryTooLongError();
+          return summary;
+        },
+      });
+      return null;
+    } catch (error) {
+      if (error instanceof OrderSummaryTooLongError) return oversizedOrderReply;
+      if (error instanceof OrderArticleNotFoundError || error instanceof OrderArticleUnavailableError) {
+        return unavailableOrderReply;
+      }
+      if (error instanceof OrderNotFoundError || error instanceof OrderStateConflictError) {
+        return noPendingOrderReply;
+      }
+      throw error;
+    }
+  }
+
+  private async cleanClosedOrder(threadId: string, senderId: string, selections: SelectionRepository): Promise<void> {
+    if (await selections.needsOrderCloseCleanup(senderId)) {
+      await this.conversation.deleteThread(threadId);
+      await selections.finishOrderCloseCleanup(senderId);
+    }
   }
 
   private async handleCatalogSelection(
@@ -387,7 +483,8 @@ export class WhatsAppConversationService {
       const { order, added } = await cart.orders.addToPending(senderId, articleId);
       const summary = this.cartSummary(await this.currentCartArticles(order, cart.articles));
       const heading = added ? 'Agregué el artículo a tu pedido pendiente.' : 'Ese artículo ya está en tu pedido.';
-      await this.sendLongReply(message, `${heading}\n${summary}\n¿Quieres agregar otro artículo? Dime su número.`);
+      await this.sendCartList(message, senderId, order.id,
+        `${heading}\n${summary}\nPara agregar otro artículo, dime su número.`);
     } catch (error) {
       if (!(error instanceof OrderArticleUnavailableError || error instanceof OrderArticleNotFoundError)) throw error;
       await this.messages.sendTextReply(message, unavailableArticleReply);
@@ -408,7 +505,8 @@ export class WhatsAppConversationService {
 
     const articles = await this.currentCartArticles(order, cart.articles);
     if (query === 'detail') {
-      await this.sendLongReply(message, `Estos son los artículos de tu pedido pendiente:\n${this.cartSummary(articles)}`);
+      await this.sendCartList(message, senderId, order.id,
+        `Estos son los artículos de tu pedido pendiente:\n${this.cartSummary(articles)}`);
       return;
     }
 
@@ -421,11 +519,16 @@ export class WhatsAppConversationService {
     await this.messages.sendTextReply(message, `Tienes ${items}${availability}`);
   }
 
+  private async sendCartList(message: WhatsAppMessage, senderId: string, orderId: string, text: string): Promise<void> {
+    await this.sendLongReply(message, `${text}\n${closeOrderQuestion}`);
+    await this.selections?.expectOrderClose(senderId, orderId);
+  }
+
   private currentCartArticles(order: Order, articles: WhatsAppCart['articles']): Promise<(Article | null)[]> {
     return Promise.all(order.items.map(({ articleId }) => articles.findById(articleId)));
   }
 
-  private cartSummary(current: readonly (Article | null)[]): string {
+  private cartSummary(current: readonly (OrderSummaryArticle | null)[]): string {
     let totalCents = 0;
     const lines = current.map((article) => {
       if (!article) return '• Artículo no disponible';

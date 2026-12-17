@@ -391,6 +391,7 @@ export class ConversationService {
     private readonly agent: ConversationAgent,
     private readonly knowledgeBase: KnowledgeBase,
     private readonly classifyQuestion: QuestionClassifier,
+    private readonly checkpointer: Pick<PostgresSaver, 'deleteThread'>,
   ) {}
 
   static async create(
@@ -430,7 +431,11 @@ If an inventory search returns no articles, say there are no available articles 
       middleware: [commercialRoutingMiddleware(guardrail, knowledgeBase, now, classifier), recentMessagesMiddleware],
     });
 
-    return new ConversationService(agent, knowledgeBase, classifyQuestion);
+    return new ConversationService(agent, knowledgeBase, classifyQuestion, checkpointer);
+  }
+
+  async deleteThread(threadId: string): Promise<void> {
+    await this.checkpointer.deleteThread(threadId);
   }
 
   async generateReply(threadId: string, text: string): Promise<string> {

@@ -1,4 +1,12 @@
+import type { Article } from '../models/article.model.js';
 import type { Order, OrderStatus } from '../models/order.model.js';
+
+export type OrderSummaryArticle = Pick<Article, 'brand' | 'model' | 'variant' | 'priceMxn' | 'status'>;
+
+export interface WhatsAppOrderConfirmation {
+  readonly messageId: string;
+  readonly summarize: (order: Order, articles: readonly OrderSummaryArticle[]) => string;
+}
 
 export interface AddToPendingResult {
   readonly order: Order;
@@ -12,7 +20,7 @@ export interface OrderRepository {
   getById(senderId: string, orderId: string): Promise<Order | null>;
   list(senderId: string): Promise<readonly Order[]>;
   changeArticle(senderId: string, orderId: string, articleId: string, previousArticleId?: string): Promise<Order>;
-  confirm(senderId: string, orderId: string): Promise<Order>;
+  confirm(senderId: string, orderId: string, confirmation?: WhatsAppOrderConfirmation): Promise<Order>;
   cancel(senderId: string, orderId: string): Promise<Order>;
 }
 

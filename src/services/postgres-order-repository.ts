@@ -10,6 +10,8 @@ import {
   PendingOrderConflictError,
   type AddToPendingResult,
   type OrderRepository,
+  type OrderSummaryArticle,
+  type WhatsAppOrderConfirmation,
 } from './order-repository.js';
 import { findLockedArticle } from './postgres-article-repository.js';
 import { queryRows, withTransaction, type PostgresPool } from './postgres-database.js';
@@ -182,8 +184,8 @@ export class PostgresOrderRepository implements OrderRepository {
     });
   }
 
-  confirm(senderId: string, orderId: string): Promise<Order> {
-    return this.close(senderId, orderId, 'confirmed');
+  confirm(senderId: string, orderId: string, confirmation?: WhatsAppOrderConfirmation): Promise<Order> {
+    return this.close(senderId, orderId, 'confirmed', confirmation);
   }
 
   cancel(senderId: string, orderId: string): Promise<Order> {
@@ -194,13 +196,28 @@ export class PostgresOrderRepository implements OrderRepository {
     senderId: string,
     orderId: string,
     status: Exclude<OrderStatus, 'pending'>,
+    confirmation?: WhatsAppOrderConfirmation,
   ): Promise<Order> {
     return withTransaction(this.pool, async (client) => {
       const order = await lockOrder(client, senderId, orderId);
-      if (order.status === status) return mapOrder(order);
+      if (order.status === status && !confirmation) return mapOrder(order);
       if (order.status !== 'pending') throw new OrderStateConflictError(orderId, order.status);
+      const articles: OrderSummaryArticle[] = [];
       if (status === 'confirmed') {
-        for (const item of order.items) await requireAvailableArticle(client, item.articleId);
+        for (const item of order.items) {
+          const { brand, model, variant, price_mxn: priceMxn, status } = await requireAvailableArticle(client, item.articleId);
+          articles.push({ brand, model, variant, priceMxn, status });
+        }
+      }
+      if (confirmation) {
+        if (!articles.length) throw new OrderNotFoundError(orderId);
+        // Build the reply from the same locked items that are about to be confirmed.
+        const reply = confirmation.summarize(mapOrder(order), articles);
+        const result = await client.query(`
+          UPDATE whatsapp_order_close_attempts SET reply = $4, needs_cleanup = TRUE
+          WHERE whatsapp_sender_id = $1 AND message_id = $2 AND order_id = $3 AND reply IS NULL
+        `, [senderId, confirmation.messageId, orderId, reply]);
+        if (result.rowCount !== 1) throw new Error('Missing unresolved WhatsApp order close attempt');
       }
       const { rows: [row] } = await client.query<OrderRow>(`
         UPDATE orders SET status = $3, updated_at = statement_timestamp()

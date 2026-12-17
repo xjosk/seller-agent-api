@@ -30,6 +30,7 @@ function dependencies() {
   const generateReply = vi.fn<(threadId: string, text: string) => Promise<string>>();
   const conversation = {
     generateReply,
+    deleteThread: vi.fn<ConversationService['deleteThread']>(),
     tryKnowledgeReply: vi.fn<(threadId: string, text: string) => Promise<string | null>>().mockResolvedValue(null),
     generateFallbackReplyWithMedia: vi.fn<(threadId: string, text: string) => Promise<ConversationReply>>(
       async (threadId, text) => ({ text: await generateReply(threadId, text) }),
@@ -54,7 +55,13 @@ function selectionDependencies() {
     getCurrent.mockResolvedValue({ catalogDate: current.catalogDate, articleIds: current.articleIds, ...next });
     return Promise.resolve(true);
   });
-  return { getCurrent, save, updateFollowUp };
+  return {
+    getCurrent, save, updateFollowUp,
+    expectOrderClose: vi.fn(), clearOrderClosePrompt: vi.fn(),
+    beginOrderClose: vi.fn().mockResolvedValue({ attempt: { ignored: true }, created: true }),
+    getOrderCloseAttempt: vi.fn(), saveOrderCloseFailure: vi.fn(),
+    markOrderCloseSent: vi.fn(), needsOrderCloseCleanup: vi.fn(), finishOrderCloseCleanup: vi.fn(),
+  };
 }
 
 describe('WhatsAppConversationService', () => {
@@ -107,6 +114,7 @@ describe('WhatsAppConversationService', () => {
       orders: {
         addToPending: vi.fn<OrderService['addToPending']>(),
         getPending: vi.fn<OrderService['getPending']>(),
+        confirm: vi.fn<OrderService['confirm']>(),
       },
       articles: { findById: vi.fn<ArticleRepository['findById']>() },
     };
@@ -145,6 +153,7 @@ describe('WhatsAppConversationService', () => {
     expect(cart.orders.addToPending.mock.calls.map(([, id]) => id)).toEqual(['42', '42', '42', '42', '7']);
     expect(messages.sendTextReply.mock.lastCall?.[1]).toContain('iPhone — no disponible');
     expect(messages.sendTextReply.mock.lastCall?.[1]).toContain('Total: $80.01 MXN');
+    expect(messages.sendTextReply.mock.lastCall?.[1]).toMatch(/¿Quieres finalizar tu pedido\?$/);
 
     for (const body of ['agrega el iPhone', '1 y 2', '3']) await send(body);
     expect(messages.sendTextReply.mock.lastCall?.[1]).toContain('un solo número válido');
@@ -173,6 +182,7 @@ describe('WhatsAppConversationService', () => {
       await send(body);
       expect(messages.sendTextReply.mock.lastCall?.[1]).toContain('Marca iPhone — no disponible');
       expect(messages.sendTextReply.mock.lastCall?.[1]).toContain('Total: $80.01 MXN');
+      expect(messages.sendTextReply.mock.lastCall?.[1]).toMatch(/¿Quieres finalizar tu pedido\?$/);
     }
     expect(cart.orders.getPending).toHaveBeenLastCalledWith(incomingMessage.from_user_id);
     expect(cart.orders.addToPending).toHaveBeenCalledTimes(5);
@@ -243,7 +253,11 @@ describe('WhatsAppConversationService', () => {
     const selection = { catalogDate: '2026-12-16', articleIds: ['42', '7'] };
     selections.getCurrent.mockResolvedValue(selection);
     const cart = {
-      orders: { addToPending: vi.fn<OrderService['addToPending']>(), getPending: vi.fn<OrderService['getPending']>() },
+      orders: {
+        addToPending: vi.fn<OrderService['addToPending']>(),
+        getPending: vi.fn<OrderService['getPending']>(),
+        confirm: vi.fn<OrderService['confirm']>(),
+      },
       articles: { findById: vi.fn<ArticleRepository['findById']>().mockResolvedValue(article) },
     };
     const catalog = new DailyArticleCatalogService(
@@ -310,6 +324,7 @@ describe('WhatsAppConversationService', () => {
       orders: {
         getPending: vi.fn<OrderService['getPending']>().mockResolvedValue(null),
         addToPending: vi.fn<OrderService['addToPending']>(),
+        confirm: vi.fn<OrderService['confirm']>(),
       },
       articles: { findById: vi.fn<ArticleRepository['findById']>() },
     };

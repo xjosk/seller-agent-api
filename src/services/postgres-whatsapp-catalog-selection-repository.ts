@@ -1,5 +1,5 @@
 import { articleCatalogDate } from './daily-article-catalog.service.js';
-import { queryRows, type PostgresPool } from './postgres-database.js';
+import { queryRows, withTransaction, type PostgresPool } from './postgres-database.js';
 
 export type WhatsAppCatalogPendingStep =
   | 'choose_action'
@@ -22,11 +22,90 @@ interface WhatsAppCatalogSelectionRow {
   selected_article_id: string | null;
 }
 
+interface OrderCloseAttempt {
+  order_id: string | null;
+  ignored: boolean;
+  reply: string | null;
+  sent: boolean;
+}
+
 export class PostgresWhatsAppCatalogSelectionRepository {
   constructor(
     private readonly pool: PostgresPool,
     private readonly now: () => Date = () => new Date(),
   ) {}
+
+  async expectOrderClose(senderId: string, orderId: string): Promise<void> {
+    await this.pool.query(`
+      INSERT INTO whatsapp_order_close_prompts (whatsapp_sender_id, order_id) VALUES ($1, $2)
+      ON CONFLICT (whatsapp_sender_id) DO UPDATE SET order_id = EXCLUDED.order_id
+    `, [senderId, orderId]);
+  }
+
+  async clearOrderClosePrompt(senderId: string): Promise<void> {
+    await this.pool.query('DELETE FROM whatsapp_order_close_prompts WHERE whatsapp_sender_id = $1', [senderId]);
+  }
+
+  async beginOrderClose(senderId: string, messageId: string, explicit: boolean) {
+    const [attempt] = await queryRows<OrderCloseAttempt>(this.pool, `
+      WITH attempt AS (
+        INSERT INTO whatsapp_order_close_attempts (whatsapp_sender_id, message_id, order_id, ignored)
+        SELECT $1, $2, target.order_id, NOT $3 AND target.order_id IS NULL
+        FROM (SELECT CASE WHEN $3 THEN (
+          SELECT id FROM orders WHERE whatsapp_sender_id = $1 AND status = 'pending'
+        ) ELSE (
+          SELECT order_id FROM whatsapp_order_close_prompts WHERE whatsapp_sender_id = $1
+        ) END AS order_id) AS target
+        ON CONFLICT DO NOTHING
+        RETURNING order_id, ignored, reply, sent
+      ), consumed AS (
+        DELETE FROM whatsapp_order_close_prompts USING attempt
+        WHERE whatsapp_sender_id = $1 AND NOT attempt.ignored
+      )
+      SELECT order_id, ignored, reply, sent FROM attempt
+    `, [senderId, messageId, explicit]);
+    return attempt ? { attempt, created: true }
+      : { attempt: await this.getOrderCloseAttempt(senderId, messageId), created: false };
+  }
+
+  async getOrderCloseAttempt(senderId: string, messageId: string): Promise<OrderCloseAttempt> {
+    const [attempt] = await queryRows<OrderCloseAttempt>(this.pool, `
+      SELECT order_id, ignored, reply, sent FROM whatsapp_order_close_attempts
+      WHERE whatsapp_sender_id = $1 AND message_id = $2
+    `, [senderId, messageId]);
+    if (!attempt) throw new Error('Missing WhatsApp order close attempt');
+    return attempt;
+  }
+
+  async saveOrderCloseFailure(senderId: string, messageId: string, reply: string): Promise<void> {
+    await this.pool.query(`
+      UPDATE whatsapp_order_close_attempts SET reply = $3
+      WHERE whatsapp_sender_id = $1 AND message_id = $2 AND reply IS NULL
+    `, [senderId, messageId, reply]);
+  }
+
+  async markOrderCloseSent(senderId: string, messageId: string): Promise<void> {
+    await this.pool.query(`
+      UPDATE whatsapp_order_close_attempts SET sent = TRUE WHERE whatsapp_sender_id = $1 AND message_id = $2
+    `, [senderId, messageId]);
+  }
+
+  async needsOrderCloseCleanup(senderId: string): Promise<boolean> {
+    const [row] = await queryRows(this.pool, `
+      SELECT 1 FROM whatsapp_order_close_attempts WHERE whatsapp_sender_id = $1 AND needs_cleanup LIMIT 1
+    `, [senderId]);
+    return row !== undefined;
+  }
+
+  async finishOrderCloseCleanup(senderId: string): Promise<void> {
+    await withTransaction(this.pool, async (client) => {
+      await client.query('DELETE FROM whatsapp_catalog_selections WHERE whatsapp_sender_id = $1', [senderId]);
+      await client.query('DELETE FROM whatsapp_order_close_prompts WHERE whatsapp_sender_id = $1', [senderId]);
+      await client.query(`
+        UPDATE whatsapp_order_close_attempts SET needs_cleanup = FALSE WHERE whatsapp_sender_id = $1 AND needs_cleanup
+      `, [senderId]);
+    });
+  }
 
   async save(senderId: string, selection: WhatsAppCatalogSelection): Promise<void> {
     await this.pool.query(`

@@ -8,7 +8,7 @@ const databaseUrl = process.env['TEST_DATABASE_URL'];
 const describePostgres = databaseUrl ? describe : describe.skip;
 
 describePostgres('ConversationService PostgreSQL integration (requires TEST_DATABASE_URL)', () => {
-  it('restores thread history after restart and keeps another sender isolated', async () => {
+  it('restores and deletes thread history without affecting another sender', async () => {
     if (!databaseUrl) return;
     const threadId = `whatsapp:${randomUUID()}`;
     const otherThreadId = `whatsapp:${randomUUID()}`;
@@ -35,11 +35,22 @@ describePostgres('ConversationService PostgreSQL integration (requires TEST_DATA
           : '¿De qué celular estamos hablando?');
       });
     }
+    const otherRequest = '¿Tienen computadoras?';
+    for (const hasOtherHistory of [false, true]) {
+      restartedModel.respond((messages) => {
+        expect(messages.some((message) => message.content === articleRequest)).toBe(false);
+        expect(messages.some((message) => message.content === otherRequest)).toBe(hasOtherHistory);
+        return new AIMessage('Platícame qué buscas.');
+      });
+    }
     const restarted = await ConversationService.create(config, restartedModel,
       undefined, undefined, undefined, undefined, guardrail);
     await expect(restarted.generateReply(threadId, '¿Y para compararlo?'))
       .resolves.toBe('¿Qué te gustaría comparar con tu iPhone 15?');
-    await expect(restarted.generateReply(otherThreadId, '¿Y para compararlo?'))
+    await expect(restarted.generateReply(otherThreadId, otherRequest))
       .resolves.toBe('¿De qué celular estamos hablando?');
+    await restarted.deleteThread(threadId);
+    await expect(restarted.generateReply(threadId, '¿Recuerdas mi consulta?')).resolves.toBe('Platícame qué buscas.');
+    await expect(restarted.generateReply(otherThreadId, '¿Recuerdas mi consulta?')).resolves.toBe('Platícame qué buscas.');
   });
 });
