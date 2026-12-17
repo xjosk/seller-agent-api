@@ -5,7 +5,10 @@ import type { ArticleRepository } from './article-repository.js';
 import type { ConversationService } from './conversation.service.js';
 import { OrderArticleNotFoundError, OrderArticleUnavailableError } from './order-repository.js';
 import type { OrderService } from './order.service.js';
-import type { PostgresWhatsAppCatalogSelectionRepository } from './postgres-whatsapp-catalog-selection-repository.js';
+import type {
+  PostgresWhatsAppCatalogSelectionRepository,
+  WhatsAppCatalogSelection,
+} from './postgres-whatsapp-catalog-selection-repository.js';
 import type { S3ArticleImageStorage } from './s3-article-image-storage.js';
 import type { WhatsAppMessageService } from './whatsapp-message.service.js';
 
@@ -53,13 +56,8 @@ function cartQuery(text: string): 'count' | 'detail' | 'clarify' | null {
 }
 
 function selectionNumber(text: string): number | null {
-  const input = normalizeText(text)
-    .replace(/^[¡¿]+|[.!?]+$/g, '').trim()
-    .replace(/^(?:si|va|ok)[,\s]+/, '')
-    .replace(/(?:,\s*|\s+)por favor$/, '');
-  const addRequest = /^(?:(?:quiero|puedes|podrias)\s+)?(?:agreg(?:a(?:r|me|lo)?|ue|ues)|anad(?:e(?:me|lo)?|ir|as)|sum(?:a(?:r|me)?|es)|pon(?:me)?|mete(?:r|me)?|me llevo|me quedo con|elijo|seleccion[ao])\b/.exec(input);
-  const choice = input.slice(addRequest?.[0].length ?? 0).trim()
-    .replace(/^(?:quiero|dame|me das)\s+/, '')
+  const choice = text
+    .replace(/^(?:quiero|dame|me das|elijo|selecciona|selecciono)\s+/, '')
     .replace(/^(?:el|la)\s+/, '').replace(/^(?:opcion|numero|n[.°º])\s+/, '')
     .replace(/^#\s*/, '').replace(/\s+(?:opcion|articulo)$/, '');
   const digits = /^(\d+)(?:[.°ºª]|(?:er|ro|ra|do|da|to|ta|mo|ma|vo|va))?$/.exec(choice);
@@ -69,8 +67,22 @@ function selectionNumber(text: string): number | null {
   const ordinal = ordinals.indexOf(choice.replace(/[oa]$/, ''));
   if (ordinal > 0) return ordinal;
 
-  const explicitSelection = /^(?:(?:el|la|los)\s+)?(?:opcion|numeros?)\b|^#/.test(input);
-  return addRequest || explicitSelection || multipleChoices.test(choice) ? NaN : null;
+  const explicitSelection = /^(?:(?:el|la|los)\s+)?(?:opcion|numeros?)\b|^#/.test(text);
+  return explicitSelection || multipleChoices.test(choice) ? NaN : null;
+}
+
+function catalogRequest(text: string) {
+  const input = normalizeText(text)
+    .replace(/^[¡¿]+|[.!?]+$/g, '').trim()
+    .replace(/^(?:si|va|ok)[,\s]+/, '')
+    .replace(/(?:,\s*|\s+)por favor$/, '');
+  const add = /^(?:(?:quiero|puedes|podrias)\s+)?(?:agreg(?:a(?:rlo|r|me|lo)?|ue|ues)|anad(?:e(?:me|lo)?|ir|as)|sum(?:a(?:r|me)?|es)|pon(?:me)?|mete(?:r|me)?|me llevo|me quedo con)\b/.exec(input);
+  const detail = /^(?:(?:quiero|puedo|puedes|podrias)\s+)?(?:(?:ver|dame|muestra(?:me)?|consulta(?:r)?|manda(?:me)?|envia(?:me)?)\s+)?(?:(?:el|la|los|las|una)\s+)?(?:detalles?|ficha|fotos?)\b/.exec(input);
+  const explicit = add ?? detail;
+  const choice = input.slice(explicit?.[0].length ?? 0).trim()
+    .replace(/^(?:de|del)(?:\s+|$)/, '');
+  const action = add ? 'add' : detail ? 'detail' : null;
+  return { action, choice, number: selectionNumber(choice) } as const;
 }
 
 export class WhatsAppConversationService {
@@ -126,28 +138,38 @@ export class WhatsAppConversationService {
       }
     }
 
-    if (this.cart && this.selections) {
-      const number = selectionNumber(text);
-      if (number !== null) {
-        await this.selectArticle(message, senderId, number, this.cart, this.selections);
-        return;
-      }
-      if (/^no(?:[,\s]+(?:gracias|por ahora|quiero agregar (?:otro|mas|más)))?[.!]?\s*$/i.test(text.trim()) &&
+    const current = await this.selections?.getCurrent(senderId);
+    const request = catalogRequest(text);
+    if (this.selections) {
+      if (await this.handleCatalogSelection(message, senderId, current, request, this.selections)) return;
+      if (this.cart && /^no(?:[,\s]+(?:gracias|por ahora|quiero agregar (?:otro|mas|más)))?[.!]?\s*$/i.test(text.trim()) &&
         await this.cart.orders.getPending(senderId)) {
+        if (current?.pendingStep === 'choose_add_number') {
+          await this.selections.save(senderId, { catalogDate: current.catalogDate, articleIds: current.articleIds });
+        }
         await this.messages.sendTextReply(message, 'Va, tu pedido queda pendiente.');
         return;
       }
     }
 
-    const reply = await this.conversation.generateReplyWithMedia(threadId, text);
+    const reply = this.selections
+      ? await this.conversation.generateReplyWithMedia(threadId, text, {
+        numberedCatalog: current ? 'current' : 'missing',
+        catalogDetailRequested: request.action === 'detail',
+      })
+      : await this.conversation.generateReplyWithMedia(threadId, text);
     if (!reply.imageKey) {
       if (reply.catalogSelection) {
         await this.sendLongReply(message, reply.text);
         await this.selections?.save(senderId, reply.catalogSelection);
+      } else if (reply.catalogDetailRequested && current && this.selections) {
+        await this.selections.save(senderId, {
+          catalogDate: current.catalogDate, articleIds: current.articleIds, pendingStep: 'choose_detail_number',
+        });
+        await this.messages.sendTextReply(message, reply.text);
       } else if (reply.catalogSearchMiss && this.selections) {
-        const previous = await this.selections.getCurrent(senderId);
-        const next = previous
-          ? 'Todavía puedes agregar un artículo de la lista anterior indicando su número.'
+        const next = current
+          ? 'Todavía puedes agregar un artículo o ver su detalle indicando su número en la lista anterior.'
           : newSearchReply;
         await this.messages.sendTextReply(message, `${reply.text}\n\n${next}`);
       } else {
@@ -164,32 +186,61 @@ export class WhatsAppConversationService {
     }
   }
 
-  private async selectArticle(
+  private async handleCatalogSelection(
     message: WhatsAppMessage,
     senderId: string,
-    number: number,
-    cart: WhatsAppCart,
-    selections: Pick<PostgresWhatsAppCatalogSelectionRepository, 'getCurrent'>,
-  ): Promise<void> {
-    const current = await selections.getCurrent(senderId);
+    current: WhatsAppCatalogSelection | null | undefined,
+    { action, choice, number }: ReturnType<typeof catalogRequest>,
+    selections: Pick<PostgresWhatsAppCatalogSelectionRepository, 'save'>,
+  ): Promise<boolean> {
+    if (number === null && action !== 'add' && (action !== 'detail' || !current)) return false;
     if (!current) {
       await this.messages.sendTextReply(message, `No hay una lista vigente. ${newSearchReply}`);
-      return;
+      return true;
     }
-    const articleId = current.articleIds[number - 1];
+    const list = { catalogDate: current.catalogDate, articleIds: current.articleIds };
+    const resolvedAction = action ?? (current.pendingStep === 'choose_add_number' ? 'add'
+      : current.pendingStep === 'choose_detail_number' ? 'detail' : null);
+    const articleId = number !== null ? list.articleIds[number - 1]
+      : !choice && current.pendingStep === 'choose_action' ? current.selectedArticleId : undefined;
     if (articleId === undefined) {
+      if (action) {
+        await selections.save(senderId, {
+          ...list, pendingStep: action === 'add' ? 'choose_add_number' : 'choose_detail_number',
+        });
+      }
       await this.messages.sendTextReply(
         message,
         `Indícame un solo número válido de la lista (del 1 al ${String(current.articleIds.length)}).`,
       );
-      return;
+    } else if (!resolvedAction) {
+      await selections.save(senderId, { ...list, pendingStep: 'choose_action', selectedArticleId: articleId });
+      await this.messages.sendTextReply(message, `¿Quieres ver el detalle del ${String(number)} o agregarlo?`);
+    } else if (resolvedAction === 'detail') {
+      await selections.save(senderId, list);
+      await this.messages.sendTextReply(message, 'Por ahora no pude mostrarte el detalle.');
+    } else if (this.cart) {
+      await this.addArticle(message, senderId, articleId, this.cart, selections, list);
+    } else {
+      return false;
     }
+    return true;
+  }
 
+  private async addArticle(
+    message: WhatsAppMessage,
+    senderId: string,
+    articleId: string,
+    cart: WhatsAppCart,
+    selections: Pick<PostgresWhatsAppCatalogSelectionRepository, 'save'>,
+    list: WhatsAppCatalogSelection,
+  ): Promise<void> {
+    await selections.save(senderId, { ...list, pendingStep: 'choose_add_number' });
     try {
       const { order, added } = await cart.orders.addToPending(senderId, articleId);
       const summary = this.cartSummary(await this.currentCartArticles(order, cart.articles));
       const heading = added ? 'Agregué el artículo a tu pedido pendiente.' : 'Ese artículo ya está en tu pedido.';
-      await this.sendLongReply(message, `${heading}\n${summary}\n¿Quieres agregar otro artículo?`);
+      await this.sendLongReply(message, `${heading}\n${summary}\n¿Quieres agregar otro artículo? Dime su número.`);
     } catch (error) {
       if (!(error instanceof OrderArticleUnavailableError || error instanceof OrderArticleNotFoundError)) throw error;
       await this.messages.sendTextReply(message, 'Ese artículo ya no está disponible. Puedes elegir otro número.');

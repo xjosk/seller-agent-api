@@ -3,6 +3,7 @@ import { PostgresSaver } from '@langchain/langgraph-checkpoint-postgres';
 import type { BaseChatModel } from '@langchain/core/language_models/chat_models';
 import { AIMessage, SystemMessage, ToolMessage, type BaseMessage } from '@langchain/core/messages';
 import { createAgent, createMiddleware } from 'langchain';
+import { z } from 'zod';
 import type {
   KnowledgeBase,
   KnowledgeRecord,
@@ -41,12 +42,19 @@ export interface ConversationReply {
   readonly imageKey?: string;
   readonly catalogSelection?: WhatsAppCatalogSelection;
   readonly catalogSearchMiss?: true;
+  readonly catalogDetailRequested?: true;
 }
+
+const catalogContextSchema = z.object({
+  numberedCatalog: z.enum(['current', 'missing']).optional(),
+  catalogDetailRequested: z.boolean().optional(),
+});
+type CatalogContext = z.infer<typeof catalogContextSchema>;
 
 interface ConversationAgent {
   invoke(
     input: { messages: Array<{ role: 'user'; content: string }> },
-    config: { configurable: { thread_id: string } },
+    config: { configurable: { thread_id: string }; context: CatalogContext },
   ): Promise<{ messages: BaseMessage[] }>;
 }
 
@@ -153,6 +161,7 @@ function conversationContext(messages: readonly BaseMessage[]): BaseMessage[] {
 }
 
 const photoMarker = /\[photo:([^\]\r\n]*)\]/gi;
+const catalogDetailNumberReply = 'Para ver el detalle, dime un solo número válido de la lista.';
 
 async function reviewReply(
   guardrail: ConversationGuardrail,
@@ -160,6 +169,7 @@ async function reviewReply(
   messages: readonly BaseMessage[],
   managedKnowledge?: ManagedKnowledgeMetadata,
   requireCatalog = false,
+  numberedCatalog = false,
 ): Promise<AIMessage> {
   if (response.tool_calls?.length) {
     response.content = '';
@@ -187,8 +197,10 @@ async function reviewReply(
   }
 
   const draft = responseText(response.content);
-  const [photo, extraPhoto] = draft.matchAll(photoMarker);
+  const [photo, extraPhoto] = numberedCatalog ? [] : draft.matchAll(photoMarker);
   const draftText = draft.replace(photoMarker, '').trim();
+  const showList = !photo && catalog?.status === 'ok' && catalog.articles.length > 0 &&
+    (numberedCatalog || !catalog.detailsOnly);
   const missedSearch = !photo && catalog !== undefined &&
     (catalog.status === 'unavailable' || !catalog.articles.length);
   const unavailable = () => {
@@ -196,7 +208,7 @@ async function reviewReply(
     if (missedSearch) message.response_metadata['catalog_search_miss'] = true;
     return message;
   };
-  if (!draftText || extraPhoto || /\[photo:/i.test(draftText)) {
+  if ((!numberedCatalog || !showList) && (!draftText || extraPhoto || /\[photo:/i.test(draftText))) {
     return unavailable();
   }
 
@@ -205,10 +217,20 @@ async function reviewReply(
   delete metadata['guardrail_fixed'];
   delete metadata['catalog_selection'];
   delete metadata['catalog_search_miss'];
+  delete metadata['catalog_detail_requested'];
   let candidate = draftText;
   if (missedSearch) {
     metadata['catalog_search_miss'] = true;
-  } else if (!photo && catalog?.status === 'ok' && !catalog.detailsOnly) {
+    if (numberedCatalog) {
+      candidate = catalog.status === 'unavailable'
+        ? 'Por ahora no pude consultar el catálogo.'
+        : 'No encontré artículos disponibles hoy que coincidan con tu búsqueda.';
+    }
+  } else if (showList) {
+    const detailRequested = numberedCatalog && messages.slice(turnStart + 1).some(
+      (message) => AIMessage.isInstance(message) && message.tool_calls?.length &&
+        message.response_metadata['catalog_detail_requested'] === true,
+    );
     const lines = catalog.articles.map((article, index) => {
       const name = [article.brand, article.model, article.variant].filter(Boolean)
         .join(' ').replace(/\s+/g, ' ').trim();
@@ -218,11 +240,13 @@ async function reviewReply(
     candidate = [
       `Resultados disponibles: ${String(catalog.total)}. Página ${String(catalog.page)}.`,
       ...lines,
-      '¿Quieres consultar más artículos o agregar uno? Dime su número.',
+      '¿Quieres consultar más artículos, agregar uno o ver su detalle? Para agregarlo o ver su detalle, dime su número.',
+      ...(detailRequested ? [catalogDetailNumberReply] : []),
     ].join('\n');
     metadata['catalog_selection'] = {
       catalogDate: catalog.date,
       articleIds: catalog.articles.map(({ id }) => id),
+      ...(detailRequested ? { pendingStep: 'choose_detail_number' } : {}),
     } satisfies WhatsAppCatalogSelection;
   }
   try {
@@ -262,12 +286,14 @@ function commercialRoutingMiddleware(
 ) {
   return createMiddleware({
     name: 'CommercialRoutingMiddleware',
+    contextSchema: catalogContextSchema,
     wrapModelCall: async (originalRequest, handler) => {
       const request = { ...originalRequest, messages: conversationContext(originalRequest.messages) };
+      const { numberedCatalog, catalogDetailRequested } = request.runtime.context;
 
       const lastHumanMessage = request.messages.at(-1);
       if (lastHumanMessage?.type !== 'human') {
-        return reviewReply(guardrail, await handler(request), request.messages);
+        return reviewReply(guardrail, await handler(request), request.messages, undefined, false, !!numberedCatalog);
       }
 
       const text = responseText(lastHumanMessage.content);
@@ -284,29 +310,43 @@ function commercialRoutingMiddleware(
       switch (decision) {
         case 'article':
           break;
+        case 'clarify':
+          if (numberedCatalog) break;
+          return fixedGuardrailMessage(decision);
         case 'courtesy':
         case 'tablet':
         case 'seller':
         case 'blocked':
-        case 'clarify':
           return fixedGuardrailMessage(decision);
         default:
           return fixedGuardrailMessage('unavailable');
       }
 
       if (inventoryClassifier) {
-        const intent = await inventoryClassifier.classify(request.messages);
-        if (intent === 'inventory') {
+        const intent = numberedCatalog && catalogDetailRequested
+          ? 'detail' : await inventoryClassifier.classify(request.messages);
+        if (intent === 'detail' && numberedCatalog === 'current') {
+          return new AIMessage({
+            content: catalogDetailNumberReply,
+            response_metadata: { catalog_detail_requested: true },
+          });
+        }
+        if (decision === 'clarify' && intent !== 'detail') return fixedGuardrailMessage('clarify');
+        if (intent === 'inventory' || intent === 'detail') {
           const response = await handler({
             ...request,
             toolChoice: { type: 'function', function: { name: dailyArticleCatalogToolName } },
           });
-          return reviewReply(guardrail, response, request.messages, undefined, true);
+          if (intent === 'detail' && numberedCatalog && response.tool_calls?.length) {
+            response.response_metadata['catalog_detail_requested'] = true;
+          }
+          return reviewReply(guardrail, response, request.messages, undefined, true, !!numberedCatalog);
         }
         if (intent === 'unknown') {
           return fixedGuardrailMessage('clarify');
         }
       }
+      if (decision === 'clarify') return fixedGuardrailMessage('clarify');
 
       const answer = await knowledgeBase.findAnswer(text);
       if (answer !== null) {
@@ -380,6 +420,7 @@ On an initial catalog request, fetch at most 20 articles. Fetch additional pages
 If the user asks for a photo or to see how a catalog product looks, identify the product from context and verify it with a fresh catalog search. If it is ambiguous, ask which product. If it has no photo, say so. Otherwise reply with a short caption and one marker on its own line: [photo:IMAGE_ID], using an image ID from that product in the current results. Never include catalog image links or use a marker when the user has not asked for a photo.
 If an inventory search returns no articles, say there are no available articles created or updated today matching the request. If a specific article is absent, say it is not listed in today's available catalog; do not claim it does not exist. If the tool returns unavailable, say the catalog could not be consulted, without SQL details or historical data.`,
       checkpointer,
+      contextSchema: catalogContextSchema,
       middleware: [commercialRoutingMiddleware(guardrail, knowledgeBase, now, classifier), recentMessagesMiddleware],
     });
 
@@ -390,16 +431,19 @@ If an inventory search returns no articles, say there are no available articles 
     return (await this.generateReplyWithMedia(threadId, text)).text;
   }
 
-  async generateReplyWithMedia(threadId: string, text: string): Promise<ConversationReply> {
+  async generateReplyWithMedia(threadId: string, text: string, context: CatalogContext = {}): Promise<ConversationReply> {
     const result = await this.agent.invoke(
       { messages: [{ role: 'user', content: text }] },
-      { configurable: { thread_id: threadId } },
+      { configurable: { thread_id: threadId }, context },
     );
     const lastMessage = result.messages.at(-1);
     if (!lastMessage || lastMessage.type !== 'ai') {
       return { text: guardrailReplies.unavailable };
     }
     const textReply = responseText(lastMessage.content);
+    if (lastMessage.response_metadata['catalog_detail_requested'] === true) {
+      return { text: catalogDetailNumberReply, catalogDetailRequested: true };
+    }
     if (lastMessage.response_metadata['catalog_search_miss'] === true) {
       return { text: textReply, catalogSearchMiss: true };
     }

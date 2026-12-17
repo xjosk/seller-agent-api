@@ -107,6 +107,10 @@ describe('WhatsAppConversationService', () => {
     await send('Intenta la búsqueda otra vez');
     expect(selections.save).toHaveBeenCalledExactlyOnceWith(incomingMessage.from_user_id, selection);
     selections.getCurrent.mockResolvedValue(selection);
+    selections.save.mockImplementation((_senderId, next) => {
+      selections.getCurrent.mockResolvedValue(next);
+      return Promise.resolve();
+    });
     await send('Más opciones');
     expect(messages.sendTextReply.mock.lastCall?.[1]).toContain('lista anterior');
     expect(selections.save).toHaveBeenCalledTimes(1);
@@ -120,7 +124,14 @@ describe('WhatsAppConversationService', () => {
       return Promise.resolve(article ? { ...article, status: id === '7' ? 'available' : 'sold' } : null);
     });
 
-    for (const body of ['el primero', 'el uno', '1.', 'el número 1', '2']) await send(body);
+    await send('2');
+    expect(messages.sendTextReply.mock.lastCall?.[1]).toBe('¿Quieres ver el detalle del 2 o agregarlo?');
+    expect(cart.orders.addToPending).not.toHaveBeenCalled();
+    expect(selections.save.mock.lastCall?.[1]).toEqual({
+      ...selection, pendingStep: 'choose_action', selectedArticleId: '7',
+    });
+    await send('Agrega el primero');
+    for (const body of ['el uno', '1.', 'el número 1', '2']) await send(body);
     expect(cart.orders.addToPending.mock.calls.map(([, id]) => id)).toEqual(['42', '42', '42', '42', '7']);
     expect(messages.sendTextReply.mock.lastCall?.[1]).toContain('iPhone — no disponible');
     expect(messages.sendTextReply.mock.lastCall?.[1]).toContain('Total: $80.01 MXN');
@@ -155,7 +166,55 @@ describe('WhatsAppConversationService', () => {
     }
     expect(cart.orders.getPending).toHaveBeenLastCalledWith(incomingMessage.from_user_id);
     expect(cart.orders.addToPending).toHaveBeenCalledTimes(5);
-    expect(selections.save).toHaveBeenCalledTimes(1);
+  });
+
+  it('routes a specific product question to numbered options and leaves general FAQs searchable', async () => {
+    const model = fakeModel()
+      .respond(new AIMessage({
+        content: '',
+        tool_calls: [{ name: 'search_daily_articles', args: { detailsOnly: true }, id: 'detail-search' }],
+      }))
+      .respond(new AIMessage('El iPhone admite eSIM.'));
+    const catalog = {
+      list: vi.fn().mockResolvedValue({
+        articles: [{ id: '42', model: 'iPhone', images: [] }],
+        total: 1, page: 1, pageSize: 20, date: '2026-12-16', timeZone: 'America/Mexico_City',
+      }),
+    } as unknown as DailyArticleCatalogService;
+    const findAnswer = vi.fn().mockResolvedValue({
+      recordId: 'sim', value: 'Una eSIM es una SIM digital.', version: 1,
+    });
+    const classify = vi.fn().mockResolvedValueOnce('detail').mockResolvedValueOnce('other');
+    const conversation = await ConversationService.create(
+      { apiKey: 'test-key', model: 'test-model', databaseUrl: 'postgresql://test/whatsapp' },
+      model, { findAnswer, findActiveById: vi.fn() }, undefined, catalog, { classify },
+      { classifyInput: () => Promise.resolve('article'), validateOutput: () => Promise.resolve('approved'), validatePhoto: vi.fn() },
+    );
+    const { images, messages } = dependencies();
+    type Selections = Pick<PostgresWhatsAppCatalogSelectionRepository, 'getCurrent' | 'save'>;
+    const selections = {
+      getCurrent: vi.fn<Selections['getCurrent']>().mockResolvedValue(null),
+      save: vi.fn<Selections['save']>().mockImplementation((_senderId, next) => {
+        selections.getCurrent.mockResolvedValue(next);
+        return Promise.resolve();
+      }),
+    };
+    const service = new WhatsAppConversationService(conversation, messages, images, selections);
+    const send = (body: string) => service.handleMessage({ ...incomingMessage, text: { body } });
+
+    await send('¿El iPhone admite eSIM?');
+    expect(messages.sendTextReply.mock.lastCall?.[1]).toContain('1. iPhone');
+    expect(messages.sendTextReply.mock.lastCall?.[1]).toContain('dime un solo número válido');
+    expect(messages.sendTextReply.mock.lastCall?.[1]).not.toContain('admite eSIM');
+    expect(selections.save.mock.lastCall?.[1]).toEqual({
+      catalogDate: '2026-12-16', articleIds: ['42'], pendingStep: 'choose_detail_number',
+    });
+    expect(findAnswer).not.toHaveBeenCalled();
+    expect(images.download).not.toHaveBeenCalled();
+
+    await send('¿Qué significa que mi SIM sea digital?');
+    expect(findAnswer).toHaveBeenCalledExactlyOnceWith('¿Qué significa que mi SIM sea digital?');
+    expect(messages.sendTextReply.mock.lastCall?.[1]).toBe('Una eSIM es una SIM digital.');
   });
 
   it('clarifies an ambiguous list and distinguishes the pending order from the catalog', async () => {

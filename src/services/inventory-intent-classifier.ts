@@ -2,17 +2,21 @@ import type { BaseChatModel } from '@langchain/core/language_models/chat_models'
 import { SystemMessage, type BaseMessage } from '@langchain/core/messages';
 import { z } from 'zod';
 
-export type InventoryIntent = 'inventory' | 'other' | 'unknown';
+export type InventoryIntent = 'inventory' | 'detail' | 'other' | 'unknown';
 
 export interface InventoryIntentClassifier {
   classify(messages: readonly BaseMessage[]): Promise<InventoryIntent>;
 }
 
-const inventoryIntentSchema = z.object({ inventory: z.boolean() });
+const inventoryIntentSchema = z.object({
+  inventory: z.boolean(),
+  detail: z.boolean(),
+});
 
 const classifierInstructions = `Classify whether the latest human message is an inventory request about articles for sale.
 Return inventory=true for direct requests about availability, articles, prices, types, brands, models, product photos, or today's catalog. Also return true for contextual follow-ups such as requests for more results, another page, details, filtering, or to see how a previously listed product looks.
-Return inventory=false only when the latest human message is clearly unrelated to inventory, including when earlier inventory messages exist but the user has changed topic. Base the decision on the recent conversation rather than isolated keywords.`;
+Set detail=true when the user wants the details, a specification, price, or photo of a specific catalog product (named or referenced from context). Set detail=false for listing or filtering options, comparing categories, or asking how many products are available.
+Return inventory=false for general FAQ or policy questions that do not ask about a specific catalog product, even when earlier messages were about inventory. Base the decision on the recent conversation rather than isolated keywords.`;
 
 export class LlmInventoryIntentClassifier implements InventoryIntentClassifier {
   constructor(private readonly model: BaseChatModel) {}
@@ -24,7 +28,8 @@ export class LlmInventoryIntentClassifier implements InventoryIntentClassifier {
         new SystemMessage(classifierInstructions),
         ...messages.slice(-20),
       ]);
-      return result.inventory ? 'inventory' : 'other';
+      if (!result.inventory) return 'other';
+      return result.detail ? 'detail' : 'inventory';
     } catch {
       return 'unknown';
     }
