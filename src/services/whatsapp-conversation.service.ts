@@ -42,6 +42,14 @@ const multipleChoices = new RegExp(
   `^${numberToken}\\b.*(?:\\by\\b|\\bo\\b|[.,/;+-]|\\s)\\s*(?:(?:el|la|numero|opcion)\\s+)*${numberToken}\\b`,
 );
 const ownOrderTarget = '(?:(?:mi|el) pedido|(?:mi|la) orden)';
+const briefOrderClose = new RegExp([
+  '^(?:si,? )?',
+  '(?:(?:(?:quiero|deseo|quisiera|me gustaria|vamos a) )?',
+  '(?:finalizar|concluir|terminar|cerrar|confirmar)(?:lo)?',
+  '|finaliz(?:a(?:lo)?|amos|emos)|conclu(?:ye(?:lo)?|yamos)',
+  '|termin(?:a(?:lo)?|emos)|cierr(?:a(?:lo)?|emos)|confirm(?:a(?:lo)?|o|emos)|hagamoslo)',
+  `(?: ${ownOrderTarget})?(?:,? por favor)?$`,
+].join(''));
 const explicitOrderClose = new RegExp([
   '^(?:si,? )?',
   '(?:(?:deseo|quiero|quisiera|me gustaria) (?:finalizar|concluir|confirmar|terminar|continuar con)',
@@ -68,8 +76,10 @@ function normalizeText(text: string): string {
 
 function orderCloseIntent(text: string): 'explicit' | 'brief' | null {
   const input = normalizeText(text).replace(/^¡+|[.!]+$/g, '').trim();
-  if (/^si(?:,? por favor)?$/.test(input)) return 'brief';
-  return explicitOrderClose.test(input) ? 'explicit' : null;
+  if (explicitOrderClose.test(input)) return 'explicit';
+  if (/^(?:si|adelante|dale|va|de acuerdo)(?:,? por favor)?$/.test(input) ||
+    briefOrderClose.test(input)) return 'brief';
+  return null;
 }
 
 function cartQuery(text: string): 'count' | 'detail' | 'clarify' | null {

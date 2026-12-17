@@ -65,6 +65,31 @@ function selectionDependencies() {
 }
 
 describe('WhatsAppConversationService', () => {
+  it.each([
+    ['Finaliza', false], ['Concluye', false], ['Quiero finalizar', false], ['Quiero concluir', false],
+    ['¡Finalízalo, por favor!', false], ['Concluyamos', false], ['Sí, termina el pedido', false],
+    ['De acuerdo', false], ['Quiero concluir mi pedido', true],
+    ['No quiero finalizar', null], ['¿Cómo finalizo?', null], ['Sí, si baja el precio', null],
+  ])('routes %s to order confirmation only as appropriate', async (body, explicit) => {
+    const { conversation, messages, images } = dependencies();
+    const selections = selectionDependencies();
+    const orders = { confirm: vi.fn(), addToPending: vi.fn(), getPending: vi.fn() };
+    const articles = { findById: vi.fn() };
+    const service = new WhatsAppConversationService(conversation, messages, images, selections, { orders, articles });
+    conversation.generateReply.mockResolvedValue('Otra consulta');
+
+    await service.handleMessage({ ...incomingMessage, text: { body } });
+
+    if (explicit === null) {
+      expect(selections.beginOrderClose).not.toHaveBeenCalled();
+    } else {
+      expect(selections.beginOrderClose).toHaveBeenCalledExactlyOnceWith(
+        incomingMessage.from_user_id, incomingMessage.id, explicit,
+      );
+    }
+    expect(orders.confirm).not.toHaveBeenCalled();
+  });
+
   it('uses the sent catalog order for selections and keeps an expired or ambiguous selection read-only', async () => {
     const model = fakeModel()
       .respond(new AIMessage({

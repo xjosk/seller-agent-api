@@ -62,11 +62,11 @@ describe.skipIf(!databaseUrl)('WhatsApp order close with PostgreSQL', () => {
       await send('Mi pedido');
       expect(messages.sendTextReply.mock.lastCall?.[1]).toMatch(/¿Quieres finalizar tu pedido\?$/);
       await send('¿Cuántos artículos tengo?');
-      await send('Sí');
+      await send('Quiero concluir');
       expect(await orders.getPending(sender)).toMatchObject({ id: order.id });
       await send('Mi pedido');
       messages.sendTextReply.mockClear();
-      const confirmation = event('¡Sí!');
+      const confirmation = event('¡Finaliza!');
       await expect(service.handleMessage(confirmation)).rejects.toThrow('Interrupted');
       expect(messages.sendTextReply).not.toHaveBeenCalled();
       expect(await orders.getById(sender, order.id)).toMatchObject({
