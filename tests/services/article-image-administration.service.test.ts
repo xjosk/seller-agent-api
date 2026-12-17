@@ -8,7 +8,7 @@ const article: Article = {
   id: '42', type: 'cell_phone', brand: 'Apple', productLine: null, generation: null,
   model: 'iPhone', variant: null, description: null, priceMxn: '100.00', status: 'available',
   images: [], createdAt: '2026-12-16T00:00:00.000Z', updatedAt: '2026-12-16T00:00:00.000Z',
-  storageGb: null, ramGb: null, carrier: null, isFactoryUnlocked: false, simType: null,
+  storageGb: null, ramGb: null, carrier: null, simType: null,
   batteryPercentage: null, screenSizeInches: null,
 };
 

@@ -65,7 +65,6 @@ describe('ArticleRepository contracts', () => {
       storage_gb: 256,
       ram_gb: 12,
       carrier: 'unlocked',
-      is_factory_unlocked: false,
       sim_type: 'both',
       battery_percentage: 98,
       screen_size_inches: '6.3',
@@ -88,7 +87,6 @@ describe('ArticleRepository contracts', () => {
       ...common,
       type: 'smart_glasses',
       connectivity: 'both',
-      has_integrated_camera: false,
       camera_resolution: null,
       battery_mah: 300,
       battery_life_hours: '4.5',
@@ -122,6 +120,15 @@ describePostgres('article inheritance migration (requires TEST_DATABASE_URL)', (
       'id', 'type', 'brand', 'product_line', 'generation', 'model', 'variant', 'description',
       'price_mxn', 'status', 'images', 'created_at', 'updated_at',
     ]);
+
+    const removedColumns = await pool.query(`
+      SELECT column_name FROM information_schema.columns
+      WHERE (table_name, column_name) IN (
+        ('cell_phone_articles', 'is_factory_unlocked'),
+        ('smart_glasses_articles', 'has_integrated_camera')
+      )
+    `);
+    expect(removedColumns.rows).toEqual([]);
   });
 
   it('rejects direct parent inserts and accepts only the cell phone type in its child', async () => {
@@ -129,13 +136,13 @@ describePostgres('article inheritance migration (requires TEST_DATABASE_URL)', (
       INSERT INTO articles (type, brand, model, price_mxn) VALUES ('cell_phone', 'Apple', 'iPhone', 100)
     `)).rejects.toMatchObject({ code: '45000' });
 
-    const inserted = await pool.query<{ id: string; is_factory_unlocked: boolean }>(`
+    const inserted = await pool.query<{ id: string; carrier: string | null }>(`
       INSERT INTO cell_phone_articles (type, brand, model, price_mxn)
       VALUES ('cell_phone', 'Apple', 'iPhone 17 Pro', 25999)
-      RETURNING id::text, is_factory_unlocked
+      RETURNING id::text, carrier
     `);
     expect(inserted.rows[0]?.id).toMatch(/^\d+$/);
-    expect(inserted.rows[0]?.is_factory_unlocked).toBe(false);
+    expect(inserted.rows[0]?.carrier).toBeNull();
 
     await expect(pool.query(`
       INSERT INTO cell_phone_articles (type, brand, model, price_mxn)
@@ -258,15 +265,15 @@ describePostgres('article inheritance migration (requires TEST_DATABASE_URL)', (
   it('enforces smart glasses defaults, constraints, indexes and triggers', async () => {
     const inserted = await pool.query<{
       id: string;
-      has_integrated_camera: boolean;
+      camera_resolution: string | null;
       has_audio: boolean;
     }>(`
       INSERT INTO smart_glasses_articles (type, brand, model, price_mxn, connectivity)
       VALUES ('smart_glasses', 'Ray-Ban', 'Ray-Ban Meta Wayfarer', 8999, 'both')
-      RETURNING id::text, has_integrated_camera, has_audio
+      RETURNING id::text, camera_resolution, has_audio
     `);
     const id = inserted.rows[0]?.id;
-    expect(inserted.rows[0]).toMatchObject({ has_integrated_camera: false, has_audio: true });
+    expect(inserted.rows[0]).toMatchObject({ camera_resolution: null, has_audio: true });
 
     await expect(pool.query(`
       INSERT INTO smart_glasses_articles (type, brand, model, price_mxn)
@@ -378,7 +385,6 @@ describePostgres('PostgresArticleRepository cell phones (requires TEST_DATABASE_
       storageGb: 256,
       ramGb: 12,
       carrier: 'unlocked',
-      isFactoryUnlocked: false,
       simType: 'both',
       batteryPercentage: 98,
       screenSizeInches: 6.3,
@@ -432,7 +438,7 @@ describePostgres('PostgresArticleRepository cell phones (requires TEST_DATABASE_
       screenSizeInches: 13.6, batteryPercentage: 100,
     });
     expect(smartGlasses).toMatchObject({
-      type: 'smart_glasses', status: 'available', hasIntegratedCamera: false,
+      type: 'smart_glasses', status: 'available', cameraResolution: '12MP',
       hasAudio: true, batteryLifeHours: 4.5, connectivity: 'both',
     });
     await expect(repository.findById(computer.id)).resolves.toEqual(computer);
@@ -590,8 +596,8 @@ describePostgres('PostgresArticleRepository mutations (requires TEST_DATABASE_UR
     assert(glasses.type === 'smart_glasses');
     await expect(repository.update({ ...computer, processor: 'M4', batteryPercentage: 88 }))
       .resolves.toMatchObject({ processor: 'M4', batteryPercentage: 88 });
-    await expect(repository.update({ ...glasses, hasIntegratedCamera: true, hasAudio: false, batteryLifeHours: 5 }))
-      .resolves.toMatchObject({ hasIntegratedCamera: true, hasAudio: false, batteryLifeHours: 5 });
+    await expect(repository.update({ ...glasses, cameraResolution: 'unknown', hasAudio: false, batteryLifeHours: 5 }))
+      .resolves.toMatchObject({ cameraResolution: 'unknown', hasAudio: false, batteryLifeHours: 5 });
   });
 
   it('returns null when updating an article that does not exist', async () => {

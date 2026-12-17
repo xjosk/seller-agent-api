@@ -63,7 +63,6 @@ CREATE TABLE cell_phone_articles (
   storage_gb SMALLINT,
   ram_gb SMALLINT,
   carrier mobile_carrier,
-  is_factory_unlocked BOOLEAN NOT NULL DEFAULT FALSE,
   sim_type sim_type,
   battery_percentage SMALLINT CHECK (battery_percentage BETWEEN 0 AND 100),
   screen_size_inches NUMERIC(3,1),
@@ -128,7 +127,6 @@ CREATE TABLE article_image_deletions (
 
 CREATE TABLE smart_glasses_articles (
   connectivity connectivity_type,
-  has_integrated_camera BOOLEAN NOT NULL DEFAULT FALSE,
   camera_resolution VARCHAR(20),
   battery_mah SMALLINT,
   battery_life_hours NUMERIC(3,1),

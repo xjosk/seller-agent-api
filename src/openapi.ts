@@ -110,7 +110,6 @@ const createArticleExamples = {
       priceMxn: '25999.00',
       storageGb: 256,
       carrier: 'unlocked',
-      isFactoryUnlocked: true,
       batteryPercentage: 98,
     },
   },
@@ -135,7 +134,6 @@ const createArticleExamples = {
       model: 'Ray-Ban Meta Wayfarer',
       priceMxn: '8999.00',
       connectivity: 'both',
-      hasIntegratedCamera: true,
       cameraResolution: '12MP',
       hasAudio: true,
     },
@@ -166,7 +164,7 @@ const articlePaths = {
       ...articles, summary: 'Crear un artículo',
       requestBody: body(
         schema(createArticleSchema, 'input'),
-        'El campo type determina los atributos admitidos.',
+        'El campo type determina los atributos admitidos. En celulares, carrier: "unlocked" significa liberado, null indica que se desconocen el operador y el bloqueo, y los demás valores identifican al operador. En lentes, cameraResolution omitido o null significa sin cámara, "unknown" significa cámara de resolución desconocida y un valor como "12MP" indica la resolución conocida.',
         createArticleExamples,
       ),
       responses: { 201: articleResponse, ...articleErrors, 413: payloadTooLarge },
@@ -182,7 +180,7 @@ const articlePaths = {
       ...articles, summary: 'Actualizar un artículo',
       requestBody: body(
         { ...schema(updateArticleSchema, 'input'), minProperties: 2 },
-        'Incluye el type actual y al menos un campo mutable.',
+        'Incluye el type actual y al menos un campo mutable. En lentes, omitir cameraResolution conserva su valor; enviar null indica que el artículo no tiene cámara.',
       ),
       responses: {
         200: articleResponse, ...articleErrors, 404: missingResource, 409: articleConflict, 413: payloadTooLarge,

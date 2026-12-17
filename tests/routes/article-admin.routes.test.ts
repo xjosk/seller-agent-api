@@ -38,7 +38,6 @@ const article: Article = {
   storageGb: 256,
   ramGb: 12,
   carrier: 'unlocked',
-  isFactoryUnlocked: true,
   simType: 'both',
   batteryPercentage: 98,
   screenSizeInches: 6.3,
@@ -115,7 +114,7 @@ describe('article administration creation', () => {
   const creations = [
     {
       type: 'cell_phone', brand: 'Apple', model: 'iPhone 17 Pro', priceMxn: '25999.00',
-      storageGb: 256, isFactoryUnlocked: true,
+      storageGb: 256,
     },
     {
       type: 'computer', brand: 'Apple', model: 'MacBook Air 13 M4', priceMxn: '28999.00',
@@ -123,7 +122,7 @@ describe('article administration creation', () => {
     },
     {
       type: 'smart_glasses', brand: 'Ray-Ban', model: 'Ray-Ban Meta Wayfarer', priceMxn: '8999.00',
-      connectivity: 'both', hasIntegratedCamera: true,
+      connectivity: 'both', cameraResolution: '12MP',
     },
   ];
 

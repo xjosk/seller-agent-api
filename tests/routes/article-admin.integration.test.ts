@@ -78,11 +78,14 @@ describePostgres('article administration PostgreSQL integration (requires TEST_D
     const cellPhoneResponse = await request(app).post('/api/admin/articles').send({
       type: 'cell_phone', brand, productLine: 'iPhone', generation: '17',
       model: `iPhone ${fixture}`, variant: 'PRO', description: 'Equipo liberado', priceMxn: '25999.00',
-      storageGb: 256, ramGb: 12, carrier: 'unlocked', isFactoryUnlocked: true,
+      storageGb: 256, ramGb: 12, carrier: 'unlocked',
       simType: 'both', batteryPercentage: 98, screenSizeInches: 6.3,
     }).expect(201);
     const cellPhone = remember(cellPhoneResponse.body as Article);
-    expect(cellPhone).toMatchObject({ type: 'cell_phone', status: 'available', priceMxn: '25999.00' });
+    expect(cellPhone).toMatchObject({
+      type: 'cell_phone', status: 'available', priceMxn: '25999.00', carrier: 'unlocked',
+    });
+    expect(cellPhone).not.toHaveProperty('isFactoryUnlocked');
     expect(cellPhone.id).toMatch(/^[1-9]\d*$/);
     expect(cellPhone.createdAt).toEqual(expect.any(String));
     expect(cellPhone.updatedAt).toEqual(expect.any(String));
@@ -97,7 +100,7 @@ describePostgres('article administration PostgreSQL integration (requires TEST_D
     const smartGlasses = remember((await request(app).post('/api/admin/articles').send({
       type: 'smart_glasses', brand, productLine: 'Ray-Ban Meta', generation: '2nd gen',
       model: `Wayfarer ${fixture}`, priceMxn: '8999.00', connectivity: 'both',
-      hasIntegratedCamera: true, cameraResolution: '12MP', batteryMah: 300,
+      cameraResolution: '12MP', batteryMah: 300,
       batteryLifeHours: 4, storageGb: 32, hasAudio: true,
     }).expect(201)).body as Article);
 
@@ -162,6 +165,39 @@ describePostgres('article administration PostgreSQL integration (requires TEST_D
       expect(typeof event.timestamp).toBe('string');
       expect(event.result).toBe('success');
     }
+  });
+
+  it.each([undefined, null, 'unknown', '12MP'])('persists and partially edits camera resolution %s', async (resolution) => {
+    const created = remember((await request(app).post('/api/admin/articles').send({
+      type: 'smart_glasses', brand, model: `Camera ${fixture}`, priceMxn: '8999.00',
+      cameraResolution: resolution,
+    }).expect(201)).body as Article);
+    const path = `/api/admin/articles/${created.id}`;
+    expect(created).toMatchObject({ cameraResolution: resolution ?? null });
+    expect(created).not.toHaveProperty('hasIntegratedCamera');
+    await request(app).get(path).expect(200, created);
+
+    const unchanged = await request(app).patch(path)
+      .send({ type: 'smart_glasses', hasAudio: false }).expect(200);
+    expect(unchanged.body).toMatchObject({ cameraResolution: resolution ?? null, hasAudio: false });
+
+    const newResolution = resolution === '12MP' ? null : '12MP';
+    const updated = await request(app).patch(path)
+      .send({ type: 'smart_glasses', cameraResolution: newResolution }).expect(200);
+    expect(updated.body).toMatchObject({ cameraResolution: newResolution });
+    await request(app).get(path).expect(200, updated.body);
+  });
+
+  it.each([
+    ['cell_phone', 'isFactoryUnlocked'],
+    ['smart_glasses', 'hasIntegratedCamera'],
+  ])('rejects the removed %s field %s on create and update', async (type, field) => {
+    const input = { type, brand, model: `Strict ${fixture}`, priceMxn: '100.00' };
+    await request(app).post('/api/admin/articles').send({ ...input, [field]: false })
+      .expect(400, { error: 'Invalid article payload' });
+    const created = remember((await request(app).post('/api/admin/articles').send(input).expect(201)).body as Article);
+    await request(app).patch(`/api/admin/articles/${created.id}`)
+      .send({ type, status: 'reserved', [field]: false }).expect(400, { error: 'Invalid article payload' });
   });
 
   it('enforces authentication and the admin role before touching PostgreSQL', async () => {

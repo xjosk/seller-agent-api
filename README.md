@@ -102,6 +102,9 @@ Todas las rutas `/api/admin/articles` exigen la misma sesión Better Auth y rol 
 
 El listado admite `page` (desde 1, default 1), `pageSize` (1–100, default 20), `type`, `status`, `brand` y `model`. Tipo y estado son coincidencias exactas; marca y modelo son parciales y no distinguen mayúsculas. Los parámetros desconocidos, repetidos o inválidos reciben `400`. Una página fuera de rango conserva `total` y devuelve `articles: []`.
 
+- **Celulares:** `carrier: "unlocked"` indica un equipo liberado; `null` indica que se desconocen el operador y el estado de bloqueo. Los demás valores identifican al operador.
+- **Lentes inteligentes:** `cameraResolution: null` significa sin cámara, `"unknown"` significa que hay cámara con resolución desconocida y un valor como `"12MP"` indica una resolución conocida. Omitir `cameraResolution` en el alta equivale a `null`; en `PATCH`, omitirlo conserva el valor actual y enviar `null` indica que no hay cámara.
+
 Ejemplos con el token de sesión obtenido al iniciar sesión:
 
 ```bash
@@ -114,7 +117,7 @@ curl -X POST http://localhost:3000/api/admin/articles \
     "generation":"17", "model":"iPhone 17 Pro", "variant":"PRO",
     "description":"Equipo liberado", "priceMxn":"25999.00",
     "storageGb":256, "ramGb":12, "carrier":"unlocked",
-    "isFactoryUnlocked":true, "simType":"both",
+    "simType":"both",
     "batteryPercentage":98, "screenSizeInches":6.3
   }'
 
@@ -138,7 +141,7 @@ curl -X POST http://localhost:3000/api/admin/articles \
   -d '{
     "type":"smart_glasses", "brand":"Ray-Ban", "productLine":"Ray-Ban Meta",
     "generation":"2nd gen", "model":"Ray-Ban Meta Wayfarer", "priceMxn":"8999.00",
-    "connectivity":"both", "hasIntegratedCamera":true, "cameraResolution":"12MP",
+    "connectivity":"both", "cameraResolution":"12MP",
     "batteryMah":300, "batteryLifeHours":4, "storageGb":32, "hasAudio":true
   }'
 

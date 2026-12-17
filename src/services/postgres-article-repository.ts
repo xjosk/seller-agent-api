@@ -39,7 +39,6 @@ interface CellPhoneArticleRow extends BaseArticleRow {
   readonly storage_gb: number | null;
   readonly ram_gb: number | null;
   readonly carrier: 'unlocked' | 'at&t' | 'telcel' | 'movistar' | 'other' | null;
-  readonly is_factory_unlocked: boolean;
   readonly sim_type: 'esim' | 'sim_tray' | 'both' | null;
   readonly battery_percentage: number | null;
   readonly screen_size_inches: string | null;
@@ -62,7 +61,6 @@ interface ComputerArticleRow extends BaseArticleRow {
 interface SmartGlassesArticleRow extends BaseArticleRow {
   readonly type: 'smart_glasses';
   readonly connectivity: 'bluetooth' | 'wifi' | 'both' | null;
-  readonly has_integrated_camera: boolean;
   readonly camera_resolution: string | null;
   readonly battery_mah: number | null;
   readonly battery_life_hours: string | null;
@@ -103,7 +101,6 @@ export function mapArticleRow(row: ArticleRow): Article {
         storageGb: row.storage_gb,
         ramGb: row.ram_gb,
         carrier: row.carrier,
-        isFactoryUnlocked: row.is_factory_unlocked,
         simType: row.sim_type,
         batteryPercentage: row.battery_percentage,
         screenSizeInches: mapNumber(row.screen_size_inches),
@@ -128,7 +125,6 @@ export function mapArticleRow(row: ArticleRow): Article {
         ...common,
         type: row.type,
         connectivity: row.connectivity,
-        hasIntegratedCamera: row.has_integrated_camera,
         cameraResolution: row.camera_resolution,
         batteryMah: row.battery_mah,
         batteryLifeHours: mapNumber(row.battery_life_hours),
@@ -142,20 +138,20 @@ const filteredArticlesCte = `
   WITH all_articles AS (
     SELECT id, type, brand, product_line, generation, model, variant, description,
       price_mxn, status, images, created_at, updated_at,
-      storage_gb, ram_gb, carrier, is_factory_unlocked, sim_type, battery_percentage, screen_size_inches,
+      storage_gb, ram_gb, carrier, sim_type, battery_percentage, screen_size_inches,
       NULL::storage_type AS storage_type, NULL::VARCHAR AS processor, NULL::VARCHAR AS gpu,
       NULL::VARCHAR AS operating_system, NULL::SMALLINT AS model_year, NULL::SMALLINT AS battery_cycles,
-      NULL::connectivity_type AS connectivity, NULL::BOOLEAN AS has_integrated_camera,
+      NULL::connectivity_type AS connectivity,
       NULL::VARCHAR AS camera_resolution, NULL::SMALLINT AS battery_mah,
       NULL::NUMERIC AS battery_life_hours, NULL::BOOLEAN AS has_audio
     FROM cell_phone_articles
     UNION ALL
     SELECT id, type, brand, product_line, generation, model, variant, description,
       price_mxn, status, images, created_at, updated_at,
-      storage_gb, ram_gb, NULL::mobile_carrier AS carrier, NULL::BOOLEAN AS is_factory_unlocked,
+      storage_gb, ram_gb, NULL::mobile_carrier AS carrier,
       NULL::sim_type AS sim_type, battery_percentage, screen_size_inches,
       storage_type, processor, gpu, operating_system, model_year, battery_cycles,
-      NULL::connectivity_type AS connectivity, NULL::BOOLEAN AS has_integrated_camera,
+      NULL::connectivity_type AS connectivity,
       NULL::VARCHAR AS camera_resolution, NULL::SMALLINT AS battery_mah,
       NULL::NUMERIC AS battery_life_hours, NULL::BOOLEAN AS has_audio
     FROM computer_articles
@@ -163,11 +159,11 @@ const filteredArticlesCte = `
     SELECT id, type, brand, product_line, generation, model, variant, description,
       price_mxn, status, images, created_at, updated_at,
       storage_gb, NULL::SMALLINT AS ram_gb, NULL::mobile_carrier AS carrier,
-      NULL::BOOLEAN AS is_factory_unlocked, NULL::sim_type AS sim_type,
+      NULL::sim_type AS sim_type,
       NULL::SMALLINT AS battery_percentage, NULL::NUMERIC AS screen_size_inches,
       NULL::storage_type AS storage_type, NULL::VARCHAR AS processor, NULL::VARCHAR AS gpu,
       NULL::VARCHAR AS operating_system, NULL::SMALLINT AS model_year, NULL::SMALLINT AS battery_cycles,
-      connectivity, has_integrated_camera, camera_resolution, battery_mah, battery_life_hours, has_audio
+      connectivity, camera_resolution, battery_mah, battery_life_hours, has_audio
     FROM smart_glasses_articles
   ), filtered_articles AS (
     SELECT * FROM all_articles
@@ -228,14 +224,14 @@ export class PostgresArticleRepository implements ArticleRepository {
         const rows = await queryRows<CellPhoneArticleRow>(this.pool, `
           INSERT INTO cell_phone_articles (
             type, brand, product_line, generation, model, variant, description, price_mxn, status,
-            storage_gb, ram_gb, carrier, is_factory_unlocked, sim_type, battery_percentage, screen_size_inches
-          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+            storage_gb, ram_gb, carrier, sim_type, battery_percentage, screen_size_inches
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
           RETURNING *
         `, [
           article.type, article.brand, article.productLine ?? null, article.generation ?? null,
           article.model, article.variant ?? null, article.description ?? null, article.priceMxn,
           article.status, article.storageGb ?? null, article.ramGb ?? null, article.carrier ?? null,
-          article.isFactoryUnlocked, article.simType ?? null, article.batteryPercentage ?? null,
+          article.simType ?? null, article.batteryPercentage ?? null,
           article.screenSizeInches ?? null,
         ]);
         const row = rows[0];
@@ -266,14 +262,14 @@ export class PostgresArticleRepository implements ArticleRepository {
         const rows = await queryRows<SmartGlassesArticleRow>(this.pool, `
           INSERT INTO smart_glasses_articles (
             type, brand, product_line, generation, model, variant, description, price_mxn, status,
-            connectivity, has_integrated_camera, camera_resolution, battery_mah,
+            connectivity, camera_resolution, battery_mah,
             battery_life_hours, storage_gb, has_audio
-          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
           RETURNING *
         `, [
           article.type, article.brand, article.productLine ?? null, article.generation ?? null,
           article.model, article.variant ?? null, article.description ?? null, article.priceMxn,
-          article.status, article.connectivity ?? null, article.hasIntegratedCamera,
+          article.status, article.connectivity ?? null,
           article.cameraResolution ?? null, article.batteryMah ?? null, article.batteryLifeHours ?? null,
           article.storageGb ?? null, article.hasAudio,
         ]);
@@ -338,13 +334,12 @@ export class PostgresArticleRepository implements ArticleRepository {
           UPDATE cell_phone_articles SET
             brand = $2, product_line = $3, generation = $4, model = $5, variant = $6,
             description = $7, price_mxn = $8, status = $9, storage_gb = $10, ram_gb = $11,
-            carrier = $12, is_factory_unlocked = $13, sim_type = $14,
-            battery_percentage = $15, screen_size_inches = $16
+            carrier = $12, sim_type = $13, battery_percentage = $14, screen_size_inches = $15
           WHERE id = $1 RETURNING *
         `, [
           article.id, article.brand, article.productLine, article.generation, article.model,
           article.variant, article.description, article.priceMxn, article.status, article.storageGb,
-          article.ramGb, article.carrier, article.isFactoryUnlocked, article.simType,
+          article.ramGb, article.carrier, article.simType,
           article.batteryPercentage, article.screenSizeInches,
         ]);
         const row = rows[0];
@@ -372,13 +367,13 @@ export class PostgresArticleRepository implements ArticleRepository {
           UPDATE smart_glasses_articles SET
             brand = $2, product_line = $3, generation = $4, model = $5, variant = $6,
             description = $7, price_mxn = $8, status = $9, connectivity = $10,
-            has_integrated_camera = $11, camera_resolution = $12, battery_mah = $13,
-            battery_life_hours = $14, storage_gb = $15, has_audio = $16
+            camera_resolution = $11, battery_mah = $12, battery_life_hours = $13,
+            storage_gb = $14, has_audio = $15
           WHERE id = $1 RETURNING *
         `, [
           article.id, article.brand, article.productLine, article.generation, article.model,
           article.variant, article.description, article.priceMxn, article.status, article.connectivity,
-          article.hasIntegratedCamera, article.cameraResolution, article.batteryMah,
+          article.cameraResolution, article.batteryMah,
           article.batteryLifeHours, article.storageGb, article.hasAudio,
         ]);
         const row = rows[0];

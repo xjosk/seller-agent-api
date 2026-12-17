@@ -67,7 +67,6 @@ export const cellPhoneArticleSchema = baseArticleSchema.extend({
   storageGb: smallIntegerSchema.nullable(),
   ramGb: smallIntegerSchema.nullable(),
   carrier: mobileCarrierSchema.nullable(),
-  isFactoryUnlocked: z.boolean(),
   simType: simTypeSchema.nullable(),
   batteryPercentage: batteryPercentageSchema.nullable(),
   screenSizeInches: screenSizeInchesSchema.nullable(),
@@ -87,7 +86,6 @@ export const createCellPhoneArticleSchema = baseCreateArticleSchema.extend({
   storageGb: smallIntegerSchema.nullish(),
   ramGb: smallIntegerSchema.nullish(),
   carrier: mobileCarrierSchema.nullish(),
-  isFactoryUnlocked: z.boolean().default(false),
   simType: simTypeSchema.nullish(),
   batteryPercentage: batteryPercentageSchema.nullish(),
   screenSizeInches: screenSizeInchesSchema.nullish(),
@@ -137,7 +135,6 @@ export const createComputerArticleSchema = baseCreateArticleSchema.extend({
 export const smartGlassesArticleSchema = baseArticleSchema.extend({
   type: z.literal('smart_glasses'),
   connectivity: connectivityTypeSchema.nullable(),
-  hasIntegratedCamera: z.boolean(),
   cameraResolution: z.string().min(1).max(20).nullable(),
   batteryMah: smallIntegerSchema.nullable(),
   batteryLifeHours: batteryLifeHoursSchema.nullable(),
@@ -157,7 +154,6 @@ export const updateSmartGlassesArticleSchema = smartGlassesArticleSchema.omit({
 export const createSmartGlassesArticleSchema = baseCreateArticleSchema.extend({
   type: z.literal('smart_glasses'),
   connectivity: connectivityTypeSchema.nullish(),
-  hasIntegratedCamera: z.boolean().default(false),
   cameraResolution: z.string().min(1).max(20).nullish(),
   batteryMah: smallIntegerSchema.nullish(),
   batteryLifeHours: batteryLifeHoursSchema.nullish(),

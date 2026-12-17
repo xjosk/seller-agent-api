@@ -24,7 +24,6 @@ const article: Article = {
   storageGb: 256,
   ramGb: 12,
   carrier: 'unlocked',
-  isFactoryUnlocked: true,
   simType: 'both',
   batteryPercentage: 98,
   screenSizeInches: 6.3,

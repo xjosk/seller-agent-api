@@ -114,7 +114,7 @@ describe('polymorphic article update contract', () => {
   it.each([
     { type: 'cell_phone', status: 'reserved' },
     { type: 'computer', processor: 'Apple M4' },
-    { type: 'smart_glasses', hasIntegratedCamera: true },
+    { type: 'smart_glasses', cameraResolution: 'unknown' },
   ])('selects the update schema for $type', (patch) => {
     expect(updateArticleSchema.parse(patch)).toEqual(patch);
   });
@@ -243,7 +243,6 @@ describe('cell phone article contracts', () => {
       storageGb: 256,
       ramGb: 12,
       carrier: 'unlocked',
-      isFactoryUnlocked: true,
       simType: 'both',
       batteryPercentage: 98,
       screenSizeInches: '6.3',
@@ -254,7 +253,6 @@ describe('cell phone article contracts', () => {
       storageGb: 256,
       ramGb: 12,
       carrier: 'unlocked',
-      isFactoryUnlocked: true,
       simType: 'both',
       batteryPercentage: 98,
       screenSizeInches: 6.3,
@@ -267,7 +265,6 @@ describe('cell phone article contracts', () => {
       storageGb: null,
       ramGb: null,
       carrier: null,
-      isFactoryUnlocked: false,
       simType: null,
       batteryPercentage: null,
       screenSizeInches: null,
@@ -277,7 +274,6 @@ describe('cell phone article contracts', () => {
       storageGb: null,
       ramGb: null,
       carrier: null,
-      isFactoryUnlocked: false,
       simType: null,
       batteryPercentage: null,
       screenSizeInches: null,
@@ -292,7 +288,6 @@ describe('cell phone article contracts', () => {
     });
 
     expect(result.status).toBe('available');
-    expect(result.isFactoryUnlocked).toBe(false);
     expect(result.carrier).toBeNull();
     expect(result.batteryPercentage).toBeNull();
     expect(result.storageGb).toBeUndefined();
@@ -409,7 +404,6 @@ describe('computer article contracts', () => {
 describe('smart glasses article contracts', () => {
   const smartGlassesFields = {
     connectivity: 'both',
-    hasIntegratedCamera: true,
     cameraResolution: '12MP',
     batteryMah: 300,
     batteryLifeHours: 4,
@@ -429,14 +423,14 @@ describe('smart glasses article contracts', () => {
     expect(result).toMatchObject({ ...smartGlassesFields, type: 'smart_glasses' });
   });
 
-  it('applies camera, audio and status defaults', () => {
+  it('permits omitted camera resolution and applies audio and status defaults', () => {
     const result = createSmartGlassesArticleSchema.parse({
       ...createArticle,
       type: 'smart_glasses',
     });
 
     expect(result.status).toBe('available');
-    expect(result.hasIntegratedCamera).toBe(false);
+    expect(result.cameraResolution).toBeUndefined();
     expect(result.hasAudio).toBe(true);
   });
 
@@ -479,7 +473,6 @@ describe('polymorphic article contracts', () => {
       storageGb: 256,
       ramGb: 12,
       carrier: 'unlocked',
-      isFactoryUnlocked: false,
       simType: 'both',
       batteryPercentage: 98,
       screenSizeInches: 6.3,
@@ -502,7 +495,6 @@ describe('polymorphic article contracts', () => {
       ...persistedArticle,
       type: 'smart_glasses',
       connectivity: 'both',
-      hasIntegratedCamera: false,
       cameraResolution: null,
       batteryMah: 300,
       batteryLifeHours: 4,
@@ -524,11 +516,10 @@ describe('polymorphic article contracts', () => {
     const smartGlasses = createArticleSchema.parse({ ...createArticle, type: 'smart_glasses' });
 
     assert(cellPhone.type === 'cell_phone');
-    expect(cellPhone.isFactoryUnlocked).toBe(false);
+    expect(cellPhone.status).toBe('available');
     assert(computer.type === 'computer');
     expect(computer.status).toBe('available');
     assert(smartGlasses.type === 'smart_glasses');
-    expect(smartGlasses.hasIntegratedCamera).toBe(false);
     expect(smartGlasses.hasAudio).toBe(true);
   });
 
