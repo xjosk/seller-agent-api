@@ -60,7 +60,8 @@ const mobileCarrierSchema = z.enum(['unlocked', 'at&t', 'telcel', 'movistar', 'o
 const simTypeSchema = z.enum(['esim', 'sim_tray', 'both']);
 const smallIntegerSchema = z.number().int();
 const batteryPercentageSchema = smallIntegerSchema.min(0).max(100);
-const screenSizeInchesSchema = z.coerce.number().positive().max(99.9);
+export const articleDecimalMaximum = 99.9;
+const screenSizeInchesSchema = z.coerce.number().positive().max(articleDecimalMaximum);
 
 export const cellPhoneArticleSchema = baseArticleSchema.extend({
   type: z.literal('cell_phone'),
@@ -93,7 +94,7 @@ export const createCellPhoneArticleSchema = baseCreateArticleSchema.extend({
 
 const storageTypeSchema = z.enum(['ssd', 'hdd', 'emmc']);
 const connectivityTypeSchema = z.enum(['bluetooth', 'wifi', 'both']);
-const batteryLifeHoursSchema = z.coerce.number().positive().max(99.9);
+const batteryLifeHoursSchema = z.coerce.number().positive().max(articleDecimalMaximum);
 
 export const computerArticleSchema = baseArticleSchema.extend({
   type: z.literal('computer'),

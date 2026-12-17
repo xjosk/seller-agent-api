@@ -14,6 +14,7 @@ import { createFaqAdminRouter } from './routes/faq-admin.routes.js';
 import { createArticleAdminRouter } from './routes/article-admin.routes.js';
 import type { AdminAuthService } from './services/admin-auth.service.js';
 import type { ArticleAdministrationService } from './services/article-administration.service.js';
+import type { ArticleInferenceService } from './services/article-inference.service.js';
 import type { FaqAdministrationService } from './services/faq-administration.service.js';
 import { WhatsAppWebhookService } from './services/whatsapp-webhook.service.js';
 
@@ -31,6 +32,7 @@ export interface CreateAppOptions {
   readonly articleAdmin?: {
     readonly administration: ArticleAdministrationService;
     readonly authentication: AdminAuthService;
+    readonly inference?: ArticleInferenceService;
   };
 }
 
@@ -80,6 +82,7 @@ export function createApp(options: CreateAppOptions): Express {
       createArticleAdminRouter(
         options.articleAdmin.administration,
         options.articleAdmin.authentication,
+        options.articleAdmin.inference,
       ),
     );
   }
@@ -96,6 +99,7 @@ export function createApp(options: CreateAppOptions): Express {
   const openApi = createOpenApiDocument({
     auth: options.auth !== undefined,
     articles: options.articleAdmin !== undefined,
+    articleInference: options.articleAdmin?.inference !== undefined,
     faqs: options.faqAdmin !== undefined,
   });
   const swaggerOptions = {

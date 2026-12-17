@@ -1,9 +1,11 @@
+import { ChatOpenAI } from '@langchain/openai';
 import { createApp } from './app.js';
 import { createAuth } from './auth.js';
 import { AdminAuthService } from './services/admin-auth.service.js';
 import { ArticleAdministrationService } from './services/article-administration.service.js';
 import { ArticleImageDeletionService } from './services/article-image-deletion.service.js';
 import { SharpArticleImageProcessor } from './services/article-image-processor.js';
+import { ArticleInferenceService } from './services/article-inference.service.js';
 import { S3ArticleImageStorage } from './services/s3-article-image-storage.js';
 import { ConversationService } from './services/conversation.service.js';
 import { DailyArticleCatalogService } from './services/daily-article-catalog.service.js';
@@ -87,13 +89,16 @@ const articleAdministrationService = new ArticleAdministrationService(
     deletions: articleImageDeletions,
   },
 );
+const model = requiredEnvironmentVariable('OPENAI_MODEL');
+const chatModel = new ChatOpenAI({ apiKey, model });
+const articleInferenceService = new ArticleInferenceService(chatModel);
 const conversationService = await ConversationService.create(
   {
     apiKey,
-    model: requiredEnvironmentVariable('OPENAI_MODEL'),
+    model,
     databaseUrl,
   },
-  undefined,
+  chatModel,
   knowledgeBase,
   undefined,
   dailyArticleCatalog,
@@ -121,6 +126,7 @@ const app = createApp({
   articleAdmin: {
     administration: articleAdministrationService,
     authentication: adminAuthService,
+    inference: articleInferenceService,
   },
   onWhatsAppMessage: async (message) => {
     console.info(

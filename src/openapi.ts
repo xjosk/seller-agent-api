@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { articleInferenceInputSchema, articleInferenceSchema } from './models/article-inference.model.js';
 import {
   articleIdSchema,
   articleListQuerySchema,
@@ -100,6 +101,29 @@ const articleErrors = {
   400: error('ID, filtros o datos del artículo inválidos.'),
 };
 const articleConflict = error('ID de artículo ambiguo o intento de cambiar su tipo.');
+const articleInferencePaths = {
+  '/api/admin/articles/infer': {
+    post: {
+      ...articles,
+      summary: 'Inferir datos de un artículo',
+      description: 'Genera un borrador a partir de texto libre sin crear ni modificar artículos.',
+      requestBody: body(
+        schema(articleInferenceInputSchema, 'input'),
+        'Incluye únicamente type y description. La descripción debe contener al menos un carácter que no sea un espacio en blanco.',
+      ),
+      responses: {
+        200: response(
+          'Borrador del tipo solicitado. Conserva type y description; los campos desconocidos o ambiguos son null.',
+          schema(articleInferenceSchema),
+        ),
+        ...adminErrors,
+        400: error('JSON inválido, campos faltantes o adicionales, tipo no admitido o descripción vacía.'),
+        413: payloadTooLarge,
+        502: error('El proveedor de inferencia falló o devolvió datos que no cumplen el esquema.'),
+      },
+    },
+  },
+};
 const createArticleExamples = {
   cell_phone: {
     summary: 'Celular',
@@ -313,6 +337,7 @@ const authPaths = {
 export function createOpenApiDocument(options: {
   readonly auth: boolean;
   readonly articles: boolean;
+  readonly articleInference?: boolean;
   readonly faqs: boolean;
 }) {
   return {
@@ -355,6 +380,7 @@ export function createOpenApiDocument(options: {
       },
       ...(options.auth && authPaths),
       ...(options.articles && articlePaths),
+      ...(options.articles && options.articleInference && articleInferencePaths),
       ...(options.faqs && faqPaths),
     },
     components: {

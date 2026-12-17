@@ -2,6 +2,7 @@ import express, { Router } from 'express';
 import multer from 'multer';
 import { z } from 'zod';
 import type { NextFunction, Request, RequestHandler, Response } from 'express';
+import { articleInferenceInputSchema } from '../models/article-inference.model.js';
 import {
   articleIdSchema,
   articleListQuerySchema,
@@ -23,10 +24,12 @@ import {
 import { articleImageUpload } from './article-image-upload.js';
 import { InvalidArticleImageError } from '../services/article-image-processor.js';
 import { ArticleImageStorageUnavailableError } from '../services/article-image-storage.js';
+import { ArticleInferenceError, type ArticleInferenceService } from '../services/article-inference.service.js';
 
 export function createArticleAdminRouter(
   administration: ArticleAdministrationService,
   authentication: AdminAuthService,
+  inference?: ArticleInferenceService,
 ): Router {
   const router = Router();
 
@@ -52,6 +55,18 @@ export function createArticleAdminRouter(
 
   router.use(authorize);
   router.use(express.json({ limit: '64kb', strict: true }));
+
+  if (inference) {
+    router.post('/infer', async (request, response) => {
+      const input = articleInferenceInputSchema.safeParse(request.body as unknown);
+      if (!input.success) {
+        response.status(400).json({ error: 'Invalid article inference payload' });
+        return;
+      }
+      const draft = await inference.infer(input.data);
+      response.status(200).json(draft);
+    });
+  }
 
   router.get('/', (request, response, next) => {
     const query = articleListQuerySchema.safeParse(request.query);
@@ -215,6 +230,10 @@ export function createArticleAdminRouter(
     }
     if (error instanceof ArticleImageStorageUnavailableError) {
       response.status(503).json({ error: 'Image storage is temporarily unavailable' });
+      return;
+    }
+    if (error instanceof ArticleInferenceError) {
+      response.status(502).json({ error: 'Article inference failed' });
       return;
     }
     if (error instanceof ArticleImageLimitError) {
