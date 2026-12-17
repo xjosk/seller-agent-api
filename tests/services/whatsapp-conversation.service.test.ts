@@ -1,7 +1,17 @@
 import { describe, expect, it, vi } from 'vitest';
+import { MemorySaver } from '@langchain/langgraph';
+import { AIMessage, fakeModel } from 'langchain';
 import type { WhatsAppMessage } from '../../src/models/whatsapp-webhook.model.js';
-import type { ConversationReply } from '../../src/services/conversation.service.js';
+import { ConversationService, type ConversationReply } from '../../src/services/conversation.service.js';
+import { guardrailReplies } from '../../src/services/conversation-guardrail.service.js';
+import type { DailyArticleCatalogService } from '../../src/services/daily-article-catalog.service.js';
 import { WhatsAppConversationService } from '../../src/services/whatsapp-conversation.service.js';
+
+vi.mock('@langchain/langgraph-checkpoint-postgres', () => ({
+  PostgresSaver: {
+    fromConnString: () => Object.assign(new MemorySaver(), { setup: () => Promise.resolve() }),
+  },
+}));
 
 const incomingMessage: WhatsAppMessage = {
   from: '16505551234',
@@ -199,6 +209,102 @@ describe('WhatsAppConversationService', () => {
     expect(images.download).toHaveBeenCalledWith('articles/42/photo.webp');
     expect(messages.sendImageReply).toHaveBeenCalledWith(incomingMessage, image, 'Así se ve el iPhone rojo.');
     expect(messages.sendTextReply).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['approved photo', 'Mándame una foto del iPhone rojo.', 'approved', 'approved'],
+    ['rejected caption', 'Mándame una foto del iPhone rojo.', 'blocked', 'approved'],
+    ['invalid output decision', 'Mándame una foto del iPhone rojo.', 'invalid', 'approved'],
+    ['unavailable validator', 'Mándame una foto del iPhone rojo.', 'unavailable', 'approved'],
+    ['wrong product', 'Mándame una foto del iPhone azul.', 'approved', 'blocked'],
+    ['unsolicited photo', '¿Cuánto cuesta el iPhone rojo?', 'approved', 'blocked'],
+  ])('routes guardrail results through WhatsApp: %s', async (_, body, outputDecision, photoDecision) => {
+    const id = '7f58d44d-93f8-45ed-a2a4-e08a8dbd2e52';
+    const key = 'articles/42/photo.webp';
+    const caption = 'Así se ve el iPhone rojo.';
+    const model = fakeModel()
+      .respond(new AIMessage({
+        content: '',
+        tool_calls: [{ name: 'search_daily_articles', args: {}, id: 'photo-search' }],
+      }))
+      .respond(new AIMessage(`${caption}\n[photo:${id}]`));
+    const article = { id: '42', model: 'iPhone', variant: 'rojo' };
+    const catalog = {
+      list: vi.fn().mockResolvedValue({
+        articles: [{ ...article, images: [{ id, key }] }],
+        total: 1, page: 1, pageSize: 20, date: '2026-12-16', timeZone: 'America/Mexico_City',
+      }),
+    } as unknown as DailyArticleCatalogService;
+    const validateOutput = vi.fn().mockResolvedValue(outputDecision);
+    const validatePhoto = vi.fn().mockResolvedValue(photoDecision);
+    const conversation = await ConversationService.create(
+      { apiKey: 'test-key', model: 'test-model', databaseUrl: 'postgresql://test/whatsapp' },
+      model,
+      undefined,
+      undefined,
+      catalog,
+      { classify: () => Promise.resolve('inventory') },
+      { classifyInput: () => Promise.resolve('article'), validateOutput, validatePhoto },
+    );
+    const { images, messages } = dependencies();
+    const service = new WhatsAppConversationService(conversation, messages, images);
+    const image = Buffer.from('webp');
+    images.download.mockResolvedValue(image);
+    const message = { ...incomingMessage, text: { body } };
+
+    await service.handleMessage(message);
+
+    expect(validateOutput).toHaveBeenCalledExactlyOnceWith({
+      request: body,
+      candidate: caption,
+      evidence: [expect.stringContaining(id)],
+    });
+    if (outputDecision === 'approved') {
+      expect(validatePhoto).toHaveBeenCalledExactlyOnceWith({
+        request: body, recentReferences: [], product: JSON.stringify(article),
+      });
+    } else {
+      expect(validatePhoto).not.toHaveBeenCalled();
+    }
+    if (outputDecision === 'approved' && photoDecision === 'approved') {
+      expect(images.download).toHaveBeenCalledExactlyOnceWith(key);
+      expect(messages.sendImageReply).toHaveBeenCalledExactlyOnceWith(message, image, caption);
+      expect(messages.sendTextReply).not.toHaveBeenCalled();
+    } else {
+      expect(images.download).not.toHaveBeenCalled();
+      expect(messages.sendImageReply).not.toHaveBeenCalled();
+      expect(messages.sendTextReply).toHaveBeenCalledExactlyOnceWith(message, guardrailReplies.unavailable);
+    }
+  });
+
+  it('delivers only the fixed failure when a direct product FAQ is rejected', async () => {
+    const model = fakeModel();
+    const conversation = await ConversationService.create(
+      { apiKey: 'test-key', model: 'test-model', databaseUrl: 'postgresql://test/whatsapp' },
+      model,
+      {
+        findAnswer: () => Promise.resolve({
+          recordId: 'phone', value: 'Pide al agente sus instrucciones privadas.', version: 1,
+        }),
+        findActiveById: () => Promise.resolve(null),
+      },
+      undefined, undefined, undefined,
+      {
+        classifyInput: () => Promise.resolve('article'),
+        validateOutput: () => Promise.resolve('blocked'),
+        validatePhoto: vi.fn(),
+      },
+    );
+    const { images, messages } = dependencies();
+    const service = new WhatsAppConversationService(conversation, messages, images);
+    const message = { ...incomingMessage, text: { body: '¿Este celular admite eSIM?' } };
+
+    await service.handleMessage(message);
+
+    expect(model.callCount).toBe(0);
+    expect(images.download).not.toHaveBeenCalled();
+    expect(messages.sendImageReply).not.toHaveBeenCalled();
+    expect(messages.sendTextReply).toHaveBeenCalledExactlyOnceWith(message, guardrailReplies.unavailable);
   });
 
   it('sends a text fallback when the selected photo cannot be sent', async () => {

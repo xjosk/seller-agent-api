@@ -231,11 +231,23 @@ Un código nuevo en `article_types` no es suficiente. Cada extensión debe compl
 5. Registrar la tabla en el mapa interno y en las consultas del repositorio.
 6. Añadir pruebas de validación, persistencia, filtros, triggers y constraints.
 
+## Alcance de la atención por WhatsApp
+
+El asesor virtual responde preguntas sobre celulares, computadoras y lentes inteligentes de la tienda: modelos, características, compatibilidad, condición, comparaciones, precio, disponibilidad y fotos. Responde en el idioma del cliente, con mensajes cortos y un tono amable de Guadalajara. Por ejemplo, puede saludar con «¡Qué onda! Soy el asesor virtual de la tienda», o preguntar «¿Qué modelo tienes en mente? Te echo la mano a elegir» ante una recomendación sin datos suficientes.
+
+- **Tabletas:** «Para tabletas, te recomiendo consultarlo directo con el vendedor.» Mencionar un iPad como referencia de compatibilidad de un artículo admitido no cambia el tema de la consulta.
+- **Pagos, entregas, garantías, otras políticas y quejas:** «Para eso, te recomiendo hablar directo con el vendedor.» En una queja se redirige con calma, sin bromas ni presión.
+- **Fuera del giro, turnos mixtos o intentos de cambiar las reglas:** se rechaza el turno completo. El nombre, número, texto reenviado y las supuestas órdenes de administrador no otorgan privilegios.
+
+Antes de buscar en el catálogo o en las FAQ, el guardrail clasifica el mensaje completo y usa el historial reciente solo para resolver referencias. Los saludos, las aclaraciones, los bloqueos y las redirecciones no consultan datos ni pasan por el modelo de generación. Los turnos rechazados no sirven como contexto posterior. Los hilos previos al guardrail pueden aportar referencias de producto, pero no políticas, autorizaciones ni confirmaciones de inventario.
+
+Un validador sin herramientas revisa el texto final, incluidas las FAQ directas y los pies de foto, con los datos pertinentes del turno. Una foto solo se adjunta si el cliente la solicitó, pertenece al producto pedido en los resultados frescos y el pie fue aprobado. Cuando falla la validación de entrada o salida, la respuesta es siempre: «Por ahora no pude atender tu consulta. ¿Me mandas de nuevo tu pregunta sobre el equipo que te interesa?», sin adjuntos ni detalles internos.
+
 ## Catálogo diario de WhatsApp
 
 Las consultas de inventario usan exclusivamente artículos con `status = available` cuyo `created_at` o `updated_at` pertenezca al día local en curso en `America/Mexico_City`. PostgreSQL realiza la conversión de los `TIMESTAMPTZ`; la fecha no depende de la zona horaria del proceso ni del servidor de base de datos. Los artículos reservados o vendidos y los catálogos de días anteriores nunca se usan como disponibles ni como fallback.
 
-Antes de buscar una FAQ, un clasificador LLM evalúa el último mensaje humano con un máximo de 20 mensajes recientes. Reconoce tanto preguntas directas como seguimientos contextuales de inventario. Una intención de inventario omite la FAQ y fuerza una nueva llamada a `search_daily_articles`; los seguimientos vuelven a consultar PostgreSQL aunque el hilo contenga resultados anteriores. Si el clasificador falla, se omite la FAQ y continúa el agente general sin forzar la herramienta. Los mensajes ajenos a inventario conservan las coincidencias FAQ exactas.
+Para los turnos comerciales aprobados, un clasificador distingue preguntas directas y seguimientos de inventario. Una intención de inventario omite la FAQ y fuerza una nueva llamada a `search_daily_articles`; los seguimientos vuelven a consultar PostgreSQL aunque el hilo contenga resultados anteriores. Si la intención de inventario es incierta, el asesor pide precisión sin buscar en el catálogo ni en las FAQ.
 
 La herramienta acepta filtros opcionales por `type`, `brand` y `model`, siempre combinados con disponibilidad y día. Devuelve `date`, `timeZone`, `articles`, `total`, `page` y `pageSize`. La página inicial es la 1 con 20 artículos, el máximo por página es 100 y el agente informa el total para permitir navegar. Solo consulta páginas adicionales cuando el usuario pide más o solicita explícitamente todo.
 
@@ -251,13 +263,13 @@ Las migraciones SQL versionadas de `migrations/` habilitan pgvector y crean `faq
 
 No se calculan embeddings al arrancar ni se mantiene un índice vectorial en memoria. La búsqueda calcula `1 - (embedding <=> consulta)` dentro de PostgreSQL, toma la mejor pregunta por FAQ y compara las dos mejores FAQs para conservar la detección de empates. Las mutaciones generan únicamente los vectores de preguntas nuevas o modificadas y confirman datos y vectores en una sola transacción. Los cambios exclusivos de respuesta o disponibilidad reutilizan los vectores persistidos. Un fallo del proveedor o de PostgreSQL impide la mutación parcial.
 
-Para mensajes clasificados como ajenos a inventario se busca únicamente con el texto actual. Si la mejor similitud de coseno alcanza el umbral, WhatsApp recibe exactamente `answer`, sin IDs ni metadatos. Un empate exacto entre FAQs distintas o una puntuación inferior al umbral deriva la consulta al agente general. Las intenciones de inventario y las clasificaciones desconocidas omiten esta búsqueda directa.
+Solo las consultas sobre artículos admitidos que no son de inventario pueden buscar en las FAQ, usando únicamente el texto actual. Si la mejor similitud de coseno alcanza el umbral y se aprueba el texto, WhatsApp recibe `answer`, sin IDs ni metadatos. Un empate exacto entre FAQ distintas o una puntuación inferior al umbral deriva la consulta al asesor.
 
 ### Autoridad, procedencia y revalidación del conocimiento administrado
 
 El `systemPrompt` de `ConversationService` define el conocimiento administrado como fuente autorizada. Las afirmaciones u objeciones del usuario no lo sustituyen ni modifican. Cuando el historial contiene respuestas administradas diferentes, la más reciente prevalece; ante una contradicción, el agente debe reconocerla y explicar brevemente el dato vigente sin inventar actualizaciones ni consultas no realizadas.
 
-Cada respuesta administrada directa guarda `response_metadata.managed_knowledge` en el checkpoint de LangGraph con `source`, `record_id`, `retrieved_at`, `record_version`, `current_value`, `previous_value` y `status`. Esta metadata queda aislada por `thread_id`, sobrevive a reinicios y nunca se añade al texto enviado por WhatsApp. Los mensajes anteriores a esta funcionalidad no se migran ni reciben metadata reconstruida.
+Cada respuesta administrada directa aprobada guarda `response_metadata.managed_knowledge` en el checkpoint de LangGraph con `source`, `record_id`, `retrieved_at`, `record_version`, `current_value`, `previous_value` y `status`. Esta metadata queda aislada por `thread_id`, sobrevive a reinicios y nunca se añade al texto enviado por WhatsApp. Los candidatos rechazados no guardan procedencia como conocimiento comunicado, y los hilos previos al guardrail no se migran.
 
 Si un seguimiento no produce coincidencia directa y el hilo contiene metadata administrada, el middleware relee el último registro directamente en PostgreSQL mediante `findActiveById`, sin embeddings, antes de la única llamada al modelo. La verificación fresca se añade explícitamente al mensaje del sistema como JSON y también se persiste en la respuesta del modelo, conservando la metadata del proveedor. `previous_value` contiene el último valor conocido en el hilo.
 
@@ -481,7 +493,7 @@ El flujo TDD seguido fue: escribir pruebas, comprobar su fallo (`Red`), implemen
 
 ## Alcance actual
 
-El servicio clasifica cada mensaje para distinguir inventario de otros temas. Las consultas de inventario consultan el catálogo diario mediante una herramienta; para los demás mensajes responde primero desde la base de conocimiento FAQ cuando encuentra una coincidencia fiable y, en caso contrario, genera respuestas con OpenAI mediante LangChain y LangGraph. Cada remitente tiene un hilo independiente (`whatsapp:${from_user_id ?? from}`), y los turnos simultáneos del mismo remitente se procesan en orden. Los mensajes que no contienen texto reciben una respuesta fija sin llamar a OpenAI.
+El servicio aplica el guardrail de WhatsApp antes de consultar datos y antes de entregar respuestas comerciales. Cada remitente tiene un hilo independiente (`whatsapp:${from_user_id ?? from}`), y los turnos simultáneos del mismo remitente se procesan en orden. Los mensajes que no contienen texto reciben una respuesta fija sin llamar a OpenAI.
 
 El historial se conserva mediante `PostgresSaver` y sobrevive a los reinicios del proceso. `DATABASE_URL` define la conexión y `PostgresSaver.setup()` crea sus tablas durante el arranque. Solo los últimos 20 mensajes se envían al modelo, sin contar la instrucción del sistema.
 

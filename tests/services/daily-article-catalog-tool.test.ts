@@ -89,7 +89,11 @@ describe('createDailyArticleCatalogTool', () => {
     expect(JSON.stringify(output)).not.toContain('"key"');
     expect(JSON.stringify(output)).not.toContain('internal.webp');
     expect(JSON.stringify(output)).not.toContain(image.url);
-    expect(message.artifact).toEqual([{ id: image.id, key: image.key }]);
+    expect(message.artifact).toEqual([{
+      id: image.id,
+      key: image.key,
+      product: JSON.stringify({ ...article, images: undefined }),
+    }]);
   });
 
   it('hides repository failures behind an unavailable result', async () => {

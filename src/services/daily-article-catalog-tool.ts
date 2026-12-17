@@ -16,6 +16,7 @@ export const dailyArticleCatalogToolName = 'search_daily_articles';
 export const catalogImageReferencesSchema = z.array(z.object({
   id: z.uuid(),
   key: z.string().min(1),
+  product: z.string().min(1),
 }));
 
 export function createDailyArticleCatalogTool(catalog: DailyArticleCatalogService) {
@@ -41,9 +42,10 @@ export function createDailyArticleCatalogTool(catalog: DailyArticleCatalogServic
           page: result.page,
           pageSize: result.pageSize,
         });
-        return [content, result.articles.flatMap(({ images }) =>
-          images.map(({ id, key }) => ({ id, key })),
-        )];
+        return [content, result.articles.flatMap(({ images, ...article }) => {
+          const product = JSON.stringify(article);
+          return images.map(({ id, key }) => ({ id, key, product }));
+        })];
       } catch {
         return [JSON.stringify({ status: 'unavailable' }), []];
       }
