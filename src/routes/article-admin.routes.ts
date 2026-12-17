@@ -20,6 +20,7 @@ import {
   ArticleIdConflictError,
   ArticleImageLimitError,
   ArticleImageNotFoundError,
+  ArticleReferencedByOrderError,
 } from '../services/article-repository.js';
 import { articleImageUpload } from './article-image-upload.js';
 import { InvalidArticleImageError } from '../services/article-image-processor.js';
@@ -265,6 +266,10 @@ export function createArticleAdminRouter(
     }
     if (error instanceof ArticleIdConflictError) {
       response.status(409).json({ error: 'Article ID conflict' });
+      return;
+    }
+    if (error instanceof ArticleReferencedByOrderError) {
+      response.status(409).json({ error: 'Article is referenced by an order' });
       return;
     }
     response.status(500).json({ error: 'Internal server error' });

@@ -10,6 +10,7 @@ import {
   ArticleIdConflictError,
   ArticleImageLimitError,
   ArticleImageNotFoundError,
+  ArticleReferencedByOrderError,
   type ArticleImageMutation,
   type ArticleListQuery,
   type ArticlePage,
@@ -184,20 +185,30 @@ const articleTables = {
   smart_glasses: 'smart_glasses_articles',
 } as const satisfies Record<ArticleType, string>;
 
-async function findArticleForUpdate(client: PoolClient, id: string): Promise<ArticleRow | null> {
+const orderArticleConstraints = new Set([
+  'orders_cell_phone_article_fk',
+  'orders_computer_article_fk',
+  'orders_smart_glasses_article_fk',
+]);
+
+export async function findLockedArticle(
+  client: PoolClient,
+  id: string,
+  lock: 'UPDATE' | 'SHARE',
+): Promise<ArticleRow | null> {
   const rows: ArticleRow[] = [];
   const cellPhones = await client.query<CellPhoneArticleRow>(
-    'SELECT * FROM cell_phone_articles WHERE id = $1 FOR UPDATE',
+    `SELECT * FROM cell_phone_articles WHERE id = $1 FOR ${lock}`,
     [id],
   );
   rows.push(...cellPhones.rows);
   const computers = await client.query<ComputerArticleRow>(
-    'SELECT * FROM computer_articles WHERE id = $1 FOR UPDATE',
+    `SELECT * FROM computer_articles WHERE id = $1 FOR ${lock}`,
     [id],
   );
   rows.push(...computers.rows);
   const smartGlasses = await client.query<SmartGlassesArticleRow>(
-    'SELECT * FROM smart_glasses_articles WHERE id = $1 FOR UPDATE',
+    `SELECT * FROM smart_glasses_articles WHERE id = $1 FOR ${lock}`,
     [id],
   );
   rows.push(...smartGlasses.rows);
@@ -388,11 +399,21 @@ export class PostgresArticleRepository implements ArticleRepository {
 
   async deleteWithImages(id: string): Promise<readonly string[] | null> {
     return withTransaction(this.pool, async (client) => {
-      const row = await findArticleForUpdate(client, id);
+      const row = await findLockedArticle(client, id, 'UPDATE');
       if (!row) return null;
       const article = mapArticleRow(row);
-      const result = await client.query(`DELETE FROM ${articleTables[article.type]} WHERE id = $1`, [id]);
-      if (result.rowCount !== 1) throw new Error('PostgreSQL did not delete the article');
+      try {
+        const result = await client.query(`DELETE FROM ${articleTables[article.type]} WHERE id = $1`, [id]);
+        if (result.rowCount !== 1) throw new Error('PostgreSQL did not delete the article');
+      } catch (error) {
+        if (typeof error === 'object' && error !== null && 'code' in error &&
+          (error.code === '23001' || error.code === '23503') &&
+          'constraint' in error && typeof error.constraint === 'string' &&
+          orderArticleConstraints.has(error.constraint)) {
+          throw new ArticleReferencedByOrderError(id);
+        }
+        throw error;
+      }
       const keys = article.images.map(({ key }) => key);
       await enqueueDeletions(client, keys);
       return keys;
@@ -401,7 +422,7 @@ export class PostgresArticleRepository implements ArticleRepository {
 
   async addImage(id: string, image: StoredArticleImage): Promise<Article | null> {
     return withTransaction(this.pool, async (client) => {
-      const row = await findArticleForUpdate(client, id);
+      const row = await findLockedArticle(client, id, 'UPDATE');
       if (!row) return null;
       const article = mapArticleRow(row);
       if (article.images.length >= 10) throw new ArticleImageLimitError(id);
@@ -417,7 +438,7 @@ export class PostgresArticleRepository implements ArticleRepository {
 
   async replaceImage(id: string, imageId: string, image: StoredArticleImage): Promise<ArticleImageMutation | null> {
     return withTransaction(this.pool, async (client) => {
-      const row = await findArticleForUpdate(client, id);
+      const row = await findLockedArticle(client, id, 'UPDATE');
       if (!row) return null;
       const article = mapArticleRow(row);
       const index = article.images.findIndex(({ id: currentId }) => currentId === imageId);
@@ -437,7 +458,7 @@ export class PostgresArticleRepository implements ArticleRepository {
 
   async removeImage(id: string, imageId: string): Promise<ArticleImageMutation | null> {
     return withTransaction(this.pool, async (client) => {
-      const row = await findArticleForUpdate(client, id);
+      const row = await findLockedArticle(client, id, 'UPDATE');
       if (!row) return null;
       const article = mapArticleRow(row);
       const image = article.images.find(({ id: currentId }) => currentId === imageId);

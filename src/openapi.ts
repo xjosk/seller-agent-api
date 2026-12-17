@@ -212,7 +212,10 @@ const articlePaths = {
     },
     delete: {
       ...articles, summary: 'Eliminar un artículo',
-      responses: { 204: response('Artículo eliminado.'), ...articleErrors, 404: missingResource, 409: articleConflict },
+      responses: {
+        204: response('Artículo eliminado.'), ...articleErrors, 404: missingResource,
+        409: error('Conflicto de ID de artículo o artículo referenciado por un pedido, incluso si está cerrado.'),
+      },
     },
   },
   '/api/admin/articles/{id}/images': {
