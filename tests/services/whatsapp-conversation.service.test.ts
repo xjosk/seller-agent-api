@@ -4,8 +4,9 @@ import { AIMessage, fakeModel } from 'langchain';
 import type { WhatsAppMessage } from '../../src/models/whatsapp-webhook.model.js';
 import { ConversationService, type ConversationReply } from '../../src/services/conversation.service.js';
 import { guardrailReplies } from '../../src/services/conversation-guardrail.service.js';
-import type { DailyArticleCatalogService } from '../../src/services/daily-article-catalog.service.js';
+import { DailyArticleCatalogService } from '../../src/services/daily-article-catalog.service.js';
 import type { ArticleRepository } from '../../src/services/article-repository.js';
+import type { CellPhoneArticle } from '../../src/models/article.model.js';
 import type { OrderService } from '../../src/services/order.service.js';
 import type { PostgresWhatsAppCatalogSelectionRepository } from '../../src/services/postgres-whatsapp-catalog-selection-repository.js';
 import { WhatsAppConversationService } from '../../src/services/whatsapp-conversation.service.js';
@@ -39,6 +40,20 @@ function dependencies() {
   };
   const images = { download: vi.fn<(key: string) => Promise<Buffer>>() };
   return { conversation, messages, images, service: new WhatsAppConversationService(conversation, messages, images) };
+}
+
+function selectionDependencies() {
+  type Selections = Pick<PostgresWhatsAppCatalogSelectionRepository, 'getCurrent' | 'save' | 'updateFollowUp'>;
+  const getCurrent = vi.fn<Selections['getCurrent']>().mockResolvedValue(null);
+  const save = vi.fn<Selections['save']>().mockImplementation((_senderId, next) => {
+    getCurrent.mockResolvedValue(next);
+    return Promise.resolve();
+  });
+  const updateFollowUp = vi.fn<Selections['updateFollowUp']>().mockImplementation((_senderId, current, next) => {
+    getCurrent.mockResolvedValue({ catalogDate: current.catalogDate, articleIds: current.articleIds, ...next });
+    return Promise.resolve(true);
+  });
+  return { getCurrent, save, updateFollowUp };
 }
 
 describe('WhatsAppConversationService', () => {
@@ -86,8 +101,7 @@ describe('WhatsAppConversationService', () => {
       },
     );
     const { images, messages } = dependencies();
-    type Selections = Pick<PostgresWhatsAppCatalogSelectionRepository, 'getCurrent' | 'save'>;
-    const selections = { getCurrent: vi.fn<Selections['getCurrent']>(), save: vi.fn<Selections['save']>() };
+    const selections = selectionDependencies();
     const cart = {
       orders: {
         addToPending: vi.fn<OrderService['addToPending']>(),
@@ -106,11 +120,6 @@ describe('WhatsAppConversationService', () => {
     const selection = { catalogDate: '2026-12-16', articleIds: ['42', '7'] };
     await send('Intenta la búsqueda otra vez');
     expect(selections.save).toHaveBeenCalledExactlyOnceWith(incomingMessage.from_user_id, selection);
-    selections.getCurrent.mockResolvedValue(selection);
-    selections.save.mockImplementation((_senderId, next) => {
-      selections.getCurrent.mockResolvedValue(next);
-      return Promise.resolve();
-    });
     await send('Más opciones');
     expect(messages.sendTextReply.mock.lastCall?.[1]).toContain('lista anterior');
     expect(selections.save).toHaveBeenCalledTimes(1);
@@ -127,8 +136,8 @@ describe('WhatsAppConversationService', () => {
     await send('2');
     expect(messages.sendTextReply.mock.lastCall?.[1]).toBe('¿Quieres ver el detalle del 2 o agregarlo?');
     expect(cart.orders.addToPending).not.toHaveBeenCalled();
-    expect(selections.save.mock.lastCall?.[1]).toEqual({
-      ...selection, pendingStep: 'choose_action', selectedArticleId: '7',
+    expect(selections.updateFollowUp.mock.lastCall?.[2]).toEqual({
+      pendingStep: 'choose_action', selectedArticleId: '7',
     });
     await send('Agrega el primero');
     for (const body of ['el uno', '1.', 'el número 1', '2']) await send(body);
@@ -191,14 +200,7 @@ describe('WhatsAppConversationService', () => {
       { classifyInput: () => Promise.resolve('article'), validateOutput: () => Promise.resolve('approved'), validatePhoto: vi.fn() },
     );
     const { images, messages } = dependencies();
-    type Selections = Pick<PostgresWhatsAppCatalogSelectionRepository, 'getCurrent' | 'save'>;
-    const selections = {
-      getCurrent: vi.fn<Selections['getCurrent']>().mockResolvedValue(null),
-      save: vi.fn<Selections['save']>().mockImplementation((_senderId, next) => {
-        selections.getCurrent.mockResolvedValue(next);
-        return Promise.resolve();
-      }),
-    };
+    const selections = selectionDependencies();
     const service = new WhatsAppConversationService(conversation, messages, images, selections);
     const send = (body: string) => service.handleMessage({ ...incomingMessage, text: { body } });
 
@@ -215,6 +217,84 @@ describe('WhatsAppConversationService', () => {
     await send('¿Qué significa que mi SIM sea digital?');
     expect(findAnswer).toHaveBeenCalledExactlyOnceWith('¿Qué significa que mi SIM sea digital?');
     expect(messages.sendTextReply.mock.lastCall?.[1]).toBe('Una eSIM es una SIM digital.');
+  });
+
+  it('uses the selected ID for fresh details and a single photo, and closes the offer on another request', async () => {
+    const article: CellPhoneArticle = {
+      id: '7', type: 'cell_phone', status: 'available', brand: 'Marca', model: 'Samsung',
+      variant: 'Azul', description: 'Reacondicionado', priceMxn: '800.25', productLine: null, generation: null,
+      createdAt: '2026-12-16T12:00:00Z', updatedAt: '2026-12-17T01:00:00Z',
+      storageGb: 128, ramGb: null, carrier: 'unlocked', simType: 'both',
+      batteryPercentage: 0, screenSizeInches: null,
+      images: [
+        { id: 'first', key: 'articles/7/first.webp', url: 'https://example.com/first.webp', width: 100, height: 100 },
+        { id: 'second', key: 'articles/7/second.webp', url: 'https://example.com/second.webp', width: 100, height: 100 },
+      ],
+    };
+    const { conversation, messages, images } = dependencies();
+    conversation.generateReply.mockResolvedValue('Respuesta general');
+    const selections = selectionDependencies();
+    const selection = { catalogDate: '2026-12-16', articleIds: ['42', '7'] };
+    selections.getCurrent.mockResolvedValue(selection);
+    const cart = {
+      orders: { addToPending: vi.fn<OrderService['addToPending']>(), getPending: vi.fn<OrderService['getPending']>() },
+      articles: { findById: vi.fn<ArticleRepository['findById']>().mockResolvedValue(article) },
+    };
+    const catalog = new DailyArticleCatalogService(
+      { ...cart.articles, list: vi.fn() }, () => new Date('2026-12-17T05:59:59Z'),
+    );
+    const createService = () => new WhatsAppConversationService(conversation, messages, images, selections, cart, catalog);
+    let service = createService();
+    const send = (body: string) => service.handleMessage({ ...incomingMessage, text: { body } });
+
+    await send('2');
+    service = createService();
+    await send('detalle');
+    expect(cart.articles.findById).toHaveBeenCalledExactlyOnceWith('7');
+    const detail = messages.sendTextReply.mock.lastCall?.[1];
+    expect(detail).toContain('Marca Samsung\nVariante: Azul\nPrecio: $800.25 MXN');
+    expect(detail).toContain('Descripción: Reacondicionado');
+    expect(detail).toContain('Almacenamiento: 128 GB');
+    expect(detail).toContain('Batería: 0%');
+    expect(detail).not.toContain('RAM:');
+    expect(detail).toContain('¿Quieres ver la foto del producto o continuar con otra petición?');
+    expect(cart.orders.addToPending).not.toHaveBeenCalled();
+
+    images.download.mockResolvedValue(Buffer.from('webp'));
+    service = createService();
+    await send('Sí');
+    await send('Sí');
+    expect(images.download).toHaveBeenCalledExactlyOnceWith('articles/7/first.webp');
+    expect(messages.sendImageReply).toHaveBeenCalledTimes(1);
+
+    await send('Detalle del 2');
+    await send('¿Qué significa SIM digital?');
+    expect(messages.sendTextReply.mock.lastCall?.[1]).toBe('Respuesta general');
+    await send('Ver foto');
+    expect(messages.sendTextReply.mock.lastCall?.[1]).toContain('un solo número válido');
+    expect(messages.sendImageReply).toHaveBeenCalledTimes(1);
+
+    await send('2');
+    messages.sendImageReply.mockRejectedValueOnce(new Error('WhatsApp unavailable'));
+    await send('foto');
+    expect(messages.sendTextReply.mock.lastCall?.[1]).toContain('Por ahora no pude mostrarte la foto');
+    await send('Sí');
+    expect(messages.sendImageReply).toHaveBeenCalledTimes(2);
+
+    cart.articles.findById.mockResolvedValueOnce({ ...article, images: [] });
+    await send('Detalle del 2');
+    expect(messages.sendTextReply.mock.lastCall?.[1]).toContain('Este artículo no tiene foto');
+    await send('Sí');
+    expect(messages.sendImageReply).toHaveBeenCalledTimes(2);
+
+    await send('Detalle del 2');
+    cart.articles.findById.mockResolvedValue({ ...article, status: 'sold' });
+    await send('Ver foto');
+    expect(messages.sendTextReply.mock.lastCall?.[1]).toContain('ya no está disponible');
+    expect(images.download).toHaveBeenCalledTimes(2);
+    await send('2');
+    expect(messages.sendTextReply.mock.lastCall?.[1]).toContain('Puedes elegir otro número');
+    expect(cart.orders.addToPending).not.toHaveBeenCalled();
   });
 
   it('clarifies an ambiguous list and distinguishes the pending order from the catalog', async () => {

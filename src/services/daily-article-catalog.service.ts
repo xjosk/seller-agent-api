@@ -1,3 +1,4 @@
+import type { Article } from '../models/article.model.js';
 import type {
   ArticleListQuery,
   ArticlePage,
@@ -26,9 +27,17 @@ export function articleCatalogDate(date: Date): string {
 
 export class DailyArticleCatalogService {
   constructor(
-    private readonly repository: ArticleRepository,
+    private readonly repository: Pick<ArticleRepository, 'findById' | 'list'>,
     private readonly now: () => Date = () => new Date(),
   ) {}
+
+  async findCurrentById(id: string, catalogDate: string): Promise<Article | null> {
+    const article = await this.repository.findById(id);
+    if (article?.status !== 'available' || articleCatalogDate(this.now()) !== catalogDate) return null;
+    const activeToday = articleCatalogDate(new Date(article.createdAt)) === catalogDate ||
+      articleCatalogDate(new Date(article.updatedAt)) === catalogDate;
+    return activeToday ? article : null;
+  }
 
   async list(query: DailyArticleCatalogQuery): Promise<DailyArticleCatalogPage> {
     const date = articleCatalogDate(this.now());

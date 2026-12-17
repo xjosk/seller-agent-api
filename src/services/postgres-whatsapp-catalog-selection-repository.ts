@@ -14,6 +14,8 @@ export interface WhatsAppCatalogSelection {
   readonly selectedArticleId?: string;
 }
 
+export type WhatsAppCatalogFollowUp = Pick<WhatsAppCatalogSelection, 'pendingStep' | 'selectedArticleId'>;
+
 interface WhatsAppCatalogSelectionRow {
   article_ids: string[];
   pending_step: WhatsAppCatalogPendingStep | null;
@@ -61,5 +63,31 @@ export class PostgresWhatsAppCatalogSelectionRepository {
       ...(row.pending_step !== null ? { pendingStep: row.pending_step } : {}),
       ...(row.selected_article_id !== null ? { selectedArticleId: row.selected_article_id } : {}),
     };
+  }
+
+  async updateFollowUp(
+    senderId: string,
+    current: WhatsAppCatalogSelection,
+    next: WhatsAppCatalogFollowUp,
+  ): Promise<boolean> {
+    if (current.catalogDate !== articleCatalogDate(this.now())) return false;
+
+    const [row] = await queryRows<{ whatsapp_sender_id: string }>(this.pool, `
+      UPDATE whatsapp_catalog_selections
+      SET pending_step = $6, selected_article_id = $7
+      WHERE whatsapp_sender_id = $1 AND catalog_date = $2 AND article_ids = $3
+        AND pending_step IS NOT DISTINCT FROM $4
+        AND selected_article_id IS NOT DISTINCT FROM $5
+      RETURNING whatsapp_sender_id
+    `, [
+      senderId,
+      current.catalogDate,
+      current.articleIds,
+      current.pendingStep ?? null,
+      current.selectedArticleId ?? null,
+      next.pendingStep ?? null,
+      next.selectedArticleId ?? null,
+    ]);
+    return row !== undefined;
   }
 }

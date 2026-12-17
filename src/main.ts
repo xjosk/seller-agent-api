@@ -117,6 +117,7 @@ const whatsAppConversationService = new WhatsAppConversationService(
   articleImageStorage,
   new PostgresWhatsAppCatalogSelectionRepository(postgresPool),
   { orders: new OrderService(new PostgresOrderRepository(postgresPool)), articles: articleRepository },
+  dailyArticleCatalog,
 );
 const app = createApp({
   auth,
