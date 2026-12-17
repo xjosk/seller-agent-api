@@ -18,6 +18,9 @@ import { OpenAIFaqEmbeddingModel } from './services/openai-faq-embedding-model.j
 import { createPostgresPool } from './services/postgres-database.js';
 import { PostgresFaqRepository } from './services/postgres-faq-repository.js';
 import { PostgresArticleRepository } from './services/postgres-article-repository.js';
+import { PostgresOrderRepository } from './services/postgres-order-repository.js';
+import { OrderService } from './services/order.service.js';
+import { PostgresWhatsAppCatalogSelectionRepository } from './services/postgres-whatsapp-catalog-selection-repository.js';
 import { WhatsAppConversationService } from './services/whatsapp-conversation.service.js';
 import { WhatsAppMessageService } from './services/whatsapp-message.service.js';
 
@@ -112,6 +115,8 @@ const whatsAppConversationService = new WhatsAppConversationService(
   conversationService,
   messageService,
   articleImageStorage,
+  new PostgresWhatsAppCatalogSelectionRepository(postgresPool),
+  { orders: new OrderService(new PostgresOrderRepository(postgresPool)), articles: articleRepository },
 );
 const app = createApp({
   auth,

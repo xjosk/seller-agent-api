@@ -13,7 +13,7 @@ export interface DailyArticleCatalogPage extends ArticlePage {
   readonly timeZone: typeof ARTICLE_CATALOG_TIME_ZONE;
 }
 
-function localDate(date: Date): string {
+export function articleCatalogDate(date: Date): string {
   const parts = new Intl.DateTimeFormat('en-US', {
     timeZone: ARTICLE_CATALOG_TIME_ZONE,
     year: 'numeric',
@@ -31,7 +31,7 @@ export class DailyArticleCatalogService {
   ) {}
 
   async list(query: DailyArticleCatalogQuery): Promise<DailyArticleCatalogPage> {
-    const date = localDate(this.now());
+    const date = articleCatalogDate(this.now());
     const result = await this.repository.list({
       ...query,
       status: 'available',

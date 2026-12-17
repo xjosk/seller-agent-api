@@ -1,12 +1,14 @@
 import type { PoolClient } from 'pg';
 import { articleIdSchema } from '../models/article.model.js';
-import type { Order, OrderStatus } from '../models/order.model.js';
+import type { Order, OrderItem, OrderStatus } from '../models/order.model.js';
 import {
   OrderArticleNotFoundError,
   OrderArticleUnavailableError,
+  OrderItemConflictError,
   OrderNotFoundError,
   OrderStateConflictError,
   PendingOrderConflictError,
+  type AddToPendingResult,
   type OrderRepository,
 } from './order-repository.js';
 import { findLockedArticle } from './postgres-article-repository.js';
@@ -18,12 +20,16 @@ interface OrderRow {
   readonly status: OrderStatus;
   readonly created_at: Date;
   readonly updated_at: Date;
-  readonly article_id: string;
+  readonly items: readonly OrderItem[];
 }
 
+const itemArticleId = 'COALESCE(cell_phone_article_id, computer_article_id, smart_glasses_article_id)';
 const orderColumns = `
   id, whatsapp_sender_id, status, created_at, updated_at,
-  COALESCE(cell_phone_article_id, computer_article_id, smart_glasses_article_id) AS article_id
+  (SELECT COALESCE(jsonb_agg(jsonb_build_object(
+    'id', order_items.id::text, 'articleId', ${itemArticleId}::text
+  ) ORDER BY order_items.id), '[]'::jsonb)
+  FROM order_items WHERE order_id = orders.id) AS items
 `;
 
 function mapOrder(row: OrderRow): Order {
@@ -33,7 +39,7 @@ function mapOrder(row: OrderRow): Order {
     status: row.status,
     createdAt: row.created_at.toISOString(),
     updatedAt: row.updated_at.toISOString(),
-    articleId: row.article_id,
+    items: row.items,
   };
 }
 
@@ -58,10 +64,34 @@ async function availableArticleReferences(client: PoolClient, articleId: string)
 async function lockOrder(client: PoolClient, senderId: string, orderId: string): Promise<OrderRow> {
   if (!articleIdSchema.safeParse(orderId).success) throw new OrderNotFoundError(orderId);
   const { rows: [row] } = await client.query<OrderRow>(`
-    SELECT ${orderColumns} FROM orders WHERE whatsapp_sender_id = $1 AND id = $2 FOR NO KEY UPDATE
+    SELECT id FROM orders WHERE whatsapp_sender_id = $1 AND id = $2 FOR NO KEY UPDATE
   `, [senderId, orderId]);
   if (!row) throw new OrderNotFoundError(orderId);
+  // Read the lines with a fresh snapshot after acquiring the header lock.
+  return readOrder(client, row.id);
+}
+
+async function readOrder(client: PoolClient, orderId: string): Promise<OrderRow> {
+  const { rows: [row] } = await client.query<OrderRow>(`
+    SELECT ${orderColumns} FROM orders WHERE id = $1
+  `, [orderId]);
+  if (!row) throw new OrderNotFoundError(orderId);
   return row;
+}
+
+async function insertItem(
+  client: PoolClient,
+  orderId: string,
+  references: Awaited<ReturnType<typeof availableArticleReferences>>,
+): Promise<void> {
+  await client.query(`
+    INSERT INTO order_items (order_id, cell_phone_article_id, computer_article_id, smart_glasses_article_id)
+    VALUES ($1, $2, $3, $4)
+  `, [orderId, ...references]);
+}
+
+async function touchOrder(client: PoolClient, orderId: string): Promise<void> {
+  await client.query('UPDATE orders SET updated_at = statement_timestamp() WHERE id = $1', [orderId]);
 }
 
 export class PostgresOrderRepository implements OrderRepository {
@@ -70,15 +100,36 @@ export class PostgresOrderRepository implements OrderRepository {
   async create(senderId: string, articleId: string): Promise<Order> {
     return withTransaction(this.pool, async (client) => {
       const references = await availableArticleReferences(client, articleId);
-      const { rows: [row] } = await client.query<OrderRow>(`
-        INSERT INTO orders (
-          whatsapp_sender_id, cell_phone_article_id, computer_article_id, smart_glasses_article_id
-        ) VALUES ($1, $2, $3, $4)
+      const { rows: [row] } = await client.query<{ id: string }>(`
+        INSERT INTO orders (whatsapp_sender_id) VALUES ($1)
         ON CONFLICT (whatsapp_sender_id) WHERE status = 'pending' DO NOTHING
-        RETURNING ${orderColumns}
-      `, [senderId, ...references]);
+        RETURNING id
+      `, [senderId]);
       if (!row) throw new PendingOrderConflictError(senderId);
-      return mapOrder(row);
+      await insertItem(client, row.id, references);
+      return mapOrder(await readOrder(client, row.id));
+    });
+  }
+
+  async addToPending(senderId: string, articleId: string): Promise<AddToPendingResult> {
+    return withTransaction(this.pool, async (client) => {
+      // The partial unique index serializes competing inserts and locks an existing pending order.
+      const { rows: [row] } = await client.query<{ id: string }>(`
+        INSERT INTO orders (whatsapp_sender_id) VALUES ($1)
+        ON CONFLICT (whatsapp_sender_id) WHERE status = 'pending'
+        DO UPDATE SET whatsapp_sender_id = EXCLUDED.whatsapp_sender_id
+        RETURNING id
+      `, [senderId]);
+      if (!row) throw new Error('PostgreSQL did not return the pending order');
+      const order = await readOrder(client, row.id);
+      if (order.items.some((item) => item.articleId === articleId)) {
+        await requireAvailableArticle(client, articleId);
+        return { order: mapOrder(order), added: false };
+      }
+      const references = await availableArticleReferences(client, articleId);
+      await insertItem(client, row.id, references);
+      await touchOrder(client, row.id);
+      return { order: mapOrder(await readOrder(client, row.id)), added: true };
     });
   }
 
@@ -105,20 +156,29 @@ export class PostgresOrderRepository implements OrderRepository {
     return rows.map(mapOrder);
   }
 
-  async changeArticle(senderId: string, orderId: string, articleId: string): Promise<Order> {
+  async changeArticle(
+    senderId: string,
+    orderId: string,
+    articleId: string,
+    previousArticleId?: string,
+  ): Promise<Order> {
     return withTransaction(this.pool, async (client) => {
       const order = await lockOrder(client, senderId, orderId);
       if (order.status !== 'pending') throw new OrderStateConflictError(orderId, order.status);
+      const item = previousArticleId === undefined && order.items.length === 1
+        ? order.items[0]
+        : order.items.find((line) => line.articleId === previousArticleId);
+      if (!item || order.items.some((line) => line.id !== item.id && line.articleId === articleId)) {
+        throw new OrderItemConflictError(orderId);
+      }
       const references = await availableArticleReferences(client, articleId);
-      const { rows: [row] } = await client.query<OrderRow>(`
-        UPDATE orders SET
-          cell_phone_article_id = $3, computer_article_id = $4, smart_glasses_article_id = $5,
-          updated_at = statement_timestamp()
-        WHERE whatsapp_sender_id = $1 AND id = $2
-        RETURNING ${orderColumns}
-      `, [senderId, orderId, ...references]);
-      if (!row) throw new Error('PostgreSQL did not return the updated order');
-      return mapOrder(row);
+      await client.query(`
+        UPDATE order_items SET
+          cell_phone_article_id = $2, computer_article_id = $3, smart_glasses_article_id = $4
+        WHERE id = $1
+      `, [item.id, ...references]);
+      await touchOrder(client, orderId);
+      return mapOrder(await readOrder(client, orderId));
     });
   }
 
@@ -139,7 +199,9 @@ export class PostgresOrderRepository implements OrderRepository {
       const order = await lockOrder(client, senderId, orderId);
       if (order.status === status) return mapOrder(order);
       if (order.status !== 'pending') throw new OrderStateConflictError(orderId, order.status);
-      if (status === 'confirmed') await requireAvailableArticle(client, order.article_id);
+      if (status === 'confirmed') {
+        for (const item of order.items) await requireAvailableArticle(client, item.articleId);
+      }
       const { rows: [row] } = await client.query<OrderRow>(`
         UPDATE orders SET status = $3, updated_at = statement_timestamp()
         WHERE whatsapp_sender_id = $1 AND id = $2

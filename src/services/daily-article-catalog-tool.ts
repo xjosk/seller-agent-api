@@ -1,6 +1,6 @@
 import { tool } from 'langchain';
 import { z } from 'zod';
-import { articleTypeSchema } from '../models/article.model.js';
+import { articleIdSchema, articleTypeSchema } from '../models/article.model.js';
 import type { DailyArticleCatalogService } from './daily-article-catalog.service.js';
 
 const searchDailyArticlesSchema = z.object({
@@ -10,9 +10,37 @@ const searchDailyArticlesSchema = z.object({
   page: z.number().int().min(1).default(1).describe('One-based result page'),
   pageSize: z.number().int().min(1).max(100).default(20)
     .describe('Results per page, between 1 and 100'),
+  detailsOnly: z.boolean().optional()
+    .describe('Set only when answering a specific question or photo request without listing options'),
 });
 
 export const dailyArticleCatalogToolName = 'search_daily_articles';
+const catalogResultSchema = z.discriminatedUnion('status', [
+  z.object({
+    status: z.literal('ok'),
+    date: z.iso.date(),
+    articles: z.array(z.object({
+      id: articleIdSchema,
+      brand: z.string().optional(),
+      model: z.string(),
+      variant: z.string().nullable().optional(),
+      priceMxn: z.string().optional(),
+    })),
+    total: z.number(),
+    page: z.number(),
+    detailsOnly: z.boolean().optional(),
+  }),
+  z.object({ status: z.literal('unavailable') }),
+]);
+
+export function parseCatalogResult(content: string) {
+  try {
+    return catalogResultSchema.safeParse(JSON.parse(content)).data;
+  } catch {
+    return undefined;
+  }
+}
+
 export const catalogImageReferencesSchema = z.array(z.object({
   id: z.uuid(),
   key: z.string().min(1),
@@ -32,6 +60,7 @@ export function createDailyArticleCatalogTool(catalog: DailyArticleCatalogServic
         });
         const content = JSON.stringify({
           status: 'ok',
+          ...(filters.detailsOnly ? { detailsOnly: true } : {}),
           date: result.date,
           timeZone: result.timeZone,
           articles: result.articles.map(({ images, ...article }) => ({

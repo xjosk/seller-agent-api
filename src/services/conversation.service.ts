@@ -15,7 +15,9 @@ import {
   catalogImageReferencesSchema,
   createDailyArticleCatalogTool,
   dailyArticleCatalogToolName,
+  parseCatalogResult,
 } from './daily-article-catalog-tool.js';
+import type { WhatsAppCatalogSelection } from './postgres-whatsapp-catalog-selection-repository.js';
 import type { DailyArticleCatalogService } from './daily-article-catalog.service.js';
 import {
   LlmInventoryIntentClassifier,
@@ -37,6 +39,8 @@ export interface ConversationServiceConfig {
 export interface ConversationReply {
   readonly text: string;
   readonly imageKey?: string;
+  readonly catalogSelection?: WhatsAppCatalogSelection;
+  readonly catalogSearchMiss?: true;
 }
 
 interface ConversationAgent {
@@ -172,6 +176,8 @@ async function reviewReply(
     return fixedGuardrailMessage('unavailable');
   }
   const evidence = catalogResults.map((message) => responseText(message.content));
+  const catalogContent = evidence.at(-1);
+  const catalog = catalogContent === undefined ? undefined : parseCatalogResult(catalogContent);
   if (managedKnowledge) {
     evidence.push(JSON.stringify({
       status: managedKnowledge.status,
@@ -182,17 +188,46 @@ async function reviewReply(
 
   const draft = responseText(response.content);
   const [photo, extraPhoto] = draft.matchAll(photoMarker);
-  const candidate = draft.replace(photoMarker, '').trim();
-  if (!candidate || extraPhoto || /\[photo:/i.test(candidate)) {
-    return fixedGuardrailMessage('unavailable');
+  const draftText = draft.replace(photoMarker, '').trim();
+  const missedSearch = !photo && catalog !== undefined &&
+    (catalog.status === 'unavailable' || !catalog.articles.length);
+  const unavailable = () => {
+    const message = fixedGuardrailMessage('unavailable');
+    if (missedSearch) message.response_metadata['catalog_search_miss'] = true;
+    return message;
+  };
+  if (!draftText || extraPhoto || /\[photo:/i.test(draftText)) {
+    return unavailable();
   }
 
   const metadata = { ...response.response_metadata };
   delete metadata['guardrail_image_key'];
   delete metadata['guardrail_fixed'];
+  delete metadata['catalog_selection'];
+  delete metadata['catalog_search_miss'];
+  let candidate = draftText;
+  if (missedSearch) {
+    metadata['catalog_search_miss'] = true;
+  } else if (!photo && catalog?.status === 'ok' && !catalog.detailsOnly) {
+    const lines = catalog.articles.map((article, index) => {
+      const name = [article.brand, article.model, article.variant].filter(Boolean)
+        .join(' ').replace(/\s+/g, ' ').trim();
+      const price = article.priceMxn === undefined ? '' : ` — $${article.priceMxn} MXN`;
+      return `${String(index + 1)}. ${name}${price}`;
+    });
+    candidate = [
+      `Resultados disponibles: ${String(catalog.total)}. Página ${String(catalog.page)}.`,
+      ...lines,
+      '¿Quieres consultar más artículos o agregar uno? Dime su número.',
+    ].join('\n');
+    metadata['catalog_selection'] = {
+      catalogDate: catalog.date,
+      articleIds: catalog.articles.map(({ id }) => id),
+    } satisfies WhatsAppCatalogSelection;
+  }
   try {
     if (await guardrail.validateOutput({ request, candidate, evidence }) !== 'approved') {
-      return fixedGuardrailMessage('unavailable');
+      return unavailable();
     }
     if (photo) {
       const images = catalogResults.flatMap((message) =>
@@ -211,7 +246,7 @@ async function reviewReply(
       metadata['guardrail_image_key'] = image.key;
     }
   } catch {
-    return fixedGuardrailMessage('unavailable');
+    return unavailable();
   }
 
   response.content = candidate;
@@ -341,7 +376,7 @@ When the user raises an objection, acknowledge it calmly without blaming them. W
 If status is unavailable, do not present the previous value as current or reaffirm it as valid. Do not invent values, versions, or lookups. Keep responses brief, natural, and in the user's language. Do not expose technical metadata.
 Do not claim to have made a new lookup that did not happen. General model responses and personal data supplied by the user are not managed knowledge.
 For every inventory question or follow-up, use a new search_daily_articles result from the current human turn. Never answer inventory questions from conversation history or previous tool results. The catalog contains only available articles created or updated on the returned date in America/Mexico_City; never use older articles as a fallback.
-On an initial catalog request, show at most 20 articles, state the total, and offer a concise navigable summary. Fetch additional pages only when the user asks for more or explicitly requests all articles.
+On an initial catalog request, fetch at most 20 articles. Fetch additional pages only when the user asks for more or explicitly requests all articles. For listing options, use one catalog call per page; the application numbers the options from the tool result. Set detailsOnly only for specific details, comparisons, or photos that do not call for listing options.
 If the user asks for a photo or to see how a catalog product looks, identify the product from context and verify it with a fresh catalog search. If it is ambiguous, ask which product. If it has no photo, say so. Otherwise reply with a short caption and one marker on its own line: [photo:IMAGE_ID], using an image ID from that product in the current results. Never include catalog image links or use a marker when the user has not asked for a photo.
 If an inventory search returns no articles, say there are no available articles created or updated today matching the request. If a specific article is absent, say it is not listed in today's available catalog; do not claim it does not exist. If the tool returns unavailable, say the catalog could not be consulted, without SQL details or historical data.`,
       checkpointer,
@@ -365,9 +400,16 @@ If an inventory search returns no articles, say there are no available articles 
       return { text: guardrailReplies.unavailable };
     }
     const textReply = responseText(lastMessage.content);
+    if (lastMessage.response_metadata['catalog_search_miss'] === true) {
+      return { text: textReply, catalogSearchMiss: true };
+    }
     if (lastMessage.response_metadata['guardrail_approved'] === true) {
       const imageKey = lastMessage.response_metadata['guardrail_image_key'];
-      return typeof imageKey === 'string' ? { text: textReply, imageKey } : { text: textReply };
+      if (typeof imageKey === 'string') return { text: textReply, imageKey };
+      const catalogSelection = lastMessage.response_metadata['catalog_selection'] as
+        WhatsAppCatalogSelection | undefined;
+      if (catalogSelection) return { text: textReply, catalogSelection };
+      return { text: textReply };
     }
     return {
       text: lastMessage.response_metadata['guardrail_fixed'] !== undefined

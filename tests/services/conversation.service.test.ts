@@ -927,7 +927,7 @@ describe('ConversationService', () => {
     expect(instructions).toMatch(/calm, respectful tone without jokes when handling a complaint/i);
     expect(instructions).toMatch(/new search_daily_articles result.*current human turn/i);
     expect(instructions).toMatch(/Never answer inventory questions.*previous tool results/i);
-    expect(instructions).toMatch(/at most 20 articles.*state the total/i);
+    expect(instructions).toMatch(/at most 20 articles.*application numbers the options/i);
     expect(instructions).toMatch(/not listed in today's available catalog.*do not claim it does not exist/i);
     expect(instructions).toMatch(/unavailable.*without SQL details or historical data/i);
   });

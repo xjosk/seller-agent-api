@@ -1,13 +1,26 @@
 import type { Order, OrderStatus } from '../models/order.model.js';
 
+export interface AddToPendingResult {
+  readonly order: Order;
+  readonly added: boolean;
+}
+
 export interface OrderRepository {
   create(senderId: string, articleId: string): Promise<Order>;
+  addToPending(senderId: string, articleId: string): Promise<AddToPendingResult>;
   getPending(senderId: string): Promise<Order | null>;
   getById(senderId: string, orderId: string): Promise<Order | null>;
   list(senderId: string): Promise<readonly Order[]>;
-  changeArticle(senderId: string, orderId: string, articleId: string): Promise<Order>;
+  changeArticle(senderId: string, orderId: string, articleId: string, previousArticleId?: string): Promise<Order>;
   confirm(senderId: string, orderId: string): Promise<Order>;
   cancel(senderId: string, orderId: string): Promise<Order>;
+}
+
+export class OrderItemConflictError extends Error {
+  constructor(readonly orderId: string) {
+    super(`Cannot replace the requested article in order ${orderId}`);
+    this.name = 'OrderItemConflictError';
+  }
 }
 
 export class OrderNotFoundError extends Error {

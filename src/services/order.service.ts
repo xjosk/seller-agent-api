@@ -1,5 +1,5 @@
 import type { Order } from '../models/order.model.js';
-import type { OrderRepository } from './order-repository.js';
+import type { AddToPendingResult, OrderRepository } from './order-repository.js';
 
 function validateSenderId(senderId: string): void {
   if (!senderId.trim()) throw new TypeError('WhatsApp sender ID must not be empty');
@@ -11,6 +11,11 @@ export class OrderService {
   async create(senderId: string, articleId: string): Promise<Order> {
     validateSenderId(senderId);
     return this.repository.create(senderId, articleId);
+  }
+
+  async addToPending(senderId: string, articleId: string): Promise<AddToPendingResult> {
+    validateSenderId(senderId);
+    return this.repository.addToPending(senderId, articleId);
   }
 
   async getPending(senderId: string): Promise<Order | null> {
@@ -28,9 +33,16 @@ export class OrderService {
     return this.repository.list(senderId);
   }
 
-  async changeArticle(senderId: string, orderId: string, articleId: string): Promise<Order> {
+  async changeArticle(
+    senderId: string,
+    orderId: string,
+    articleId: string,
+    previousArticleId?: string,
+  ): Promise<Order> {
     validateSenderId(senderId);
-    return this.repository.changeArticle(senderId, orderId, articleId);
+    return previousArticleId === undefined
+      ? this.repository.changeArticle(senderId, orderId, articleId)
+      : this.repository.changeArticle(senderId, orderId, articleId, previousArticleId);
   }
 
   async confirm(senderId: string, orderId: string): Promise<Order> {
