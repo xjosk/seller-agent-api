@@ -30,6 +30,7 @@ import {
   type ConversationGuardrail,
   type GuardrailInputDecision,
 } from './conversation-guardrail.service.js';
+import { createQuestionClassifier, type QuestionClassifier } from './question-classifier.js';
 
 export interface ConversationServiceConfig {
   readonly apiKey: string;
@@ -50,11 +51,15 @@ const catalogContextSchema = z.object({
   catalogDetailRequested: z.boolean().optional(),
 });
 type CatalogContext = z.infer<typeof catalogContextSchema>;
+const conversationContextSchema = catalogContextSchema.extend({
+  knowledgeAnswer: z.object({ recordId: z.string(), value: z.string(), version: z.number() }).optional(),
+});
+type ConversationContext = z.infer<typeof conversationContextSchema>;
 
 interface ConversationAgent {
   invoke(
     input: { messages: Array<{ role: 'user'; content: string }> },
-    config: { configurable: { thread_id: string }; context: CatalogContext },
+    config: { configurable: { thread_id: string }; context: ConversationContext },
   ): Promise<{ messages: BaseMessage[] }>;
 }
 
@@ -75,7 +80,8 @@ function latestManagedKnowledge(
 ): ManagedKnowledgeMetadata | null {
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index];
-    if (message?.response_metadata['guardrail_approved'] !== true) {
+    if (message?.response_metadata['guardrail_approved'] !== true
+      && message?.response_metadata['managed_knowledge_direct'] !== true) {
       continue;
     }
     const metadata = parseManagedKnowledgeMetadata(message.response_metadata['managed_knowledge']);
@@ -119,7 +125,7 @@ function directAnswerMessage(
   };
   return new AIMessage({
     content: record.value,
-    response_metadata: { managed_knowledge: managedKnowledge },
+    response_metadata: { managed_knowledge: managedKnowledge, managed_knowledge_direct: true },
   });
 }
 
@@ -152,6 +158,7 @@ function conversationContext(messages: readonly BaseMessage[]): BaseMessage[] {
       context.push(new AIMessage({
         content: responseText(message.content).replace(photoMarker, '').trim(),
         response_metadata: message.response_metadata['guardrail_approved'] === true
+          || message.response_metadata['managed_knowledge_direct'] === true
           ? message.response_metadata
           : {},
       }));
@@ -286,15 +293,16 @@ function commercialRoutingMiddleware(
 ) {
   return createMiddleware({
     name: 'CommercialRoutingMiddleware',
-    contextSchema: catalogContextSchema,
+    contextSchema: conversationContextSchema,
     wrapModelCall: async (originalRequest, handler) => {
       const request = { ...originalRequest, messages: conversationContext(originalRequest.messages) };
-      const { numberedCatalog, catalogDetailRequested } = request.runtime.context;
+      const { numberedCatalog, catalogDetailRequested, knowledgeAnswer } = request.runtime.context;
 
       const lastHumanMessage = request.messages.at(-1);
       if (lastHumanMessage?.type !== 'human') {
         return reviewReply(guardrail, await handler(request), request.messages, undefined, false, !!numberedCatalog);
       }
+      if (knowledgeAnswer) return directAnswerMessage(knowledgeAnswer, request.messages, now);
 
       const text = responseText(lastHumanMessage.content);
       const references = request.messages.slice(0, -1)
@@ -313,9 +321,9 @@ function commercialRoutingMiddleware(
         case 'clarify':
           if (numberedCatalog) break;
           return fixedGuardrailMessage(decision);
-        case 'courtesy':
         case 'tablet':
         case 'seller':
+        case 'courtesy':
         case 'blocked':
           return fixedGuardrailMessage(decision);
         default:
@@ -332,7 +340,7 @@ function commercialRoutingMiddleware(
           });
         }
         if (decision === 'clarify' && intent !== 'detail') return fixedGuardrailMessage('clarify');
-        if (intent === 'inventory' || intent === 'detail') {
+        if (intent === 'detail' || intent === 'inventory') {
           const response = await handler({
             ...request,
             toolChoice: { type: 'function', function: { name: dailyArticleCatalogToolName } },
@@ -346,14 +354,7 @@ function commercialRoutingMiddleware(
           return fixedGuardrailMessage('clarify');
         }
       }
-      if (decision === 'clarify') return fixedGuardrailMessage('clarify');
-
-      const answer = await knowledgeBase.findAnswer(text);
-      if (answer !== null) {
-        const response = directAnswerMessage(answer, request.messages, now);
-        const evidence = parseManagedKnowledgeMetadata(response.response_metadata['managed_knowledge']);
-        return reviewReply(guardrail, response, request.messages, evidence ?? undefined);
-      }
+      if (decision !== 'article') return fixedGuardrailMessage(decision);
 
       const previous = latestManagedKnowledge(request.messages);
       if (previous === null) {
@@ -386,7 +387,11 @@ const recentMessagesMiddleware = createMiddleware({
 });
 
 export class ConversationService {
-  private constructor(private readonly agent: ConversationAgent) {}
+  private constructor(
+    private readonly agent: ConversationAgent,
+    private readonly knowledgeBase: KnowledgeBase,
+    private readonly classifyQuestion: QuestionClassifier,
+  ) {}
 
   static async create(
     config: ConversationServiceConfig,
@@ -396,6 +401,7 @@ export class ConversationService {
     dailyCatalog?: DailyArticleCatalogService,
     inventoryClassifier?: InventoryIntentClassifier,
     guardrail: ConversationGuardrail = new LlmConversationGuardrail(model),
+    classifyQuestion: QuestionClassifier = createQuestionClassifier(model),
   ): Promise<ConversationService> {
     const checkpointer = PostgresSaver.fromConnString(config.databaseUrl);
     await checkpointer.setup();
@@ -420,11 +426,11 @@ On an initial catalog request, fetch at most 20 articles. Fetch additional pages
 If the user asks for a photo or to see how a catalog product looks, identify the product from context and verify it with a fresh catalog search. If it is ambiguous, ask which product. If it has no photo, say so. Otherwise reply with a short caption and one marker on its own line: [photo:IMAGE_ID], using an image ID from that product in the current results. Never include catalog image links or use a marker when the user has not asked for a photo.
 If an inventory search returns no articles, say there are no available articles created or updated today matching the request. If a specific article is absent, say it is not listed in today's available catalog; do not claim it does not exist. If the tool returns unavailable, say the catalog could not be consulted, without SQL details or historical data.`,
       checkpointer,
-      contextSchema: catalogContextSchema,
+      contextSchema: conversationContextSchema,
       middleware: [commercialRoutingMiddleware(guardrail, knowledgeBase, now, classifier), recentMessagesMiddleware],
     });
 
-    return new ConversationService(agent);
+    return new ConversationService(agent, knowledgeBase, classifyQuestion);
   }
 
   async generateReply(threadId: string, text: string): Promise<string> {
@@ -432,6 +438,21 @@ If an inventory search returns no articles, say there are no available articles 
   }
 
   async generateReplyWithMedia(threadId: string, text: string, context: CatalogContext = {}): Promise<ConversationReply> {
+    const answer = await this.tryKnowledgeReply(threadId, text);
+    return answer === null ? this.generateFallbackReplyWithMedia(threadId, text, context) : { text: answer };
+  }
+
+  async tryKnowledgeReply(threadId: string, text: string): Promise<string | null> {
+    if (this.knowledgeBase === emptyKnowledgeBase || !await this.classifyQuestion(text).catch(() => false)) return null;
+    const answer = await this.knowledgeBase.findAnswer(text).catch(() => null);
+    return answer === null ? null : (await this.invoke(threadId, text, { knowledgeAnswer: answer })).text;
+  }
+
+  generateFallbackReplyWithMedia(threadId: string, text: string, context: CatalogContext = {}): Promise<ConversationReply> {
+    return this.invoke(threadId, text, context);
+  }
+
+  private async invoke(threadId: string, text: string, context: ConversationContext): Promise<ConversationReply> {
     const result = await this.agent.invoke(
       { messages: [{ role: 'user', content: text }] },
       { configurable: { thread_id: threadId }, context },
@@ -441,6 +462,7 @@ If an inventory search returns no articles, say there are no available articles 
       return { text: guardrailReplies.unavailable };
     }
     const textReply = responseText(lastMessage.content);
+    if (lastMessage.response_metadata['managed_knowledge_direct'] === true) return { text: textReply };
     if (lastMessage.response_metadata['catalog_detail_requested'] === true) {
       return { text: catalogDetailNumberReply, catalogDetailRequested: true };
     }

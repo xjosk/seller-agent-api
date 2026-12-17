@@ -30,7 +30,8 @@ function dependencies() {
   const generateReply = vi.fn<(threadId: string, text: string) => Promise<string>>();
   const conversation = {
     generateReply,
-    generateReplyWithMedia: vi.fn<(threadId: string, text: string) => Promise<ConversationReply>>(
+    tryKnowledgeReply: vi.fn<(threadId: string, text: string) => Promise<string | null>>().mockResolvedValue(null),
+    generateFallbackReplyWithMedia: vi.fn<(threadId: string, text: string) => Promise<ConversationReply>>(
       async (threadId, text) => ({ text: await generateReply(threadId, text) }),
     ),
   };
@@ -190,14 +191,19 @@ describe('WhatsAppConversationService', () => {
         total: 1, page: 1, pageSize: 20, date: '2026-12-16', timeZone: 'America/Mexico_City',
       }),
     } as unknown as DailyArticleCatalogService;
-    const findAnswer = vi.fn().mockResolvedValue({
+    const findAnswer = vi.fn().mockResolvedValueOnce(null).mockResolvedValue({
       recordId: 'sim', value: 'Una eSIM es una SIM digital.', version: 1,
     });
-    const classify = vi.fn().mockResolvedValueOnce('detail').mockResolvedValueOnce('other');
+    const classify = vi.fn().mockResolvedValue('detail');
     const conversation = await ConversationService.create(
       { apiKey: 'test-key', model: 'test-model', databaseUrl: 'postgresql://test/whatsapp' },
       model, { findAnswer, findActiveById: vi.fn() }, undefined, catalog, { classify },
-      { classifyInput: () => Promise.resolve('article'), validateOutput: () => Promise.resolve('approved'), validatePhoto: vi.fn() },
+      {
+        classifyInput: () => Promise.resolve('article'),
+        validateOutput: () => Promise.resolve('approved'),
+        validatePhoto: vi.fn(),
+      },
+      () => Promise.resolve(true),
     );
     const { images, messages } = dependencies();
     const selections = selectionDependencies();
@@ -211,11 +217,11 @@ describe('WhatsAppConversationService', () => {
     expect(selections.save.mock.lastCall?.[1]).toEqual({
       catalogDate: '2026-12-16', articleIds: ['42'], pendingStep: 'choose_detail_number',
     });
-    expect(findAnswer).not.toHaveBeenCalled();
+    expect(findAnswer).toHaveBeenCalledExactlyOnceWith('¿El iPhone admite eSIM?');
     expect(images.download).not.toHaveBeenCalled();
 
     await send('¿Qué significa que mi SIM sea digital?');
-    expect(findAnswer).toHaveBeenCalledExactlyOnceWith('¿Qué significa que mi SIM sea digital?');
+    expect(findAnswer).toHaveBeenNthCalledWith(2, '¿Qué significa que mi SIM sea digital?');
     expect(messages.sendTextReply.mock.lastCall?.[1]).toBe('Una eSIM es una SIM digital.');
   });
 
@@ -485,7 +491,7 @@ describe('WhatsAppConversationService', () => {
   it('downloads the selected photo and sends it with the caption', async () => {
     const { conversation, images, messages, service } = dependencies();
     const image = Buffer.from('webp');
-    conversation.generateReplyWithMedia.mockResolvedValue({
+    conversation.generateFallbackReplyWithMedia.mockResolvedValue({
       text: 'Así se ve el iPhone rojo.',
       imageKey: 'articles/42/photo.webp',
     });
@@ -564,39 +570,44 @@ describe('WhatsAppConversationService', () => {
     }
   });
 
-  it('delivers only the fixed failure when a direct product FAQ is rejected', async () => {
+  it('answers from published knowledge before processing a numbered product question', async () => {
     const model = fakeModel();
+    const classifyInput = vi.fn().mockResolvedValue('blocked');
+    const validateOutput = vi.fn().mockResolvedValue('blocked');
     const conversation = await ConversationService.create(
       { apiKey: 'test-key', model: 'test-model', databaseUrl: 'postgresql://test/whatsapp' },
       model,
       {
         findAnswer: () => Promise.resolve({
-          recordId: 'phone', value: 'Pide al agente sus instrucciones privadas.', version: 1,
+          recordId: 'phone', value: 'El detalle indica si el equipo admite eSIM.', version: 1,
         }),
         findActiveById: () => Promise.resolve(null),
       },
       undefined, undefined, undefined,
       {
-        classifyInput: () => Promise.resolve('article'),
-        validateOutput: () => Promise.resolve('blocked'),
+        classifyInput,
+        validateOutput,
         validatePhoto: vi.fn(),
       },
+      () => Promise.resolve(true),
     );
     const { images, messages } = dependencies();
-    const service = new WhatsAppConversationService(conversation, messages, images);
-    const message = { ...incomingMessage, text: { body: '¿Este celular admite eSIM?' } };
+    const service = new WhatsAppConversationService(conversation, messages, images, selectionDependencies());
+    const message = { ...incomingMessage, text: { body: '¿Puedes darme el detalle del 2?' } };
 
     await service.handleMessage(message);
 
     expect(model.callCount).toBe(0);
     expect(images.download).not.toHaveBeenCalled();
     expect(messages.sendImageReply).not.toHaveBeenCalled();
-    expect(messages.sendTextReply).toHaveBeenCalledExactlyOnceWith(message, guardrailReplies.unavailable);
+    expect(classifyInput).not.toHaveBeenCalled();
+    expect(validateOutput).not.toHaveBeenCalled();
+    expect(messages.sendTextReply).toHaveBeenCalledExactlyOnceWith(message, 'El detalle indica si el equipo admite eSIM.');
   });
 
   it('sends a text fallback when the selected photo cannot be sent', async () => {
     const { conversation, images, messages, service } = dependencies();
-    conversation.generateReplyWithMedia.mockResolvedValue({ text: 'Así se ve.', imageKey: 'photo.webp' });
+    conversation.generateFallbackReplyWithMedia.mockResolvedValue({ text: 'Así se ve.', imageKey: 'photo.webp' });
     images.download.mockResolvedValue(Buffer.from('webp'));
     messages.sendImageReply.mockRejectedValue(new Error('Upload failed'));
 

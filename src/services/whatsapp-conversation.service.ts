@@ -160,7 +160,7 @@ export class WhatsAppConversationService {
   private readonly queues = new Map<string, Promise<void>>();
 
   constructor(
-    private readonly conversation: Pick<ConversationService, 'generateReplyWithMedia'>,
+    private readonly conversation: Pick<ConversationService, 'tryKnowledgeReply' | 'generateFallbackReplyWithMedia'>,
     private readonly messages: Pick<WhatsAppMessageService, 'sendTextReply' | 'sendImageReply'>,
     private readonly images: Pick<S3ArticleImageStorage, 'download'>,
     private readonly selections?: SelectionRepository,
@@ -198,9 +198,10 @@ export class WhatsAppConversationService {
       return;
     }
 
+    const knowledgeReply = await this.conversation.tryKnowledgeReply(threadId, text);
     let current = await this.selections?.getCurrent(senderId);
     if (current?.pendingStep === 'offer_photo' && this.selections) {
-      const answer = photoOfferAnswer(text);
+      const answer = knowledgeReply === null ? photoOfferAnswer(text) : null;
       const { catalogDate, articleIds, selectedArticleId } = current;
       const consumed = await this.selections.updateFollowUp(senderId, current, {});
       if (answer) {
@@ -211,6 +212,11 @@ export class WhatsAppConversationService {
         return;
       }
       current = consumed ? { catalogDate, articleIds } : await this.selections.getCurrent(senderId);
+    }
+
+    if (knowledgeReply !== null) {
+      await this.sendLongReply(message, knowledgeReply);
+      return;
     }
 
     if (this.cart) {
@@ -239,11 +245,11 @@ export class WhatsAppConversationService {
     }
 
     const reply = this.selections
-      ? await this.conversation.generateReplyWithMedia(threadId, text, {
+      ? await this.conversation.generateFallbackReplyWithMedia(threadId, text, {
         numberedCatalog: current ? 'current' : 'missing',
         catalogDetailRequested: request.action === 'detail',
       })
-      : await this.conversation.generateReplyWithMedia(threadId, text);
+      : await this.conversation.generateFallbackReplyWithMedia(threadId, text);
     if (!reply.imageKey) {
       if (reply.catalogSelection) {
         await this.sendLongReply(message, reply.text);

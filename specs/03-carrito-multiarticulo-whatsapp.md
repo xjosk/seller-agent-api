@@ -1,6 +1,6 @@
 # SPEC 03 — Carrito de varios artículos por WhatsApp
 
-> **Estatus:** Aprobado
+> **Estatus:** Implementado
 > **Depende de:** SPEC 02\
 > **Fecha:** 2026-12-17
 
