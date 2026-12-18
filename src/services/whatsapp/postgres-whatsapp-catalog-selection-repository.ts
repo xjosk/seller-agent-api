@@ -22,8 +22,12 @@ interface WhatsAppCatalogSelectionRow {
   selected_article_id: string | null;
 }
 
+type OrderCloseAction = 'confirm' | 'cancel';
+export type OrderCloseIntent = 'explicit' | 'brief' | 'affirmative' | 'cancel-affirmative';
+
 interface OrderCloseAttempt {
   order_id: string | null;
+  action: OrderCloseAction;
   ignored: boolean;
   reply: string | null;
   sent: boolean;
@@ -35,42 +39,51 @@ export class PostgresWhatsAppCatalogSelectionRepository {
     private readonly now: () => Date = () => new Date(),
   ) {}
 
-  async expectOrderClose(senderId: string, orderId: string): Promise<void> {
+  async expectOrderClose(senderId: string, orderId: string, action: OrderCloseAction = 'confirm'): Promise<void> {
     await this.pool.query(`
-      INSERT INTO whatsapp_order_close_prompts (whatsapp_sender_id, order_id) VALUES ($1, $2)
-      ON CONFLICT (whatsapp_sender_id) DO UPDATE SET order_id = EXCLUDED.order_id
-    `, [senderId, orderId]);
+      INSERT INTO whatsapp_order_close_prompts (whatsapp_sender_id, order_id, action) VALUES ($1, $2, $3)
+      ON CONFLICT (whatsapp_sender_id) DO UPDATE SET order_id = EXCLUDED.order_id, action = EXCLUDED.action
+    `, [senderId, orderId, action]);
   }
 
   async clearOrderClosePrompt(senderId: string): Promise<void> {
     await this.pool.query('DELETE FROM whatsapp_order_close_prompts WHERE whatsapp_sender_id = $1', [senderId]);
   }
 
-  async beginOrderClose(senderId: string, messageId: string, explicit: boolean) {
+  async beginOrderClose(senderId: string, messageId: string, intent: OrderCloseIntent) {
     const [attempt] = await queryRows<OrderCloseAttempt>(this.pool, `
-      WITH attempt AS (
-        INSERT INTO whatsapp_order_close_attempts (whatsapp_sender_id, message_id, order_id, ignored)
-        SELECT $1, $2, target.order_id, NOT $3 AND target.order_id IS NULL
-        FROM (SELECT CASE WHEN $3 THEN (
-          SELECT id FROM orders WHERE whatsapp_sender_id = $1 AND status = 'pending'
-        ) ELSE (
-          SELECT order_id FROM whatsapp_order_close_prompts WHERE whatsapp_sender_id = $1
-        ) END AS order_id) AS target
+      WITH prompt AS (
+        SELECT order_id, action FROM whatsapp_order_close_prompts
+        WHERE whatsapp_sender_id = $1 AND (
+          $3 = 'affirmative' OR ($3 = 'brief' AND action = 'confirm')
+          OR ($3 = 'cancel-affirmative' AND action = 'cancel')
+        )
+        FOR UPDATE
+      ), target AS (
+        SELECT order_id, action FROM prompt
+        UNION ALL
+        SELECT id, 'confirm' FROM orders
+        WHERE $3 = 'explicit' AND whatsapp_sender_id = $1 AND status = 'pending'
+      ), attempt AS (
+        INSERT INTO whatsapp_order_close_attempts (whatsapp_sender_id, message_id, order_id, action, ignored)
+        SELECT $1, $2, target.order_id, COALESCE(target.action, 'confirm'),
+          $3 <> 'explicit' AND target.order_id IS NULL
+        FROM (VALUES (1)) AS incoming(event) LEFT JOIN target ON TRUE
         ON CONFLICT DO NOTHING
-        RETURNING order_id, ignored, reply, sent
+        RETURNING order_id, action, ignored, reply, sent
       ), consumed AS (
         DELETE FROM whatsapp_order_close_prompts USING attempt
         WHERE whatsapp_sender_id = $1 AND NOT attempt.ignored
       )
-      SELECT order_id, ignored, reply, sent FROM attempt
-    `, [senderId, messageId, explicit]);
+      SELECT order_id, action, ignored, reply, sent FROM attempt
+    `, [senderId, messageId, intent]);
     return attempt ? { attempt, created: true }
       : { attempt: await this.getOrderCloseAttempt(senderId, messageId), created: false };
   }
 
   async getOrderCloseAttempt(senderId: string, messageId: string): Promise<OrderCloseAttempt> {
     const [attempt] = await queryRows<OrderCloseAttempt>(this.pool, `
-      SELECT order_id, ignored, reply, sent FROM whatsapp_order_close_attempts
+      SELECT order_id, action, ignored, reply, sent FROM whatsapp_order_close_attempts
       WHERE whatsapp_sender_id = $1 AND message_id = $2
     `, [senderId, messageId]);
     if (!attempt) throw new Error('Missing WhatsApp order close attempt');

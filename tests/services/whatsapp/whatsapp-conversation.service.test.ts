@@ -66,28 +66,55 @@ function selectionDependencies() {
 
 describe('WhatsAppConversationService', () => {
   it.each([
-    ['Finaliza', false], ['Concluye', false], ['Quiero finalizar', false], ['Quiero concluir', false],
-    ['¡Finalízalo, por favor!', false], ['Concluyamos', false], ['Sí, termina el pedido', false],
-    ['De acuerdo', false], ['Quiero concluir mi pedido', true],
+    ['Finaliza', 'brief'], ['Concluye', 'brief'], ['Quiero finalizar', 'brief'], ['Quiero concluir', 'brief'],
+    ['¡Finalízalo, por favor!', 'brief'], ['Concluyamos', 'brief'], ['Sí, termina el pedido', 'brief'],
+    ['De acuerdo', 'affirmative'], ['Quiero concluir mi pedido', 'explicit'],
+    ['Sí, estoy seguro', 'cancel-affirmative'], ['Estoy de acuerdo', 'cancel-affirmative'],
     ['No quiero finalizar', null], ['¿Cómo finalizo?', null], ['Sí, si baja el precio', null],
-  ])('routes %s to order confirmation only as appropriate', async (body, explicit) => {
+  ])('routes %s to order confirmation only as appropriate', async (body, intent) => {
     const { conversation, messages, images } = dependencies();
     const selections = selectionDependencies();
-    const orders = { confirm: vi.fn(), addToPending: vi.fn(), getPending: vi.fn() };
+    const orders = { confirm: vi.fn(), cancel: vi.fn(), addToPending: vi.fn(), getPending: vi.fn() };
     const articles = { findById: vi.fn() };
     const service = new WhatsAppConversationService(conversation, messages, images, selections, { orders, articles });
     conversation.generateReply.mockResolvedValue('Otra consulta');
 
     await service.handleMessage({ ...incomingMessage, text: { body } });
 
-    if (explicit === null) {
+    if (intent === null) {
       expect(selections.beginOrderClose).not.toHaveBeenCalled();
     } else {
       expect(selections.beginOrderClose).toHaveBeenCalledExactlyOnceWith(
-        incomingMessage.from_user_id, incomingMessage.id, explicit,
+        incomingMessage.from_user_id, incomingMessage.id, intent,
       );
     }
     expect(orders.confirm).not.toHaveBeenCalled();
+    expect(orders.cancel).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    'Cancela mi pedido', 'Ya no requiero mi pedido', 'No quiero más mi pedido',
+    'No estoy interesado en continuar con mi pedido',
+  ])('asks for confirmation before acting on %s', async (body) => {
+    const { conversation, messages, images } = dependencies();
+    const selections = selectionDependencies();
+    const orders = {
+      confirm: vi.fn(), cancel: vi.fn(), addToPending: vi.fn(),
+      getPending: vi.fn().mockResolvedValue({ id: '42' }),
+    };
+    const service = new WhatsAppConversationService(
+      conversation, messages, images, selections, { orders, articles: { findById: vi.fn() } },
+    );
+    const message = { ...incomingMessage, text: { body } };
+
+    await service.handleMessage(message);
+
+    expect(messages.sendTextReply).toHaveBeenCalledExactlyOnceWith(
+      message, '¿Estás seguro que deseas borrar tu pedido? Esto hará que olvide nuestra conversación.',
+    );
+    expect(selections.expectOrderClose).toHaveBeenCalledExactlyOnceWith(incomingMessage.from_user_id, '42', 'cancel');
+    expect(orders.cancel).not.toHaveBeenCalled();
+    expect(conversation.deleteThread).not.toHaveBeenCalled();
   });
 
   it('uses the sent catalog order for selections and keeps an expired or ambiguous selection read-only', async () => {
@@ -140,6 +167,7 @@ describe('WhatsAppConversationService', () => {
         addToPending: vi.fn<OrderService['addToPending']>(),
         getPending: vi.fn<OrderService['getPending']>(),
         confirm: vi.fn<OrderService['confirm']>(),
+        cancel: vi.fn<OrderService['cancel']>(),
       },
       articles: { findById: vi.fn<ArticleRepository['findById']>() },
     };
@@ -282,6 +310,7 @@ describe('WhatsAppConversationService', () => {
         addToPending: vi.fn<OrderService['addToPending']>(),
         getPending: vi.fn<OrderService['getPending']>(),
         confirm: vi.fn<OrderService['confirm']>(),
+        cancel: vi.fn<OrderService['cancel']>(),
       },
       articles: { findById: vi.fn<ArticleRepository['findById']>().mockResolvedValue(article) },
     };
@@ -350,6 +379,7 @@ describe('WhatsAppConversationService', () => {
         getPending: vi.fn<OrderService['getPending']>().mockResolvedValue(null),
         addToPending: vi.fn<OrderService['addToPending']>(),
         confirm: vi.fn<OrderService['confirm']>(),
+        cancel: vi.fn<OrderService['cancel']>(),
       },
       articles: { findById: vi.fn<ArticleRepository['findById']>() },
     };

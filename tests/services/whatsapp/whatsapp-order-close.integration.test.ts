@@ -112,6 +112,39 @@ describe.skipIf(!databaseUrl)('WhatsApp order close with PostgreSQL', () => {
       expect(messages.sendTextReply.mock.lastCall?.[1]).toContain('ya no está disponible');
       expect(await selections.getCurrent(sender)).toEqual(selection);
       expect(await orders.getPending(sender)).toEqual(large.order);
+
+      conversation.deleteThread.mockClear();
+      await send('Mi pedido');
+      await send('Estoy de acuerdo');
+      await send('Cancela mi pedido');
+      await send('No');
+      await send('Sí, estoy seguro');
+      expect(await orders.getPending(sender)).toEqual(large.order);
+      await send('Cancela mi pedido');
+      await send('¿Cuántos artículos tengo?');
+      const expiredCancellation = event('Sí, estoy seguro');
+      await service.handleMessage(expiredCancellation);
+      await send('Cancela mi pedido');
+      await service.handleMessage(expiredCancellation);
+      expect(await orders.getPending(sender)).toEqual(large.order);
+      expect(conversation.deleteThread).not.toHaveBeenCalled();
+
+      service = createService();
+      const cancellation = event('Estoy de acuerdo');
+      conversation.deleteThread.mockRejectedValueOnce(new Error('Interrupted cancellation'));
+      await expect(service.handleMessage(cancellation)).rejects.toThrow('Interrupted cancellation');
+      expect(await orders.getById(sender, large.order.id)).toMatchObject({ status: 'cancelled' });
+      await service.handleMessage(cancellation);
+      expect(messages.sendTextReply.mock.lastCall).toEqual([cancellation, 'Tu pedido fue cancelado.']);
+      expect(await selections.getCurrent(sender)).toBeNull();
+      expect(await selections.getCurrent(otherSender)).toEqual(selection);
+      expect(conversation.deleteThread.mock.calls).toEqual([[`whatsapp:${sender}`], [`whatsapp:${sender}`]]);
+
+      await send('Cancela mi pedido');
+      expect(messages.sendTextReply.mock.lastCall?.[1]).toBe('No tienes un pedido pendiente para cancelar.');
+      const replacement = await orders.addToPending(sender, first);
+      await service.handleMessage(cancellation);
+      expect(await orders.getPending(sender)).toEqual(replacement.order);
     } finally {
       try {
         for (const table of ['whatsapp_order_close_attempts', 'whatsapp_order_close_prompts', 'whatsapp_catalog_selections', 'orders']) {

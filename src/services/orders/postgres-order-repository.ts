@@ -11,6 +11,7 @@ import {
   type AddToPendingResult,
   type OrderRepository,
   type OrderSummaryArticle,
+  type WhatsAppOrderCancellation,
   type WhatsAppOrderConfirmation,
 } from './order-repository.js';
 import { findLockedArticle, mapArticleRow } from '../articles/postgres-article-repository.js';
@@ -188,35 +189,38 @@ export class PostgresOrderRepository implements OrderRepository {
     return this.close(senderId, orderId, 'confirmed', confirmation);
   }
 
-  cancel(senderId: string, orderId: string): Promise<Order> {
-    return this.close(senderId, orderId, 'cancelled');
+  cancel(senderId: string, orderId: string, cancellation?: WhatsAppOrderCancellation): Promise<Order> {
+    return this.close(senderId, orderId, 'cancelled', cancellation && {
+      messageId: cancellation.messageId,
+      summarize: () => cancellation.reply,
+    });
   }
 
   private async close(
     senderId: string,
     orderId: string,
     status: Exclude<OrderStatus, 'pending'>,
-    confirmation?: WhatsAppOrderConfirmation,
+    whatsappReply?: WhatsAppOrderConfirmation,
   ): Promise<Order> {
     return withTransaction(this.pool, async (client) => {
       const order = await lockOrder(client, senderId, orderId);
-      if (order.status === status && !confirmation) return mapOrder(order);
+      if (order.status === status && !whatsappReply) return mapOrder(order);
       if (order.status !== 'pending') throw new OrderStateConflictError(orderId, order.status);
       const articles: OrderSummaryArticle[] = [];
       if (status === 'confirmed') {
         for (const item of order.items) {
           const row = await requireAvailableArticle(client, item.articleId);
-          if (confirmation) articles.push(mapArticleRow(row));
+          if (whatsappReply) articles.push(mapArticleRow(row));
         }
       }
-      if (confirmation) {
-        if (!articles.length) throw new OrderNotFoundError(orderId);
-        // Build the reply from the same locked items that are about to be confirmed.
-        const reply = confirmation.summarize(mapOrder(order), articles);
+      if (whatsappReply) {
+        if (status === 'confirmed' && !articles.length) throw new OrderNotFoundError(orderId);
+        // Store the WhatsApp reply and cleanup marker in the same transaction as the status change.
+        const reply = whatsappReply.summarize(mapOrder(order), articles);
         const result = await client.query(`
           UPDATE whatsapp_order_close_attempts SET reply = $4, needs_cleanup = TRUE
           WHERE whatsapp_sender_id = $1 AND message_id = $2 AND order_id = $3 AND reply IS NULL
-        `, [senderId, confirmation.messageId, orderId, reply]);
+        `, [senderId, whatsappReply.messageId, orderId, reply]);
         if (result.rowCount !== 1) throw new Error('Missing unresolved WhatsApp order close attempt');
       }
       const { rows: [row] } = await client.query<OrderRow>(`

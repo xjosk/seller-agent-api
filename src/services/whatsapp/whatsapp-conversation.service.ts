@@ -11,6 +11,7 @@ import {
 } from '../orders/order-repository.js';
 import type { OrderService } from '../orders/order.service.js';
 import type {
+  OrderCloseIntent,
   PostgresWhatsAppCatalogSelectionRepository,
   WhatsAppCatalogSelection,
 } from './postgres-whatsapp-catalog-selection-repository.js';
@@ -24,6 +25,9 @@ const unavailableArticleReply = 'Ese artículo ya no está disponible. Puedes el
 const continueReply = 'Puedes continuar con otra petición.';
 const photoOfferReply = '¿Quieres ver la foto del producto o continuar con otra petición?';
 const closeOrderQuestion = '¿Quieres finalizar tu pedido?';
+const cancelOrderQuestion = '¿Estás seguro que deseas borrar tu pedido? Esto hará que olvide nuestra conversación.';
+const cancelledOrderReply = 'Tu pedido fue cancelado.';
+const noOrderToCancelReply = 'No tienes un pedido pendiente para cancelar.';
 const noPendingOrderReply = 'No tienes un pedido pendiente con artículos para finalizar.';
 const unavailableOrderReply = 'Un artículo de tu pedido ya no está disponible. Tu pedido sigue pendiente para que puedas ajustarlo.';
 const oversizedOrderReply = 'El resumen completo no cabe en un solo mensaje de WhatsApp. Tu pedido sigue pendiente.';
@@ -56,11 +60,19 @@ const explicitOrderClose = new RegExp([
   '|(?:pasemos a (?:concluir|finalizar)|hagamos|finalicemos|confirmo)) ',
   `${ownOrderTarget}(?:,? por favor)?$`,
 ].join(''));
+const cancelOrderRequest = new RegExp([
+  '^(?:',
+  '(?:(?:quiero|deseo|quisiera|necesito|puedes|podrias) cancelar|cancela|cancelar|cancelemos)',
+  ` ${ownOrderTarget}`,
+  `|(?:ya no (?:requiero|necesito|quiero)(?: mas)?|no quiero(?: mas)?) ${ownOrderTarget}`,
+  `|(?:no (?:quiero|deseo)(?: seguir| continuar)|no (?:estoy|me encuentro) interesad[oa] en continuar) con ${ownOrderTarget}`,
+  ')(?:,? por favor)?$',
+].join(''));
 
 class OrderSummaryTooLongError extends Error {}
 
 interface WhatsAppCart {
-  readonly orders: Pick<OrderService, 'addToPending' | 'getPending' | 'confirm'>;
+  readonly orders: Pick<OrderService, 'addToPending' | 'getPending' | 'confirm' | 'cancel'>;
   readonly articles: Pick<ArticleRepository, 'findById'>;
 }
 
@@ -74,11 +86,14 @@ function normalizeText(text: string): string {
     .replace(/\s+/g, ' ');
 }
 
-function orderCloseIntent(text: string): 'explicit' | 'brief' | null {
+function orderCloseIntent(text: string): OrderCloseIntent | null {
   const input = normalizeText(text).replace(/^¡+|[.!]+$/g, '').trim();
   if (explicitOrderClose.test(input)) return 'explicit';
-  if (/^(?:si|adelante|dale|va|de acuerdo)(?:,? por favor)?$/.test(input) ||
-    briefOrderClose.test(input)) return 'brief';
+  if (/^(?:si|adelante|dale|va|de acuerdo)(?:,? por favor)?$/.test(input)) return 'affirmative';
+  if (/^(?:si[,\s]+)?(?:estoy segur[oa]|estoy de acuerdo)(?:,? por favor)?$/.test(input)) {
+    return 'cancel-affirmative';
+  }
+  if (briefOrderClose.test(input)) return 'brief';
   return null;
 }
 
@@ -235,11 +250,19 @@ export class WhatsAppConversationService {
       // Finish interrupted cleanup before this sender can start another conversation.
       await this.cleanClosedOrder(threadId, senderId, this.selections);
       const intent = message.type === 'text' && text ? orderCloseIntent(text) : null;
-      if (intent && await this.confirmOrder(message, threadId, senderId, intent, this.cart.orders, this.selections)) return;
+      if (intent && await this.closeOrder(message, threadId, senderId, intent, this.cart.orders, this.selections)) return;
     }
     await this.selections?.clearOrderClosePrompt(senderId);
     if (message.type !== 'text' || !text?.trim()) {
       await this.messages.sendTextReply(message, unsupportedContentReply);
+      return;
+    }
+
+    if (this.cart && this.selections &&
+      cancelOrderRequest.test(normalizeText(text).replace(/^[¡¿]+|[.!?]+$/g, '').trim())) {
+      const order = await this.cart.orders.getPending(senderId);
+      await this.messages.sendTextReply(message, order ? cancelOrderQuestion : noOrderToCancelReply);
+      if (order) await this.selections.expectOrderClose(senderId, order.id, 'cancel');
       return;
     }
 
@@ -316,20 +339,22 @@ export class WhatsAppConversationService {
     await this.sendPhoto(message, reply.imageKey, reply.text, 'Por ahora no pude mostrarte la foto.');
   }
 
-  private async confirmOrder(
+  private async closeOrder(
     message: WhatsAppMessage,
     threadId: string,
     senderId: string,
-    intent: 'explicit' | 'brief',
-    checkout: Pick<OrderService, 'confirm'>,
+    intent: OrderCloseIntent,
+    orders: Pick<OrderService, 'confirm' | 'cancel'>,
     selections: SelectionRepository,
   ): Promise<boolean> {
-    const { attempt, created } = await selections.beginOrderClose(senderId, message.id, intent === 'explicit');
+    const { attempt, created } = await selections.beginOrderClose(senderId, message.id, intent);
     if (attempt.ignored) return !created;
     if (attempt.sent) return true;
     let outcome = attempt;
     if (attempt.reply === null) {
-      const failure = await this.tryConfirmOrder(message.id, senderId, attempt.order_id, checkout);
+      const failure = attempt.action === 'cancel'
+        ? await this.tryCancelOrder(message.id, senderId, attempt.order_id, orders)
+        : await this.tryConfirmOrder(message.id, senderId, attempt.order_id, orders);
       if (failure) await selections.saveOrderCloseFailure(senderId, message.id, failure);
       outcome = await selections.getOrderCloseAttempt(senderId, message.id);
     }
@@ -339,6 +364,24 @@ export class WhatsAppConversationService {
       await selections.markOrderCloseSent(senderId, message.id);
     }
     return true;
+  }
+
+  private async tryCancelOrder(
+    messageId: string,
+    senderId: string,
+    orderId: string | null,
+    orders: Pick<OrderService, 'cancel'>,
+  ): Promise<string | null> {
+    if (!orderId) return noOrderToCancelReply;
+    try {
+      await orders.cancel(senderId, orderId, { messageId, reply: cancelledOrderReply });
+      return null;
+    } catch (error) {
+      if (error instanceof OrderNotFoundError || error instanceof OrderStateConflictError) {
+        return noOrderToCancelReply;
+      }
+      throw error;
+    }
   }
 
   private async tryConfirmOrder(

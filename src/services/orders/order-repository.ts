@@ -9,6 +9,11 @@ export interface WhatsAppOrderConfirmation {
   readonly summarize: (order: Order, articles: readonly OrderSummaryArticle[]) => string;
 }
 
+export interface WhatsAppOrderCancellation {
+  readonly messageId: string;
+  readonly reply: string;
+}
+
 export interface AddToPendingResult {
   readonly order: Order;
   readonly added: boolean;
@@ -22,7 +27,7 @@ export interface OrderRepository {
   list(senderId: string): Promise<readonly Order[]>;
   changeArticle(senderId: string, orderId: string, articleId: string, previousArticleId?: string): Promise<Order>;
   confirm(senderId: string, orderId: string, confirmation?: WhatsAppOrderConfirmation): Promise<Order>;
-  cancel(senderId: string, orderId: string): Promise<Order>;
+  cancel(senderId: string, orderId: string, cancellation?: WhatsAppOrderCancellation): Promise<Order>;
 }
 
 export class OrderItemConflictError extends Error {

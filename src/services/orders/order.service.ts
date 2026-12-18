@@ -1,5 +1,5 @@
 import type { Order } from '../../models/order.model.js';
-import type { AddToPendingResult, OrderRepository, WhatsAppOrderConfirmation } from './order-repository.js';
+import type { AddToPendingResult, OrderRepository, WhatsAppOrderCancellation, WhatsAppOrderConfirmation } from './order-repository.js';
 
 function validateSenderId(senderId: string): void {
   if (!senderId.trim()) throw new TypeError('WhatsApp sender ID must not be empty');
@@ -52,8 +52,10 @@ export class OrderService {
       : this.repository.confirm(senderId, orderId, confirmation);
   }
 
-  async cancel(senderId: string, orderId: string): Promise<Order> {
+  async cancel(senderId: string, orderId: string, cancellation?: WhatsAppOrderCancellation): Promise<Order> {
     validateSenderId(senderId);
-    return this.repository.cancel(senderId, orderId);
+    return cancellation === undefined
+      ? this.repository.cancel(senderId, orderId)
+      : this.repository.cancel(senderId, orderId, cancellation);
   }
 }
