@@ -1,7 +1,8 @@
 import type { Article } from '../models/article.model.js';
 import type { Order, OrderStatus } from '../models/order.model.js';
+import type { ArticleHeadingFields } from './article-heading.js';
 
-export type OrderSummaryArticle = Pick<Article, 'brand' | 'model' | 'variant' | 'priceMxn' | 'status'>;
+export type OrderSummaryArticle = ArticleHeadingFields & Pick<Article, 'brand' | 'variant' | 'priceMxn' | 'status'>;
 
 export interface WhatsAppOrderConfirmation {
   readonly messageId: string;

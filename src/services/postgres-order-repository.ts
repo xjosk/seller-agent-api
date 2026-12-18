@@ -13,7 +13,7 @@ import {
   type OrderSummaryArticle,
   type WhatsAppOrderConfirmation,
 } from './order-repository.js';
-import { findLockedArticle } from './postgres-article-repository.js';
+import { findLockedArticle, mapArticleRow } from './postgres-article-repository.js';
 import { queryRows, withTransaction, type PostgresPool } from './postgres-database.js';
 
 interface OrderRow {
@@ -205,8 +205,8 @@ export class PostgresOrderRepository implements OrderRepository {
       const articles: OrderSummaryArticle[] = [];
       if (status === 'confirmed') {
         for (const item of order.items) {
-          const { brand, model, variant, price_mxn: priceMxn, status } = await requireAvailableArticle(client, item.articleId);
-          articles.push({ brand, model, variant, priceMxn, status });
+          const row = await requireAvailableArticle(client, item.articleId);
+          if (confirmation) articles.push(mapArticleRow(row));
         }
       }
       if (confirmation) {

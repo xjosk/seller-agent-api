@@ -944,7 +944,7 @@ describe('ConversationService', () => {
     );
 
     await expect(service.generateReplyWithMedia('whatsapp:sender', 'Muéstrame el iPhone rojo'))
-      .resolves.toEqual({ text: 'Así se ve el iPhone rojo.', imageKey: key });
+      .resolves.toEqual({ text: 'iPhone', imageKey: key });
     await expect(service.generateReplyWithMedia('whatsapp:sender', 'Mándame la foto otra vez'))
       .resolves.toEqual({ text: guardrailReplies.unavailable });
   });

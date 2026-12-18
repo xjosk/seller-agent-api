@@ -15,17 +15,24 @@ const searchDailyArticlesSchema = z.object({
 });
 
 export const dailyArticleCatalogToolName = 'search_daily_articles';
+export const catalogHeadingArticleSchema = z.object({
+  id: articleIdSchema,
+  brand: z.string().optional(),
+  productLine: z.string().nullish(),
+  model: z.string(),
+  variant: z.string().nullish(),
+  generation: z.string().nullish(),
+  batteryPercentage: z.number().nullish(),
+  batteryMah: z.number().nullish(),
+  batteryLifeHours: z.number().nullish(),
+  priceMxn: z.string().optional(),
+});
+
 const catalogResultSchema = z.discriminatedUnion('status', [
   z.object({
     status: z.literal('ok'),
     date: z.iso.date(),
-    articles: z.array(z.object({
-      id: articleIdSchema,
-      brand: z.string().optional(),
-      model: z.string(),
-      variant: z.string().nullable().optional(),
-      priceMxn: z.string().optional(),
-    })),
+    articles: z.array(catalogHeadingArticleSchema),
     total: z.number(),
     page: z.number(),
     detailsOnly: z.boolean().optional(),

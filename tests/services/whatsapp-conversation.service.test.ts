@@ -561,7 +561,11 @@ describe('WhatsAppConversationService', () => {
         tool_calls: [{ name: 'search_daily_articles', args: {}, id: 'photo-search' }],
       }))
       .respond(new AIMessage(`${caption}\n[photo:${id}]`));
-    const article = { id: '42', model: 'iPhone', variant: 'rojo' };
+    const article = {
+      id: '42', brand: 'Apple', productLine: 'iPhone', model: '15', variant: 'rojo',
+      generation: '15', batteryPercentage: 92, priceMxn: '12500',
+    };
+    const heading = 'Apple iPhone 15 rojo — Generación: 15 — Batería: 92 % — $12,500.00 MXN';
     const catalog = {
       list: vi.fn().mockResolvedValue({
         articles: [{ ...article, images: [{ id, key }] }],
@@ -589,7 +593,7 @@ describe('WhatsAppConversationService', () => {
 
     expect(validateOutput).toHaveBeenCalledExactlyOnceWith({
       request: body,
-      candidate: caption,
+      candidate: heading,
       evidence: [expect.stringContaining(id)],
     });
     if (outputDecision === 'approved') {
@@ -601,7 +605,7 @@ describe('WhatsAppConversationService', () => {
     }
     if (outputDecision === 'approved' && photoDecision === 'approved') {
       expect(images.download).toHaveBeenCalledExactlyOnceWith(key);
-      expect(messages.sendImageReply).toHaveBeenCalledExactlyOnceWith(message, image, caption);
+      expect(messages.sendImageReply).toHaveBeenCalledExactlyOnceWith(message, image, heading);
       expect(messages.sendTextReply).not.toHaveBeenCalled();
     } else {
       expect(images.download).not.toHaveBeenCalled();

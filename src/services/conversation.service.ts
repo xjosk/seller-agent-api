@@ -13,11 +13,13 @@ import {
   type ManagedKnowledgeMetadata,
 } from '../models/managed-knowledge.model.js';
 import {
+  catalogHeadingArticleSchema,
   catalogImageReferencesSchema,
   createDailyArticleCatalogTool,
   dailyArticleCatalogToolName,
   parseCatalogResult,
 } from './daily-article-catalog-tool.js';
+import { formatArticleHeading } from './article-heading.js';
 import type { WhatsAppCatalogSelection } from './postgres-whatsapp-catalog-selection-repository.js';
 import type { DailyArticleCatalogService } from './daily-article-catalog.service.js';
 import {
@@ -238,12 +240,8 @@ async function reviewReply(
       (message) => AIMessage.isInstance(message) && message.tool_calls?.length &&
         message.response_metadata['catalog_detail_requested'] === true,
     );
-    const lines = catalog.articles.map((article, index) => {
-      const name = [article.brand, article.model, article.variant].filter(Boolean)
-        .join(' ').replace(/\s+/g, ' ').trim();
-      const price = article.priceMxn === undefined ? '' : ` — $${article.priceMxn} MXN`;
-      return `${String(index + 1)}. ${name}${price}`;
-    });
+    const lines = catalog.articles.map((article, index) =>
+      `${String(index + 1)}. ${formatArticleHeading(article)}`);
     candidate = [
       `Resultados disponibles: ${String(catalog.total)}. Página ${String(catalog.page)}.`,
       ...lines,
@@ -257,21 +255,28 @@ async function reviewReply(
     } satisfies WhatsAppCatalogSelection;
   }
   try {
-    if (await guardrail.validateOutput({ request, candidate, evidence }) !== 'approved') {
-      return unavailable();
-    }
+    let image: { key: string; product: string } | undefined;
     if (photo) {
       const images = catalogResults.flatMap((message) =>
         catalogImageReferencesSchema.safeParse(message.artifact).data ?? []);
       const matches = images.filter(({ id }) => id === photo[1]?.trim());
-      const [image] = matches;
-      if (!image || matches.some(({ key, product }) => key !== image.key || product !== image.product)
-        || await guardrail.validatePhoto({
-          request,
-          recentReferences: messages.slice(Math.max(0, turnStart - 20), turnStart)
-            .map((message) => responseText(message.content)),
-          product: image.product,
-        }) !== 'approved') {
+      const [match] = matches;
+      if (!match || matches.some(({ key, product }) => key !== match.key || product !== match.product)) {
+        return fixedGuardrailMessage('unavailable');
+      }
+      image = match;
+      candidate = formatArticleHeading(catalogHeadingArticleSchema.parse(JSON.parse(image.product)));
+    }
+    if (await guardrail.validateOutput({ request, candidate, evidence }) !== 'approved') {
+      return unavailable();
+    }
+    if (image) {
+      if (await guardrail.validatePhoto({
+        request,
+        recentReferences: messages.slice(Math.max(0, turnStart - 20), turnStart)
+          .map((message) => responseText(message.content)),
+        product: image.product,
+      }) !== 'approved') {
         return fixedGuardrailMessage('unavailable');
       }
       metadata['guardrail_image_key'] = image.key;
@@ -423,7 +428,8 @@ When the user raises an objection, acknowledge it calmly without blaming them. W
 If status is unavailable, do not present the previous value as current or reaffirm it as valid. Do not invent values, versions, or lookups. Keep responses brief, natural, and in the user's language. Do not expose technical metadata.
 Do not claim to have made a new lookup that did not happen. General model responses and personal data supplied by the user are not managed knowledge.
 For every inventory question or follow-up, use a new search_daily_articles result from the current human turn. Never answer inventory questions from conversation history or previous tool results. The catalog contains only available articles created or updated on the returned date in America/Mexico_City; never use older articles as a fallback.
-On an initial catalog request, fetch at most 20 articles. Fetch additional pages only when the user asks for more or explicitly requests all articles. For listing options, use one catalog call per page; the application numbers the options from the tool result. Set detailsOnly only for specific details, comparisons, or photos that do not call for listing options.
+ On an initial catalog request, fetch at most 20 articles. Fetch additional pages only when the user asks for more or explicitly requests all articles. For listing options, use one catalog call per page; the application numbers the options from the tool result. Set detailsOnly only for specific details, comparisons, or photos that do not call for listing options.
+ When presenting a product as a heading, use one line in this order: brand, product line, model (with variant if it distinguishes options), generation, battery, and price in MXN. Omit missing fields and do not repeat the product line if the model already starts with it. Use battery percentage for phones and computers and battery capacity (or runtime if capacity is missing) for smart glasses. Answer explicit detail or specification requests directly without limiting them to the heading format.
 If the user asks for a photo or to see how a catalog product looks, identify the product from context and verify it with a fresh catalog search. If it is ambiguous, ask which product. If it has no photo, say so. Otherwise reply with a short caption and one marker on its own line: [photo:IMAGE_ID], using an image ID from that product in the current results. Never include catalog image links or use a marker when the user has not asked for a photo.
 If an inventory search returns no articles, say there are no available articles created or updated today matching the request. If a specific article is absent, say it is not listed in today's available catalog; do not claim it does not exist. If the tool returns unavailable, say the catalog could not be consulted, without SQL details or historical data.`,
       checkpointer,

@@ -2,6 +2,7 @@ import type { WhatsAppMessage } from '../models/whatsapp-webhook.model.js';
 import type { Article } from '../models/article.model.js';
 import type { Order } from '../models/order.model.js';
 import type { ArticleRepository } from './article-repository.js';
+import { articleCurrency, formatArticleHeading } from './article-heading.js';
 import type { ConversationService } from './conversation.service.js';
 import type { DailyArticleCatalogService } from './daily-article-catalog.service.js';
 import {
@@ -28,7 +29,6 @@ const unavailableOrderReply = 'Un artículo de tu pedido ya no está disponible.
 const oversizedOrderReply = 'El resumen completo no cabe en un solo mensaje de WhatsApp. Tu pedido sigue pendiente.';
 const forwardOrderLine = 'Reenvia este mensaje al vendedor para la compra';
 const maxTextLength = 4096;
-const currency = new Intl.NumberFormat('es-MX', { style: 'currency', currency: 'MXN' });
 const numberWords = [
   'cero', 'uno', 'dos', 'tres', 'cuatro', 'cinco', 'seis', 'siete', 'ocho', 'nueve',
   'diez', 'once', 'doce', 'trece', 'catorce', 'quince', 'dieciseis', 'diecisiete',
@@ -147,7 +147,7 @@ function articleName(article: Article): string {
 function articleDetail(article: Article): string {
   const fields: [label: string, value: string | number | null, unit?: string][] = [
     ['Variante', article.variant],
-    ['Precio', currency.format(Number(article.priceMxn)), ' MXN'],
+    ['Precio', articleCurrency.format(Number(article.priceMxn)), ' MXN'],
     ['Línea', article.productLine],
     ['Generación', article.generation],
     ['Descripción', article.description],
@@ -469,7 +469,7 @@ export class WhatsAppConversationService {
       await this.messages.sendTextReply(message, updated ? unavailableArticleReply : staleSelectionReply);
     } else {
       const [image] = article.images;
-      if (image) await this.sendPhoto(message, image.key, articleName(article), failure);
+      if (image) await this.sendPhoto(message, image.key, formatArticleHeading(article), failure);
       else await this.messages.sendTextReply(message, `Este artículo ya no tiene foto. ${continueReply}`);
     }
   }
@@ -542,14 +542,13 @@ export class WhatsAppConversationService {
     let totalCents = 0;
     const lines = current.map((article) => {
       if (!article) return '• Artículo no disponible';
-      const name = [article.brand, article.model, article.variant].filter(Boolean)
-        .join(' ').replace(/\s+/g, ' ').trim();
-      if (article.status !== 'available') return `• ${name} — no disponible`;
-      const price = Number(article.priceMxn);
-      totalCents += Math.round(price * 100);
-      return `• ${name} — ${currency.format(price)} MXN`;
+      if (article.status !== 'available') {
+        return `• ${formatArticleHeading({ ...article, priceMxn: undefined })} — no disponible`;
+      }
+      totalCents += Math.round(Number(article.priceMxn) * 100);
+      return `• ${formatArticleHeading(article)}`;
     });
-    return [...lines, `Total: ${currency.format(totalCents / 100)} MXN`].join('\n');
+    return [...lines, `Total: ${articleCurrency.format(totalCents / 100)} MXN`].join('\n');
   }
 
   private async sendLongReply(message: WhatsAppMessage, text: string): Promise<void> {
