@@ -23,6 +23,7 @@ const photoReview = {
 describe('LlmConversationGuardrail', () => {
   it.each([
     ['article', '¿Este equipo es compatible con mi iPad?'],
+    ['greeting', '¡Hola!'],
     ['courtesy', '¡Gracias!'],
     ['tablet', '¿Venden iPads?'],
     ['seller', 'cómo hago el pago'],

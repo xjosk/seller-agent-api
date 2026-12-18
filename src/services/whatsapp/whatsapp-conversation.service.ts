@@ -1,10 +1,10 @@
 import type { WhatsAppMessage } from '../../models/whatsapp-webhook.model.js';
 import type { Article } from '../../models/article.model.js';
-import type { Faq } from '../../models/faq.model.js';
 import type { Order } from '../../models/order.model.js';
 import type { ArticleRepository } from '../articles/article-repository.js';
 import { articleCurrency, formatArticleHeading } from '../articles/article-heading.js';
 import type { ConversationService } from '../conversation/conversation.service.js';
+import { guardrailReplies } from '../conversation/conversation-guardrail.service.js';
 import type { FaqRepository } from '../faq/faq-repository.js';
 import type { DailyArticleCatalogService } from '../articles/catalog/daily-article-catalog.service.js';
 import {
@@ -238,11 +238,13 @@ export class WhatsAppConversationService {
       .then(async () => {
         if (this.cart && this.selections) await this.cleanClosedOrder(threadId, senderId, this.selections);
         const firstTurn = this.faqs !== undefined && !await this.conversation.hasActiveThread(threadId);
-        const handledClose = await this.processMessage(message, threadId, senderId);
-        if (!handledClose && this.faqs) {
-          const questions = firstTurn ? await this.faqs.listActive().catch(() => []) : undefined;
-          await this.sendGuide(message, senderId, questions);
-          if (firstTurn) await this.conversation.ensureThread(threadId);
+        const outcome = await this.processMessage(message, threadId, senderId, firstTurn);
+        if (firstTurn && outcome !== 'orderClose') {
+          if (outcome !== 'suggestions') {
+            const current = await this.selections?.getCurrent(senderId);
+            await this.sendSuggestions(message, senderId, current, guardrailReplies.greeting, true);
+          }
+          await this.conversation.ensureThread(threadId);
         }
       });
     this.queues.set(threadId, currentTurn);
@@ -256,42 +258,18 @@ export class WhatsAppConversationService {
     }
   }
 
-  private async sendGuide(message: WhatsAppMessage, senderId: string, faqs?: readonly Faq[]): Promise<void> {
-    const [current, order] = await Promise.all([
-      this.selections?.getCurrent(senderId),
-      this.cart?.orders.getPending(senderId),
-    ]);
-    const commands = ['«Ver catálogo» (o indica el modelo que buscas)'];
-    if (current) {
-      commands.push('«Más opciones»', '«Detalle del 1» (cambia 1 por el número del artículo)');
-      if (this.cart) commands.push('«Agregar el 1» (cambia 1 por el número del artículo)');
-      if (current.pendingStep === 'choose_action') commands.push('«Detalle»', '«Agregar»');
-      if (current.pendingStep === 'choose_detail_number' || current.pendingStep === 'choose_add_number') {
-        commands.push(`Un solo número del 1 al ${String(current.articleIds.length)}`);
-      }
-      if (current.pendingStep === 'offer_photo') commands.push('«Ver foto»', '«Continuar»');
-    }
-    if (order) commands.push('«Ver mi pedido»', '«Quiero finalizar mi pedido»', '«Cancelar mi pedido»');
-    const questions = [...new Set(faqs?.flatMap(({ question, alternativeQuestions }) => [question, ...alternativeQuestions]))];
-    await this.sendLongReply(message, [
-      ...(faqs ? ['¡Hola! Soy un asistente virtual en fase experimental. Necesito instrucciones muy específicas y en cada turno te diré qué puedes escribir.'] : []),
-      'Para obtener mejores resultados, puedes usar estas sugerencias o escribir con tus propias palabras:',
-      ...commands.map((command) => `• ${command}`),
-      ...(questions.length ? ['Ejemplos de preguntas frecuentes:',
-        ...questions.map((question) => `• ${question}`)] : []),
-    ].join('\n'));
-  }
-
   private async processMessage(
     message: WhatsAppMessage,
     threadId: string,
     senderId: string,
-  ): Promise<true | undefined> {
+    firstTurn: boolean,
+  ): Promise<'suggestions' | 'orderClose' | undefined> {
     const text = message.text?.body;
     if (this.cart && this.selections) {
       const intent = message.type === 'text' && text ? orderCloseIntent(text) : null;
-      if (intent && await this.closeOrder(message, threadId, senderId, intent, this.cart.orders, this.selections)) {
-        return true;
+      if (intent) {
+        const close = await this.closeOrder(message, threadId, senderId, intent, this.cart.orders, this.selections);
+        if (close) return close === 'sent' ? undefined : 'orderClose';
       }
     }
     await this.selections?.clearOrderClosePrompt(senderId);
@@ -362,6 +340,15 @@ export class WhatsAppConversationService {
         catalogDetailRequested: request.action === 'detail',
       })
       : await this.conversation.generateFallbackReplyWithMedia(threadId, text);
+    if (reply.guardrailDecision) {
+      const intro = reply.guardrailDecision === 'blocked' || reply.guardrailDecision === 'unavailable'
+        ? undefined : reply.text;
+      const welcome = firstTurn && reply.guardrailDecision !== 'greeting'
+        ? [guardrailReplies.greeting, intro].filter(Boolean).join('\n\n')
+        : intro;
+      await this.sendSuggestions(message, senderId, current, welcome, firstTurn);
+      return 'suggestions';
+    }
     if (!reply.imageKey) {
       if (reply.catalogSelection) {
         await this.sendLongReply(message, reply.text);
@@ -384,6 +371,37 @@ export class WhatsAppConversationService {
     return undefined;
   }
 
+  private async sendSuggestions(
+    message: WhatsAppMessage,
+    senderId: string,
+    current: WhatsAppCatalogSelection | null | undefined,
+    intro?: string,
+    includeFaqs = false,
+  ): Promise<void> {
+    const commands = ['«Ver catálogo» (o indica el modelo que buscas)'];
+    if (current) {
+      commands.push('«Detalle del 1» (cambia 1 por el número del artículo)');
+      if (this.cart) commands.push('«Agregar el 1» (cambia 1 por el número del artículo)');
+      if (current.pendingStep === 'choose_action' && this.cart) commands.push('«Detalle»', '«Agregar»');
+      if (current.pendingStep === 'choose_detail_number' || current.pendingStep === 'choose_add_number') {
+        commands.push(`Un solo número del 1 al ${String(current.articleIds.length)}`);
+      }
+    }
+    if (await this.cart?.orders.getPending(senderId)) {
+      commands.push('«Ver mi pedido»', '«Quiero finalizar mi pedido»', '«Cancelar mi pedido»');
+    }
+    const faqs = includeFaqs ? await this.faqs?.listActive().catch(() => []) : undefined;
+    const questions = [...new Set(faqs?.flatMap(({ question, alternativeQuestions }) =>
+      [...new Set([question, ...alternativeQuestions].map((text) => text.trim()).filter(Boolean))].slice(0, 2),
+    ))];
+    await this.sendLongReply(message, [
+      ...(intro ? [intro, ''] : []),
+      'Puedes usar estas sugerencias o escribir con tus propias palabras:',
+      ...commands.map((command) => `• ${command}`),
+      ...(questions.length ? ['', 'Ejemplos de preguntas frecuentes:', ...questions.map((question) => `• ${question}`)] : []),
+    ].join('\n'));
+  }
+
   private async closeOrder(
     message: WhatsAppMessage,
     threadId: string,
@@ -391,10 +409,10 @@ export class WhatsAppConversationService {
     intent: OrderCloseIntent,
     orders: Pick<OrderService, 'confirm' | 'cancel'>,
     selections: SelectionRepository,
-  ): Promise<boolean> {
+  ): Promise<'sent' | 'handled' | false> {
     const { attempt, created } = await selections.beginOrderClose(senderId, message.id, intent);
-    if (attempt.ignored) return !created;
-    if (attempt.sent) return true;
+    if (attempt.ignored) return created ? false : 'handled';
+    if (attempt.sent) return 'handled';
     let outcome = attempt;
     if (attempt.reply === null) {
       const failure = attempt.action === 'cancel'
@@ -407,9 +425,9 @@ export class WhatsAppConversationService {
     if (!outcome.sent && outcome.reply !== null) {
       await this.messages.sendTextReply(message, outcome.reply);
       await selections.markOrderCloseSent(senderId, message.id);
-      if (this.faqs) await this.sendGuide(message, senderId);
+      return 'sent';
     }
-    return true;
+    return 'handled';
   }
 
   private async tryCancelOrder(

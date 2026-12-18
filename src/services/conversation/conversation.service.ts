@@ -42,6 +42,7 @@ export interface ConversationServiceConfig {
 
 export interface ConversationReply {
   readonly text: string;
+  readonly guardrailDecision?: Exclude<GuardrailInputDecision, 'article'>;
   readonly imageKey?: string;
   readonly catalogSelection?: WhatsAppCatalogSelection;
   readonly catalogSearchMiss?: true;
@@ -329,6 +330,7 @@ function commercialRoutingMiddleware(
           return fixedGuardrailMessage(decision);
         case 'tablet':
         case 'seller':
+        case 'greeting':
         case 'courtesy':
         case 'blocked':
           return fixedGuardrailMessage(decision);
@@ -482,7 +484,7 @@ If an inventory search returns no articles, say there are no available articles 
     );
     const lastMessage = result.messages.at(-1);
     if (!lastMessage || lastMessage.type !== 'ai') {
-      return { text: guardrailReplies.unavailable };
+      return { text: guardrailReplies.unavailable, guardrailDecision: 'unavailable' };
     }
     const textReply = responseText(lastMessage.content);
     if (lastMessage.response_metadata['managed_knowledge_direct'] === true) return { text: textReply };
@@ -500,10 +502,10 @@ If an inventory search returns no articles, say there are no available articles 
       if (catalogSelection) return { text: textReply, catalogSelection };
       return { text: textReply };
     }
-    return {
-      text: lastMessage.response_metadata['guardrail_fixed'] !== undefined
-        ? textReply
-        : guardrailReplies.unavailable,
-    };
+    const guardrailDecision = lastMessage.response_metadata['guardrail_fixed'] as
+      ConversationReply['guardrailDecision'];
+    return guardrailDecision
+      ? { text: textReply, guardrailDecision }
+      : { text: guardrailReplies.unavailable, guardrailDecision: 'unavailable' };
   }
 }

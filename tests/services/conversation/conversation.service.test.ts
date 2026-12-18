@@ -106,7 +106,7 @@ describe('ConversationService', () => {
     );
 
     await expect(service.generateReplyWithMedia('whatsapp:sender', message))
-      .resolves.toEqual({ text: guardrailReplies[expected] });
+      .resolves.toEqual({ text: guardrailReplies[expected], guardrailDecision: expected });
     expect(classifyInput).toHaveBeenCalledWith(message, []);
     expect(classify).not.toHaveBeenCalled();
     if (searchesFaq) expect(findAnswer).toHaveBeenCalledExactlyOnceWith(message);
@@ -361,7 +361,7 @@ describe('ConversationService', () => {
     );
 
     await expect(service.generateReplyWithMedia('whatsapp:sender', '¿Qué lentes tienen cámara?'))
-      .resolves.toEqual({ text: guardrailReplies.unavailable });
+      .resolves.toEqual({ text: guardrailReplies.unavailable, guardrailDecision: 'unavailable' });
     expect(validateOutput).toHaveBeenCalledWith({
       request: '¿Qué lentes tienen cámara?',
       candidate,
@@ -946,7 +946,7 @@ describe('ConversationService', () => {
     await expect(service.generateReplyWithMedia('whatsapp:sender', 'Muéstrame el iPhone rojo'))
       .resolves.toEqual({ text: 'iPhone', imageKey: key });
     await expect(service.generateReplyWithMedia('whatsapp:sender', 'Mándame la foto otra vez'))
-      .resolves.toEqual({ text: guardrailReplies.unavailable });
+      .resolves.toEqual({ text: guardrailReplies.unavailable, guardrailDecision: 'unavailable' });
   });
 
   it('asks for clarification without accessing data or generating when inventory intent is unknown', async () => {
