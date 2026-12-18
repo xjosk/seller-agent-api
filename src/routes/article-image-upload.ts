@@ -1,6 +1,6 @@
 import type { RequestHandler } from 'express';
 import multer from 'multer';
-import { MAX_IMAGE_FILE_BYTES } from '../services/article-image-processor.js';
+import { MAX_IMAGE_FILE_BYTES } from '../services/articles/images/article-image-processor.js';
 
 export const articleImageUpload: RequestHandler = multer({
   storage: multer.memoryStorage(),

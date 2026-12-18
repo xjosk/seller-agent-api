@@ -11,7 +11,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "dev": "tsx watch --env-file=.env src/main.ts",
-    "migrate": "tsx --env-file=.env src/services/migrate.ts",
+    "migrate": "tsx --env-file=.env src/services/database/migrate.ts",
     "start": "node --env-file=.env dist/main.js",
     "auth": "pnpm dlx auth@1.7.30",
     "test": "vitest run",

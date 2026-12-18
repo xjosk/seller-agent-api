@@ -3,21 +3,21 @@ import request from 'supertest';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../../src/app.js';
 import type { Article } from '../../src/models/article.model.js';
-import type { ArticlePage } from '../../src/services/article-repository.js';
+import type { ArticlePage } from '../../src/services/articles/article-repository.js';
 import type {
   AdminAuthenticationResult,
   AdminAuthService,
-} from '../../src/services/admin-auth.service.js';
+} from '../../src/services/auth/admin-auth.service.js';
 import {
   ArticleAdministrationService,
   type ArticleAuditEvent,
-} from '../../src/services/article-administration.service.js';
-import { PostgresArticleRepository } from '../../src/services/postgres-article-repository.js';
+} from '../../src/services/articles/article-administration.service.js';
+import { PostgresArticleRepository } from '../../src/services/articles/postgres-article-repository.js';
 import {
   createPostgresPool,
   migratePostgres,
   type PostgresPool,
-} from '../../src/services/postgres-database.js';
+} from '../../src/services/database/postgres-database.js';
 
 const databaseUrl = process.env['TEST_DATABASE_URL'];
 const describePostgres = databaseUrl ? describe : describe.skip;

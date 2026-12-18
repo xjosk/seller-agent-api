@@ -5,9 +5,9 @@ import { createApp } from '../../src/app.js';
 import type {
   AdminAuthenticationResult,
   AdminAuthService,
-} from '../../src/services/admin-auth.service.js';
-import type { ArticleAdministrationService } from '../../src/services/article-administration.service.js';
-import { ArticleInferenceService } from '../../src/services/article-inference.service.js';
+} from '../../src/services/auth/admin-auth.service.js';
+import type { ArticleAdministrationService } from '../../src/services/articles/article-administration.service.js';
+import { ArticleInferenceService } from '../../src/services/articles/article-inference.service.js';
 
 const path = '/api/admin/articles/infer';
 const common = {

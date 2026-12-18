@@ -10,22 +10,22 @@ import {
   updateArticleSchema,
 } from '../models/article.model.js';
 import { toPublicArticle, toPublicArticlePage } from '../models/article-public.model.js';
-import type { AdminAuthService } from '../services/admin-auth.service.js';
+import type { AdminAuthService } from '../services/auth/admin-auth.service.js';
 import {
   ArticleNotFoundError,
   ArticleTypeChangeError,
   type ArticleAdministrationService,
-} from '../services/article-administration.service.js';
+} from '../services/articles/article-administration.service.js';
 import {
   ArticleIdConflictError,
   ArticleImageLimitError,
   ArticleImageNotFoundError,
   ArticleReferencedByOrderError,
-} from '../services/article-repository.js';
+} from '../services/articles/article-repository.js';
 import { articleImageUpload } from './article-image-upload.js';
-import { InvalidArticleImageError } from '../services/article-image-processor.js';
-import { ArticleImageStorageUnavailableError } from '../services/article-image-storage.js';
-import { ArticleInferenceError, type ArticleInferenceService } from '../services/article-inference.service.js';
+import { InvalidArticleImageError } from '../services/articles/images/article-image-processor.js';
+import { ArticleImageStorageUnavailableError } from '../services/articles/images/article-image-storage.js';
+import { ArticleInferenceError, type ArticleInferenceService } from '../services/articles/article-inference.service.js';
 
 export function createArticleAdminRouter(
   administration: ArticleAdministrationService,

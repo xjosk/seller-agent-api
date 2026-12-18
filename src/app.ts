@@ -12,11 +12,11 @@ import {
 } from './routes/whatsapp-webhook.routes.js';
 import { createFaqAdminRouter } from './routes/faq-admin.routes.js';
 import { createArticleAdminRouter } from './routes/article-admin.routes.js';
-import type { AdminAuthService } from './services/admin-auth.service.js';
-import type { ArticleAdministrationService } from './services/article-administration.service.js';
-import type { ArticleInferenceService } from './services/article-inference.service.js';
-import type { FaqAdministrationService } from './services/faq-administration.service.js';
-import { WhatsAppWebhookService } from './services/whatsapp-webhook.service.js';
+import type { AdminAuthService } from './services/auth/admin-auth.service.js';
+import type { ArticleAdministrationService } from './services/articles/article-administration.service.js';
+import type { ArticleInferenceService } from './services/articles/article-inference.service.js';
+import type { FaqAdministrationService } from './services/faq/faq-administration.service.js';
+import { WhatsAppWebhookService } from './services/whatsapp/whatsapp-webhook.service.js';
 
 export interface CreateAppOptions {
   readonly whatsApp: WhatsAppWebhookConfig;

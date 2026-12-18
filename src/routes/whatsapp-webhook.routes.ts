@@ -1,8 +1,8 @@
 import express, { Router } from 'express';
 import type { RequestHandler } from 'express';
 import { whatsAppWebhookSchema } from '../models/whatsapp-webhook.model.js';
-import { isValidWhatsAppSignature } from '../services/whatsapp-signature.service.js';
-import type { WhatsAppWebhookService } from '../services/whatsapp-webhook.service.js';
+import { isValidWhatsAppSignature } from '../services/whatsapp/whatsapp-signature.service.js';
+import type { WhatsAppWebhookService } from '../services/whatsapp/whatsapp-webhook.service.js';
 
 export interface WhatsAppWebhookConfig {
   readonly verifyToken: string;

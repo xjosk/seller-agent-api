@@ -2,15 +2,15 @@ import express from 'express';
 import request from 'supertest';
 import { describe, expect, it, vi } from 'vitest';
 import { createFaqAdminRouter } from '../../src/routes/faq-admin.routes.js';
-import { AdminAuthService } from '../../src/services/admin-auth.service.js';
-import { FaqAdministrationService } from '../../src/services/faq-administration.service.js';
-import { SemanticFaqKnowledgeBase } from '../../src/services/faq-knowledge-base.service.js';
+import { AdminAuthService } from '../../src/services/auth/admin-auth.service.js';
+import { FaqAdministrationService } from '../../src/services/faq/faq-administration.service.js';
+import { SemanticFaqKnowledgeBase } from '../../src/services/faq/faq-knowledge-base.service.js';
 import type { Faq } from '../../src/models/faq.model.js';
 import type {
   FaqAdministrationRepository,
   FaqSearchMatch,
   StoredQuestionEmbedding,
-} from '../../src/services/faq-repository.js';
+} from '../../src/services/faq/faq-repository.js';
 
 const authentication = {
   authenticate: () => Promise.resolve({

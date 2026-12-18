@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, it } from 'vitest';
 import { createAuth } from '../src/auth.js';
-import { createPostgresPool } from '../src/services/postgres-database.js';
+import { createPostgresPool } from '../src/services/database/postgres-database.js';
 
 const pool = createPostgresPool('postgresql://postgres:postgres@localhost:5432/not_connected');
 

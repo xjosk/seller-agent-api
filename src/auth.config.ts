@@ -1,5 +1,5 @@
 import { createAuth } from './auth.js';
-import { createPostgresPool } from './services/postgres-database.js';
+import { createPostgresPool } from './services/database/postgres-database.js';
 
 const databaseUrl = process.env['DATABASE_URL'];
 if (!databaseUrl) {

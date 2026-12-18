@@ -13,7 +13,7 @@ import type { ArticleType, CreateArticleInput } from './models/article.model.js'
 import { publicArticleImagesSchema } from './models/article-image.model.js';
 import { createFaqSchema, faqCollectionSchema, faqSchema, updateFaqSchema } from './models/faq.model.js';
 import { whatsAppWebhookSchema } from './models/whatsapp-webhook.model.js';
-import { MAX_IMAGE_FILE_BYTES } from './services/article-image-processor.js';
+import { MAX_IMAGE_FILE_BYTES } from './services/articles/images/article-image-processor.js';
 
 function schema(model: z.ZodType, io: 'input' | 'output' = 'output') {
   const definition = z.toJSONSchema(model, { io });

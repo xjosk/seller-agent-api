@@ -15,21 +15,21 @@ import type { StoredArticleImage } from '../../src/models/article-image.model.js
 import type {
   AdminAuthenticationResult,
   AdminAuthService,
-} from '../../src/services/admin-auth.service.js';
+} from '../../src/services/auth/admin-auth.service.js';
 import {
   ArticleAdministrationService,
   type ArticleAuditEvent,
-} from '../../src/services/article-administration.service.js';
-import { ArticleImageDeletionService } from '../../src/services/article-image-deletion.service.js';
-import { SharpArticleImageProcessor } from '../../src/services/article-image-processor.js';
-import type { ArticleImageStorage } from '../../src/services/article-image-storage.js';
-import { PostgresArticleRepository } from '../../src/services/postgres-article-repository.js';
+} from '../../src/services/articles/article-administration.service.js';
+import { ArticleImageDeletionService } from '../../src/services/articles/images/article-image-deletion.service.js';
+import { SharpArticleImageProcessor } from '../../src/services/articles/images/article-image-processor.js';
+import type { ArticleImageStorage } from '../../src/services/articles/images/article-image-storage.js';
+import { PostgresArticleRepository } from '../../src/services/articles/postgres-article-repository.js';
 import {
   createPostgresPool,
   migratePostgres,
   type PostgresPool,
-} from '../../src/services/postgres-database.js';
-import { S3ArticleImageStorage } from '../../src/services/s3-article-image-storage.js';
+} from '../../src/services/database/postgres-database.js';
+import { S3ArticleImageStorage } from '../../src/services/articles/images/s3-article-image-storage.js';
 import {
   readS3IntegrationConfig,
   type IntegrationS3Config,

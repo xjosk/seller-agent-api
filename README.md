@@ -452,29 +452,22 @@ src/
 │   ├── faq-admin.routes.ts              # CRUD HTTP protegido
 │   └── whatsapp-webhook.routes.ts       # GET de verificación y POST firmado
 └── services/
-    ├── admin-auth.service.ts            # Resolución de sesión y rol admin
-    ├── article-administration.service.ts # Casos de uso y auditoría de artículos
-    ├── article-repository.ts            # Contratos CRUD, listado y error de IDs ambiguos
-    ├── conversation.service.ts          # Agente, middleware FAQ y memoria LangGraph
-    ├── faq-administration.service.ts    # Mutaciones, auditoría y coordinación
-    ├── faq-knowledge-base.service.ts    # Búsqueda semántica y preparación de vectores
-    ├── faq-slug.ts                      # Generación y recorte de IDs semánticos
-    ├── faq-repository.ts                # Puertos de persistencia y embeddings
-    ├── postgres-database.ts             # Pool, transacciones y migraciones
-    ├── postgres-article-repository.ts   # Persistencia polimórfica con herencia PostgreSQL
-    ├── postgres-faq-repository.ts       # Persistencia transaccional y pgvector
-    ├── openai-faq-embedding-model.ts    # Adaptador de OpenAI Embeddings
-    ├── whatsapp-conversation.service.ts # Adaptador y cola por remitente
-    ├── whatsapp-message.service.ts      # Envío de respuestas por Cloud API
-    ├── whatsapp-signature.service.ts    # HMAC-SHA256 y comparación segura
-    └── whatsapp-webhook.service.ts      # Procesamiento de eventos
+    ├── articles/                        # Administración, inferencia y persistencia
+    │   ├── catalog/                     # Catálogo diario y herramienta del agente
+    │   └── images/                      # Procesamiento, almacenamiento y eliminación
+    ├── auth/                            # Sesión y rol administrativo
+    ├── conversation/                    # Agente, guardrail y clasificación de mensajes
+    ├── database/                        # Pool compartido, transacciones y migraciones
+    ├── faq/                             # Administración, búsqueda semántica y persistencia
+    ├── orders/                          # Gestión y persistencia de pedidos
+    └── whatsapp/                        # Conversación, mensajería, firma y webhook
 
 tests/
 ├── fixtures/                            # Payloads oficiales adaptados
 ├── helpers/
 ├── models/
 ├── routes/
-└── services/
+└── services/                             # Pruebas agrupadas por el dominio que cubren
 ```
 
 ## Calidad y TDD

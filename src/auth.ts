@@ -1,6 +1,6 @@
 import { betterAuth } from 'better-auth';
 import { admin, bearer } from 'better-auth/plugins';
-import type { PostgresPool } from './services/postgres-database.js';
+import type { PostgresPool } from './services/database/postgres-database.js';
 
 export type AuthEnvironment = Readonly<Record<string, string | undefined>>;
 

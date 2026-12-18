@@ -7,19 +7,19 @@ import { createArticleAdminRouter } from '../../src/routes/article-admin.routes.
 import type {
   AdminAuthenticationResult,
   AdminAuthService,
-} from '../../src/services/admin-auth.service.js';
+} from '../../src/services/auth/admin-auth.service.js';
 import {
   ArticleNotFoundError,
   ArticleTypeChangeError,
   type ArticleAdministrationService,
-} from '../../src/services/article-administration.service.js';
+} from '../../src/services/articles/article-administration.service.js';
 import {
   ArticleIdConflictError,
   ArticleImageLimitError,
   ArticleImageNotFoundError,
-} from '../../src/services/article-repository.js';
-import { InvalidArticleImageError } from '../../src/services/article-image-processor.js';
-import { ArticleImageStorageUnavailableError } from '../../src/services/article-image-storage.js';
+} from '../../src/services/articles/article-repository.js';
+import { InvalidArticleImageError } from '../../src/services/articles/images/article-image-processor.js';
+import { ArticleImageStorageUnavailableError } from '../../src/services/articles/images/article-image-storage.js';
 
 const article: Article = {
   id: '42',

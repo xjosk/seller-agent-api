@@ -7,12 +7,12 @@ import { createFaqAdminRouter } from '../../src/routes/faq-admin.routes.js';
 import type {
   AdminAuthenticationResult,
   AdminAuthService,
-} from '../../src/services/admin-auth.service.js';
+} from '../../src/services/auth/admin-auth.service.js';
 import {
   FaqConflictError,
   FaqNotFoundError,
   type FaqAdministrationService,
-} from '../../src/services/faq-administration.service.js';
+} from '../../src/services/faq/faq-administration.service.js';
 
 const faq: Faq = {
   id: 'shipping',

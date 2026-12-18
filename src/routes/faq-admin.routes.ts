@@ -1,14 +1,14 @@
 import express, { Router } from 'express';
 import type { NextFunction, Request, RequestHandler, Response } from 'express';
 import { createFaqSchema, updateFaqSchema } from '../models/faq.model.js';
-import type { AdminAuthService } from '../services/admin-auth.service.js';
+import type { AdminAuthService } from '../services/auth/admin-auth.service.js';
 import {
   FaqConflictError,
   FaqNotFoundError,
   type FaqAdministrationService,
-} from '../services/faq-administration.service.js';
-import { FaqIndexPreparationError } from '../services/faq-repository.js';
-import { InvalidFaqSlugError } from '../services/faq-slug.js';
+} from '../services/faq/faq-administration.service.js';
+import { FaqIndexPreparationError } from '../services/faq/faq-repository.js';
+import { InvalidFaqSlugError } from '../services/faq/faq-slug.js';
 
 function errorStatus(error: unknown): number {
   if (error instanceof InvalidFaqSlugError) {

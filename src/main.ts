@@ -1,28 +1,28 @@
 import { ChatOpenAI } from '@langchain/openai';
 import { createApp } from './app.js';
 import { createAuth } from './auth.js';
-import { AdminAuthService } from './services/admin-auth.service.js';
-import { ArticleAdministrationService } from './services/article-administration.service.js';
-import { ArticleImageDeletionService } from './services/article-image-deletion.service.js';
-import { SharpArticleImageProcessor } from './services/article-image-processor.js';
-import { ArticleInferenceService } from './services/article-inference.service.js';
-import { S3ArticleImageStorage } from './services/s3-article-image-storage.js';
-import { ConversationService } from './services/conversation.service.js';
-import { DailyArticleCatalogService } from './services/daily-article-catalog.service.js';
-import { FaqAdministrationService } from './services/faq-administration.service.js';
+import { AdminAuthService } from './services/auth/admin-auth.service.js';
+import { ArticleAdministrationService } from './services/articles/article-administration.service.js';
+import { ArticleImageDeletionService } from './services/articles/images/article-image-deletion.service.js';
+import { SharpArticleImageProcessor } from './services/articles/images/article-image-processor.js';
+import { ArticleInferenceService } from './services/articles/article-inference.service.js';
+import { S3ArticleImageStorage } from './services/articles/images/s3-article-image-storage.js';
+import { ConversationService } from './services/conversation/conversation.service.js';
+import { DailyArticleCatalogService } from './services/articles/catalog/daily-article-catalog.service.js';
+import { FaqAdministrationService } from './services/faq/faq-administration.service.js';
 import {
   parseFaqSimilarityThreshold,
   SemanticFaqKnowledgeBase,
-} from './services/faq-knowledge-base.service.js';
-import { OpenAIFaqEmbeddingModel } from './services/openai-faq-embedding-model.js';
-import { createPostgresPool } from './services/postgres-database.js';
-import { PostgresFaqRepository } from './services/postgres-faq-repository.js';
-import { PostgresArticleRepository } from './services/postgres-article-repository.js';
-import { PostgresOrderRepository } from './services/postgres-order-repository.js';
-import { OrderService } from './services/order.service.js';
-import { PostgresWhatsAppCatalogSelectionRepository } from './services/postgres-whatsapp-catalog-selection-repository.js';
-import { WhatsAppConversationService } from './services/whatsapp-conversation.service.js';
-import { WhatsAppMessageService } from './services/whatsapp-message.service.js';
+} from './services/faq/faq-knowledge-base.service.js';
+import { OpenAIFaqEmbeddingModel } from './services/faq/openai-faq-embedding-model.js';
+import { createPostgresPool } from './services/database/postgres-database.js';
+import { PostgresFaqRepository } from './services/faq/postgres-faq-repository.js';
+import { PostgresArticleRepository } from './services/articles/postgres-article-repository.js';
+import { PostgresOrderRepository } from './services/orders/postgres-order-repository.js';
+import { OrderService } from './services/orders/order.service.js';
+import { PostgresWhatsAppCatalogSelectionRepository } from './services/whatsapp/postgres-whatsapp-catalog-selection-repository.js';
+import { WhatsAppConversationService } from './services/whatsapp/whatsapp-conversation.service.js';
+import { WhatsAppMessageService } from './services/whatsapp/whatsapp-message.service.js';
 
 function requiredEnvironmentVariable(name: string): string {
   const value = process.env[name];
