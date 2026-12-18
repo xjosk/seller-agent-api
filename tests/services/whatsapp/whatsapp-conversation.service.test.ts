@@ -7,6 +7,7 @@ import { guardrailReplies } from '../../../src/services/conversation/conversatio
 import { DailyArticleCatalogService } from '../../../src/services/articles/catalog/daily-article-catalog.service.js';
 import type { ArticleRepository } from '../../../src/services/articles/article-repository.js';
 import type { CellPhoneArticle } from '../../../src/models/article.model.js';
+import type { Faq } from '../../../src/models/faq.model.js';
 import type { OrderService } from '../../../src/services/orders/order.service.js';
 import type { PostgresWhatsAppCatalogSelectionRepository } from '../../../src/services/whatsapp/postgres-whatsapp-catalog-selection-repository.js';
 import { WhatsAppConversationService } from '../../../src/services/whatsapp/whatsapp-conversation.service.js';
@@ -31,7 +32,9 @@ function dependencies() {
   const conversation = {
     generateReply,
     deleteThread: vi.fn<ConversationService['deleteThread']>(),
-    tryKnowledgeReply: vi.fn<(threadId: string, text: string) => Promise<string | null>>().mockResolvedValue(null),
+    hasActiveThread: vi.fn<ConversationService['hasActiveThread']>(),
+    ensureThread: vi.fn<ConversationService['ensureThread']>(),
+    tryKnowledgeReply: vi.fn<ConversationService['tryKnowledgeReply']>().mockResolvedValue(null),
     generateFallbackReplyWithMedia: vi.fn<(threadId: string, text: string) => Promise<ConversationReply>>(
       async (threadId, text) => ({ text: await generateReply(threadId, text) }),
     ),
@@ -65,6 +68,48 @@ function selectionDependencies() {
 }
 
 describe('WhatsAppConversationService', () => {
+  it('introduces the assistant and lists FAQs only when there is no conversation checkpoint', async () => {
+    const { conversation, messages, images } = dependencies();
+    const threads = await ConversationService.create(
+      { apiKey: 'test-key', model: 'test-model', databaseUrl: 'postgresql://test/whatsapp' },
+      fakeModel(),
+    );
+    conversation.hasActiveThread.mockImplementation((threadId) => threads.hasActiveThread(threadId));
+    conversation.ensureThread.mockImplementation((threadId) => threads.ensureThread(threadId));
+    const faq: Faq = {
+      id: 'envios', question: '¿Hacen envíos?', alternativeQuestions: ['¿Envían a domicilio?'],
+      answer: 'Sí, hacemos envíos.', recordVersion: 1, enabled: true,
+      uploadedAt: '2026-12-17T00:00:00Z', updatedAt: '2026-12-17T00:00:00Z',
+    };
+    const listActive = vi.fn().mockResolvedValue([faq]);
+    const service = new WhatsAppConversationService(conversation, messages, images, undefined, undefined, undefined,
+      { listActive });
+    conversation.generateReply.mockResolvedValue('¡Qué onda!');
+
+    await service.handleMessage(incomingMessage);
+    expect(messages.sendTextReply.mock.lastCall?.[1]).toContain('¡Hola! Soy un asistente virtual en fase experimental');
+    expect(messages.sendTextReply.mock.lastCall?.[1]).toContain('• ¿Hacen envíos?');
+    expect(messages.sendTextReply.mock.lastCall?.[1]).toContain('• ¿Envían a domicilio?');
+
+    conversation.tryKnowledgeReply.mockResolvedValueOnce(faq.answer);
+    const paraphrase = '¿Me pueden mandar el pedido a casa?';
+    await service.handleMessage({ ...incomingMessage, text: { body: paraphrase } });
+    expect(conversation.tryKnowledgeReply).toHaveBeenLastCalledWith(
+      `whatsapp:${String(incomingMessage.from_user_id)}`, paraphrase,
+    );
+    expect(messages.sendTextReply).toHaveBeenCalledWith(expect.anything(), faq.answer);
+    expect(messages.sendTextReply.mock.lastCall?.[1]).toContain('«Ver catálogo»');
+    expect(messages.sendTextReply.mock.lastCall?.[1]).toContain('escribir con tus propias palabras');
+    expect(messages.sendTextReply.mock.lastCall?.[1]).not.toContain('¡Hola!');
+    expect(messages.sendTextReply.mock.lastCall?.[1]).not.toContain(faq.question);
+    expect(listActive).toHaveBeenCalledTimes(1);
+
+    await threads.deleteThread(`whatsapp:${String(incomingMessage.from_user_id)}`);
+    await service.handleMessage(incomingMessage);
+    expect(messages.sendTextReply.mock.lastCall?.[1]).toContain(faq.question);
+    expect(listActive).toHaveBeenCalledTimes(2);
+  });
+
   it.each([
     ['Finaliza', 'brief'], ['Concluye', 'brief'], ['Quiero finalizar', 'brief'], ['Quiero concluir', 'brief'],
     ['¡Finalízalo, por favor!', 'brief'], ['Concluyamos', 'brief'], ['Sí, termina el pedido', 'brief'],
@@ -110,7 +155,7 @@ describe('WhatsAppConversationService', () => {
     await service.handleMessage(message);
 
     expect(messages.sendTextReply).toHaveBeenCalledExactlyOnceWith(
-      message, '¿Estás seguro que deseas borrar tu pedido? Esto hará que olvide nuestra conversación.',
+      message, '¿Estás seguro que deseas borrar tu pedido? Esto hará que olvide nuestra conversación.\nResponde «Sí» para cancelar o «No» para conservar el pedido.',
     );
     expect(selections.expectOrderClose).toHaveBeenCalledExactlyOnceWith(incomingMessage.from_user_id, '42', 'cancel');
     expect(orders.cancel).not.toHaveBeenCalled();
@@ -331,13 +376,12 @@ describe('WhatsAppConversationService', () => {
     expect(detail).toContain('Almacenamiento: 128 GB');
     expect(detail).toContain('Batería: 0%');
     expect(detail).not.toContain('RAM:');
-    expect(detail).toContain('¿Quieres ver la foto del producto o continuar con otra petición?');
+    expect(detail).toContain('puedes escribir «Ver foto»');
     expect(cart.orders.addToPending).not.toHaveBeenCalled();
 
     images.download.mockResolvedValue(Buffer.from('webp'));
     service = createService();
-    await send('Sí');
-    await send('Sí');
+    await send('Sí, muéstramela');
     expect(images.download).toHaveBeenCalledExactlyOnceWith('articles/7/first.webp');
     expect(messages.sendImageReply).toHaveBeenCalledTimes(1);
 

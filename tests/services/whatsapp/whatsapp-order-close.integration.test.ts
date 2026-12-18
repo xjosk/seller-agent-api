@@ -39,6 +39,8 @@ describe.skipIf(!databaseUrl)('WhatsApp order close with PostgreSQL', () => {
         generateFallbackReplyWithMedia: vi.fn<ConversationService['generateFallbackReplyWithMedia']>()
           .mockResolvedValue({ text: 'Otra consulta' }),
         deleteThread: vi.fn<ConversationService['deleteThread']>().mockRejectedValueOnce(new Error('Interrupted')),
+        hasActiveThread: vi.fn<ConversationService['hasActiveThread']>(),
+        ensureThread: vi.fn<ConversationService['ensureThread']>(),
       };
       const messages = { sendTextReply: vi.fn(), sendImageReply: vi.fn() };
       const createService = () => new WhatsAppConversationService(

@@ -59,6 +59,7 @@ const conversationContextSchema = catalogContextSchema.extend({
 type ConversationContext = z.infer<typeof conversationContextSchema>;
 
 interface ConversationAgent {
+  updateState(config: { configurable: { thread_id: string } }, values: { messages: [] }): Promise<unknown>;
   invoke(
     input: { messages: Array<{ role: 'user'; content: string }> },
     config: { configurable: { thread_id: string }; context: ConversationContext },
@@ -396,7 +397,7 @@ export class ConversationService {
     private readonly agent: ConversationAgent,
     private readonly knowledgeBase: KnowledgeBase,
     private readonly classifyQuestion: QuestionClassifier,
-    private readonly checkpointer: Pick<PostgresSaver, 'deleteThread'>,
+    private readonly checkpointer: Pick<PostgresSaver, 'deleteThread' | 'getTuple'>,
   ) {}
 
   static async create(
@@ -442,6 +443,17 @@ If an inventory search returns no articles, say there are no available articles 
 
   async deleteThread(threadId: string): Promise<void> {
     await this.checkpointer.deleteThread(threadId);
+  }
+
+  async hasActiveThread(threadId: string): Promise<boolean> {
+    return (await this.checkpointer.getTuple({ configurable: { thread_id: threadId } })) !== undefined;
+  }
+
+  async ensureThread(threadId: string): Promise<void> {
+    // Some WhatsApp replies (for example, a cart lookup) bypass the agent.
+    if (!await this.hasActiveThread(threadId)) {
+      await this.agent.updateState({ configurable: { thread_id: threadId } }, { messages: [] });
+    }
   }
 
   async generateReply(threadId: string, text: string): Promise<string> {
