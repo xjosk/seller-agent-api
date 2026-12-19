@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { MemorySaver } from '@langchain/langgraph';
 import { AIMessage, fakeModel } from 'langchain';
+import { createApp } from '../../../src/app.js';
 import type { WhatsAppMessage } from '../../../src/models/whatsapp-webhook.model.js';
 import { ConversationService, type ConversationReply } from '../../../src/services/conversation/conversation.service.js';
 import { guardrailReplies } from '../../../src/services/conversation/conversation-guardrail.service.js';
@@ -8,8 +9,10 @@ import { DailyArticleCatalogService } from '../../../src/services/articles/catal
 import type { ArticleRepository } from '../../../src/services/articles/article-repository.js';
 import type { CellPhoneArticle } from '../../../src/models/article.model.js';
 import type { OrderService } from '../../../src/services/orders/order.service.js';
+import { OrdersFeature, type OrderCloseRepository } from '../../../src/services/orders/orders-feature.js';
 import type { PostgresWhatsAppCatalogSelectionRepository } from '../../../src/services/whatsapp/postgres-whatsapp-catalog-selection-repository.js';
 import { WhatsAppConversationService } from '../../../src/services/whatsapp/whatsapp-conversation.service.js';
+import { postWhatsAppMessage } from '../../helpers/webhook-test.helper.js';
 
 vi.mock('@langchain/langgraph-checkpoint-postgres', () => ({
   PostgresSaver: {
@@ -57,10 +60,16 @@ function selectionDependencies() {
     getCurrent.mockResolvedValue({ catalogDate: current.catalogDate, articleIds: current.articleIds, ...next });
     return Promise.resolve(true);
   });
+  return { getCurrent, save, updateFollowUp };
+}
+
+function orderCloseDependencies() {
   return {
-    getCurrent, save, updateFollowUp,
     expectOrderClose: vi.fn(), clearOrderClosePrompt: vi.fn(),
-    beginOrderClose: vi.fn().mockResolvedValue({ attempt: { ignored: true }, created: true }),
+    beginOrderClose: vi.fn<OrderCloseRepository['beginOrderClose']>().mockResolvedValue({
+      attempt: { orderId: null, action: 'confirm', ignored: true, reply: null, sent: false },
+      created: true,
+    }),
     getOrderCloseAttempt: vi.fn(), saveOrderCloseFailure: vi.fn(),
     markOrderCloseSent: vi.fn(), needsOrderCloseCleanup: vi.fn(), finishOrderCloseCleanup: vi.fn(),
   };
@@ -181,17 +190,20 @@ describe('WhatsAppConversationService', () => {
   ])('routes %s to order confirmation only as appropriate', async (body, intent) => {
     const { conversation, messages, images } = dependencies();
     const selections = selectionDependencies();
+    const orderClose = orderCloseDependencies();
     const orders = { confirm: vi.fn(), cancel: vi.fn(), addToPending: vi.fn(), getPending: vi.fn() };
     const articles = { findById: vi.fn() };
-    const service = new WhatsAppConversationService(conversation, messages, images, selections, { orders, articles });
+    const service = new WhatsAppConversationService(
+      conversation, messages, images, selections, new OrdersFeature(orders, articles, orderClose),
+    );
     conversation.generateReply.mockResolvedValue('Otra consulta');
 
     await service.handleMessage({ ...incomingMessage, text: { body } });
 
     if (intent === null) {
-      expect(selections.beginOrderClose).not.toHaveBeenCalled();
+      expect(orderClose.beginOrderClose).not.toHaveBeenCalled();
     } else {
-      expect(selections.beginOrderClose).toHaveBeenCalledExactlyOnceWith(
+      expect(orderClose.beginOrderClose).toHaveBeenCalledExactlyOnceWith(
         incomingMessage.from_user_id, incomingMessage.id, intent,
       );
     }
@@ -205,12 +217,13 @@ describe('WhatsAppConversationService', () => {
   ])('asks for confirmation before acting on %s', async (body) => {
     const { conversation, messages, images } = dependencies();
     const selections = selectionDependencies();
+    const orderClose = orderCloseDependencies();
     const orders = {
       confirm: vi.fn(), cancel: vi.fn(), addToPending: vi.fn(),
       getPending: vi.fn().mockResolvedValue({ id: '42' }),
     };
     const service = new WhatsAppConversationService(
-      conversation, messages, images, selections, { orders, articles: { findById: vi.fn() } },
+      conversation, messages, images, selections, new OrdersFeature(orders, { findById: vi.fn() }, orderClose),
     );
     const message = { ...incomingMessage, text: { body } };
 
@@ -219,7 +232,7 @@ describe('WhatsAppConversationService', () => {
     expect(messages.sendTextReply).toHaveBeenCalledExactlyOnceWith(
       message, '¿Estás seguro que deseas borrar tu pedido? Esto hará que olvide nuestra conversación.\nResponde «Sí» para cancelar o «No» para conservar el pedido.',
     );
-    expect(selections.expectOrderClose).toHaveBeenCalledExactlyOnceWith(incomingMessage.from_user_id, '42', 'cancel');
+    expect(orderClose.expectOrderClose).toHaveBeenCalledExactlyOnceWith(incomingMessage.from_user_id, '42', 'cancel');
     expect(orders.cancel).not.toHaveBeenCalled();
     expect(conversation.deleteThread).not.toHaveBeenCalled();
   });
@@ -278,7 +291,8 @@ describe('WhatsAppConversationService', () => {
       },
       articles: { findById: vi.fn<ArticleRepository['findById']>() },
     };
-    const service = new WhatsAppConversationService(conversation, messages, images, selections, cart);
+    const orders = new OrdersFeature(cart.orders, cart.articles, orderCloseDependencies());
+    const service = new WhatsAppConversationService(conversation, messages, images, selections, orders);
     const send = (body: string) => service.handleMessage({ ...incomingMessage, text: { body } });
 
     messages.sendTextReply.mockRejectedValueOnce(new Error('WhatsApp unavailable'));
@@ -293,7 +307,7 @@ describe('WhatsAppConversationService', () => {
     expect(messages.sendTextReply.mock.lastCall?.[1]).toContain('lista anterior');
     expect(selections.save).toHaveBeenCalledTimes(1);
     const order = {
-      id: '8', whatsappSenderId: incomingMessage.from_user_id ?? '', status: 'pending' as const,
+      id: '8', customerId: incomingMessage.from_user_id ?? '', status: 'pending' as const,
       createdAt: '', updatedAt: '', items: [{ id: '1', articleId: '42' }, { id: '2', articleId: '7' }],
     };
     cart.orders.addToPending.mockResolvedValue({ order, added: true });
@@ -395,6 +409,74 @@ describe('WhatsAppConversationService', () => {
     expect(messages.sendTextReply.mock.lastCall?.[1]).toBe('Una eSIM es una SIM digital.');
   });
 
+  it('serves the catalog, photos and FAQs through createApp without orders', async () => {
+    const model = fakeModel()
+      .respond(new AIMessage({
+        content: '', tool_calls: [{ name: 'search_daily_articles', args: {}, id: 'catalog-search' }],
+      }))
+      .respond(new AIMessage('Aquí tienes las opciones.'));
+    const article: CellPhoneArticle = {
+      id: '42', type: 'cell_phone', status: 'available', brand: 'Marca', model: 'iPhone',
+      variant: null, description: null, priceMxn: '100.00', productLine: null, generation: null,
+      createdAt: '2026-12-16T12:00:00Z', updatedAt: '2026-12-16T12:00:00Z',
+      storageGb: null, ramGb: null, carrier: null, simType: null,
+      batteryPercentage: null, screenSizeInches: null,
+      images: [{ id: '1', key: 'phone.webp', url: 'https://example.com/phone.webp', width: 100, height: 100 }],
+    };
+    const catalog = new DailyArticleCatalogService({
+      list: vi.fn().mockResolvedValue({ articles: [article], total: 1, page: 1, pageSize: 20 }),
+      findById: vi.fn().mockResolvedValue(article),
+    }, () => new Date('2026-12-17T05:59:59Z'));
+    const classifyInput = vi.fn().mockResolvedValueOnce('article').mockResolvedValue('blocked');
+    const findAnswer = vi.fn().mockImplementation((text: string) => Promise.resolve(
+      text === '¿Qué es eSIM?' ? { recordId: 'sim', value: 'Una eSIM es una SIM digital.', version: 1 } : null,
+    ));
+    const conversation = await ConversationService.create(
+      { apiKey: 'test-key', model: 'test-model', databaseUrl: 'postgresql://test/whatsapp' },
+      model, { findAnswer, findActiveById: vi.fn() }, undefined, catalog,
+      { classify: () => Promise.resolve('inventory') },
+      { classifyInput, validateOutput: () => Promise.resolve('approved'), validatePhoto: vi.fn() },
+      () => Promise.resolve(true),
+    );
+    const { images, messages } = dependencies();
+    images.download.mockResolvedValue(Buffer.from('webp'));
+    const selections = selectionDependencies();
+    const appSecret = 'test-app-secret';
+    const app = createApp({
+      whatsApp: { verifyToken: 'test-verify-token', appSecret },
+      whatsAppConversation: { conversation, messages, images, selections, catalog },
+    });
+    async function send(body: string) {
+      await postWhatsAppMessage(app, appSecret, { ...incomingMessage, text: { body } })
+        .expect(200, { status: 'received', messagesProcessed: 1 });
+    }
+
+    await send('Ver catálogo');
+    expect(messages.sendTextReply.mock.lastCall?.[1]).toContain('1. Marca iPhone');
+    expect(messages.sendTextReply.mock.lastCall?.[1]).not.toMatch(/agregar|pedido|carrito/i);
+    selections.getCurrent.mockResolvedValue({
+      catalogDate: '2026-12-16', articleIds: [article.id], pendingStep: 'choose_add_number',
+    });
+    await send('2');
+    expect(messages.sendTextReply.mock.lastCall?.[1]).toContain('un solo número válido');
+    await send('1');
+    expect(messages.sendTextReply.mock.lastCall?.[1]).toContain('«Ver foto»');
+    await send('Sí');
+    expect(images.download).toHaveBeenCalledExactlyOnceWith('phone.webp');
+    expect(messages.sendImageReply).toHaveBeenCalledTimes(1);
+
+    selections.getCurrent.mockResolvedValue(null);
+    await send('1');
+    expect(messages.sendTextReply.mock.lastCall?.[1]).toContain('No hay una lista vigente');
+    await send('¿Qué es eSIM?');
+    expect(messages.sendTextReply.mock.lastCall?.[1]).toBe('Una eSIM es una SIM digital.');
+    for (const text of ['Agrega el 1', 'Quiero finalizar mi pedido', 'Cancela mi pedido']) {
+      await send(text);
+      expect(classifyInput.mock.lastCall?.[0]).toBe(text);
+      expect(messages.sendTextReply.mock.lastCall?.[1]).not.toMatch(/«Agregar|«Ver mi pedido|«Cancelar mi pedido/);
+    }
+  });
+
   it('uses the selected ID for fresh details and a single photo, and closes the offer on another request', async () => {
     const article: CellPhoneArticle = {
       id: '7', type: 'cell_phone', status: 'available', brand: 'Marca', model: 'Samsung',
@@ -424,7 +506,8 @@ describe('WhatsAppConversationService', () => {
     const catalog = new DailyArticleCatalogService(
       { ...cart.articles, list: vi.fn() }, () => new Date('2026-12-17T05:59:59Z'),
     );
-    const createService = () => new WhatsAppConversationService(conversation, messages, images, selections, cart, catalog);
+    const orders = new OrdersFeature(cart.orders, cart.articles, orderCloseDependencies());
+    const createService = () => new WhatsAppConversationService(conversation, messages, images, selections, orders, catalog);
     let service = createService();
     const send = (body: string) => service.handleMessage({ ...incomingMessage, text: { body } });
 
@@ -489,7 +572,8 @@ describe('WhatsAppConversationService', () => {
       },
       articles: { findById: vi.fn<ArticleRepository['findById']>() },
     };
-    const service = new WhatsAppConversationService(conversation, messages, images, undefined, cart);
+    const orders = new OrdersFeature(cart.orders, cart.articles, orderCloseDependencies());
+    const service = new WhatsAppConversationService(conversation, messages, images, undefined, orders);
     const send = (body: string) => service.handleMessage({ ...incomingMessage, text: { body } });
 
     await send('Muéstrame el listado actual');

@@ -4,13 +4,13 @@ import type { ArticleHeadingFields } from '../articles/article-heading.js';
 
 export type OrderSummaryArticle = ArticleHeadingFields & Pick<Article, 'brand' | 'variant' | 'priceMxn' | 'status'>;
 
-export interface WhatsAppOrderConfirmation {
-  readonly messageId: string;
+export interface OrderConfirmation {
+  readonly eventId: string;
   readonly summarize: (order: Order, articles: readonly OrderSummaryArticle[]) => string;
 }
 
-export interface WhatsAppOrderCancellation {
-  readonly messageId: string;
+export interface OrderCancellation {
+  readonly eventId: string;
   readonly reply: string;
 }
 
@@ -26,8 +26,8 @@ export interface OrderRepository {
   getById(senderId: string, orderId: string): Promise<Order | null>;
   list(senderId: string): Promise<readonly Order[]>;
   changeArticle(senderId: string, orderId: string, articleId: string, previousArticleId?: string): Promise<Order>;
-  confirm(senderId: string, orderId: string, confirmation?: WhatsAppOrderConfirmation): Promise<Order>;
-  cancel(senderId: string, orderId: string, cancellation?: WhatsAppOrderCancellation): Promise<Order>;
+  confirm(customerId: string, orderId: string, confirmation?: OrderConfirmation): Promise<Order>;
+  cancel(customerId: string, orderId: string, cancellation?: OrderCancellation): Promise<Order>;
 }
 
 export class OrderItemConflictError extends Error {

@@ -7,7 +7,7 @@ export interface OrderItem {
 
 export interface Order {
   readonly id: string;
-  readonly whatsappSenderId: string;
+  readonly customerId: string;
   readonly status: OrderStatus;
   readonly createdAt: string;
   readonly updatedAt: string;

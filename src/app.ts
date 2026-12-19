@@ -16,11 +16,18 @@ import type { AdminAuthService } from './services/auth/admin-auth.service.js';
 import type { ArticleAdministrationService } from './services/articles/article-administration.service.js';
 import type { ArticleInferenceService } from './services/articles/article-inference.service.js';
 import type { FaqAdministrationService } from './services/faq/faq-administration.service.js';
+import type { OrdersFeature } from './services/orders/orders-feature.js';
+import {
+  WhatsAppConversationService,
+  type WhatsAppConversationDependencies,
+} from './services/whatsapp/whatsapp-conversation.service.js';
 import { WhatsAppWebhookService } from './services/whatsapp/whatsapp-webhook.service.js';
 
 export interface CreateAppOptions {
   readonly whatsApp: WhatsAppWebhookConfig;
   readonly onWhatsAppMessage?: WhatsAppMessageHandler;
+  readonly whatsAppConversation?: WhatsAppConversationDependencies;
+  readonly orders?: OrdersFeature;
   readonly auth?: Auth;
   readonly cors?: {
     readonly allowedOrigins: readonly string[];
@@ -45,9 +52,37 @@ function errorStatus(error: unknown): number {
   return typeof status === 'number' && status >= 400 && status < 600 ? status : 500;
 }
 
+function conversationHandler(
+  dependencies: WhatsAppConversationDependencies,
+  orders: OrdersFeature | undefined,
+): WhatsAppMessageHandler {
+  const { conversation, messages, images, selections, catalog, faqs } = dependencies;
+  const service = new WhatsAppConversationService(conversation, messages, images, selections, orders, catalog, faqs);
+  return async (message) => {
+    console.info(JSON.stringify({
+      event: 'whatsapp.message.received',
+      messageId: message.id,
+      messageType: message.type,
+      senderId: message.from_user_id ?? message.from ?? null,
+    }));
+    try {
+      await service.handleMessage(message);
+      console.info(JSON.stringify({ event: 'whatsapp.message.reply.sent', replyTo: message.id }));
+    } catch (error) {
+      console.error(JSON.stringify({
+        event: 'whatsapp.message.reply.failed',
+        replyTo: message.id,
+        error: error instanceof Error ? error.message : 'UnknownError',
+      }));
+      throw error;
+    }
+  };
+}
+
 export function createApp(options: CreateAppOptions): Express {
   const app = express();
-  const messageHandler = options.onWhatsAppMessage ?? ((): void => undefined);
+  const messageHandler = options.onWhatsAppMessage
+    ?? (options.whatsAppConversation ? conversationHandler(options.whatsAppConversation, options.orders) : () => undefined);
   const webhookService = new WhatsAppWebhookService(messageHandler);
   const configuredOrigins = options.cors?.allowedOrigins
     ?? (process.env['CORS_ALLOWED_ORIGINS'] ?? '').split(',');

@@ -52,6 +52,7 @@ export interface ConversationReply {
 const catalogContextSchema = z.object({
   numberedCatalog: z.enum(['current', 'missing']).optional(),
   catalogDetailRequested: z.boolean().optional(),
+  catalogListFollowUp: z.string().optional(),
 });
 type CatalogContext = z.infer<typeof catalogContextSchema>;
 const conversationContextSchema = catalogContextSchema.extend({
@@ -181,6 +182,7 @@ async function reviewReply(
   managedKnowledge?: ManagedKnowledgeMetadata,
   requireCatalog = false,
   numberedCatalog = false,
+  catalogListFollowUp = 'Para ver el detalle de un artículo, dime su número.',
 ): Promise<AIMessage> {
   if (response.tool_calls?.length) {
     response.content = '';
@@ -247,7 +249,7 @@ async function reviewReply(
     candidate = [
       `Resultados disponibles: ${String(catalog.total)}. Página ${String(catalog.page)}.`,
       ...lines,
-      '¿Quieres consultar más artículos, agregar uno o ver su detalle? Para agregarlo o ver su detalle, dime su número.',
+      catalogListFollowUp,
       ...(detailRequested ? [catalogDetailNumberReply] : []),
     ].join('\n');
     metadata['catalog_selection'] = {
@@ -303,11 +305,11 @@ function commercialRoutingMiddleware(
     contextSchema: conversationContextSchema,
     wrapModelCall: async (originalRequest, handler) => {
       const request = { ...originalRequest, messages: conversationContext(originalRequest.messages) };
-      const { numberedCatalog, catalogDetailRequested, knowledgeAnswer } = request.runtime.context;
+      const { numberedCatalog, catalogDetailRequested, catalogListFollowUp, knowledgeAnswer } = request.runtime.context;
 
       const lastHumanMessage = request.messages.at(-1);
       if (lastHumanMessage?.type !== 'human') {
-        return reviewReply(guardrail, await handler(request), request.messages, undefined, false, !!numberedCatalog);
+        return reviewReply(guardrail, await handler(request), request.messages, undefined, false, !!numberedCatalog, catalogListFollowUp);
       }
       if (knowledgeAnswer) return directAnswerMessage(knowledgeAnswer, request.messages, now);
 
@@ -356,7 +358,7 @@ function commercialRoutingMiddleware(
           if (intent === 'detail' && numberedCatalog && response.tool_calls?.length) {
             response.response_metadata['catalog_detail_requested'] = true;
           }
-          return reviewReply(guardrail, response, request.messages, undefined, true, !!numberedCatalog);
+          return reviewReply(guardrail, response, request.messages, undefined, true, !!numberedCatalog, catalogListFollowUp);
         }
         if (intent === 'unknown') {
           return fixedGuardrailMessage('clarify');
@@ -366,7 +368,7 @@ function commercialRoutingMiddleware(
 
       const previous = latestManagedKnowledge(request.messages);
       if (previous === null) {
-        return reviewReply(guardrail, await handler(request), request.messages);
+        return reviewReply(guardrail, await handler(request), request.messages, undefined, false, !!numberedCatalog, catalogListFollowUp);
       }
 
       const record = await knowledgeBase.findActiveById(previous.record_id);

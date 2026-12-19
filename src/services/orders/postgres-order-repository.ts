@@ -11,15 +11,15 @@ import {
   type AddToPendingResult,
   type OrderRepository,
   type OrderSummaryArticle,
-  type WhatsAppOrderCancellation,
-  type WhatsAppOrderConfirmation,
+  type OrderCancellation,
+  type OrderConfirmation,
 } from './order-repository.js';
 import { findLockedArticle, mapArticleRow } from '../articles/postgres-article-repository.js';
 import { queryRows, withTransaction, type PostgresPool } from '../database/postgres-database.js';
 
 interface OrderRow {
   readonly id: string;
-  readonly whatsapp_sender_id: string;
+  readonly customer_id: string;
   readonly status: OrderStatus;
   readonly created_at: Date;
   readonly updated_at: Date;
@@ -28,7 +28,7 @@ interface OrderRow {
 
 const itemArticleId = 'COALESCE(cell_phone_article_id, computer_article_id, smart_glasses_article_id)';
 const orderColumns = `
-  id, whatsapp_sender_id, status, created_at, updated_at,
+  id, whatsapp_sender_id AS customer_id, status, created_at, updated_at,
   (SELECT COALESCE(jsonb_agg(jsonb_build_object(
     'id', order_items.id::text, 'articleId', ${itemArticleId}::text
   ) ORDER BY order_items.id), '[]'::jsonb)
@@ -38,7 +38,7 @@ const orderColumns = `
 function mapOrder(row: OrderRow): Order {
   return {
     id: row.id,
-    whatsappSenderId: row.whatsapp_sender_id,
+    customerId: row.customer_id,
     status: row.status,
     createdAt: row.created_at.toISOString(),
     updatedAt: row.updated_at.toISOString(),
@@ -97,8 +97,21 @@ async function touchOrder(client: PoolClient, orderId: string): Promise<void> {
   await client.query('UPDATE orders SET updated_at = statement_timestamp() WHERE id = $1', [orderId]);
 }
 
+export interface PostgresOrderCloseWriter {
+  recordClosedOrder(
+    client: PoolClient,
+    customerId: string,
+    eventId: string,
+    orderId: string,
+    reply: string,
+  ): Promise<void>;
+}
+
 export class PostgresOrderRepository implements OrderRepository {
-  constructor(private readonly pool: PostgresPool) {}
+  constructor(
+    private readonly pool: PostgresPool,
+    private readonly closeWriter?: PostgresOrderCloseWriter,
+  ) {}
 
   async create(senderId: string, articleId: string): Promise<Order> {
     return withTransaction(this.pool, async (client) => {
@@ -185,13 +198,13 @@ export class PostgresOrderRepository implements OrderRepository {
     });
   }
 
-  confirm(senderId: string, orderId: string, confirmation?: WhatsAppOrderConfirmation): Promise<Order> {
+  confirm(senderId: string, orderId: string, confirmation?: OrderConfirmation): Promise<Order> {
     return this.close(senderId, orderId, 'confirmed', confirmation);
   }
 
-  cancel(senderId: string, orderId: string, cancellation?: WhatsAppOrderCancellation): Promise<Order> {
+  cancel(senderId: string, orderId: string, cancellation?: OrderCancellation): Promise<Order> {
     return this.close(senderId, orderId, 'cancelled', cancellation && {
-      messageId: cancellation.messageId,
+      eventId: cancellation.eventId,
       summarize: () => cancellation.reply,
     });
   }
@@ -200,28 +213,24 @@ export class PostgresOrderRepository implements OrderRepository {
     senderId: string,
     orderId: string,
     status: Exclude<OrderStatus, 'pending'>,
-    whatsappReply?: WhatsAppOrderConfirmation,
+    eventReply?: OrderConfirmation,
   ): Promise<Order> {
     return withTransaction(this.pool, async (client) => {
       const order = await lockOrder(client, senderId, orderId);
-      if (order.status === status && !whatsappReply) return mapOrder(order);
+      if (order.status === status && !eventReply) return mapOrder(order);
       if (order.status !== 'pending') throw new OrderStateConflictError(orderId, order.status);
       const articles: OrderSummaryArticle[] = [];
       if (status === 'confirmed') {
         for (const item of order.items) {
           const row = await requireAvailableArticle(client, item.articleId);
-          if (whatsappReply) articles.push(mapArticleRow(row));
+          if (eventReply) articles.push(mapArticleRow(row));
         }
       }
-      if (whatsappReply) {
+      if (eventReply) {
         if (status === 'confirmed' && !articles.length) throw new OrderNotFoundError(orderId);
-        // Store the WhatsApp reply and cleanup marker in the same transaction as the status change.
-        const reply = whatsappReply.summarize(mapOrder(order), articles);
-        const result = await client.query(`
-          UPDATE whatsapp_order_close_attempts SET reply = $4, needs_cleanup = TRUE
-          WHERE whatsapp_sender_id = $1 AND message_id = $2 AND order_id = $3 AND reply IS NULL
-        `, [senderId, whatsappReply.messageId, orderId, reply]);
-        if (result.rowCount !== 1) throw new Error('Missing unresolved WhatsApp order close attempt');
+        if (!this.closeWriter) throw new Error('Missing order close writer');
+        const reply = eventReply.summarize(mapOrder(order), articles);
+        await this.closeWriter.recordClosedOrder(client, senderId, eventReply.eventId, orderId, reply);
       }
       const { rows: [row] } = await client.query<OrderRow>(`
         UPDATE orders SET status = $3, updated_at = statement_timestamp()

@@ -18,10 +18,11 @@ import { OpenAIFaqEmbeddingModel } from './services/faq/openai-faq-embedding-mod
 import { createPostgresPool } from './services/database/postgres-database.js';
 import { PostgresFaqRepository } from './services/faq/postgres-faq-repository.js';
 import { PostgresArticleRepository } from './services/articles/postgres-article-repository.js';
-import { PostgresOrderRepository } from './services/orders/postgres-order-repository.js';
-import { OrderService } from './services/orders/order.service.js';
+// import { PostgresOrderRepository } from './services/orders/postgres-order-repository.js';
+// import { OrderService } from './services/orders/order.service.js';
 import { PostgresWhatsAppCatalogSelectionRepository } from './services/whatsapp/postgres-whatsapp-catalog-selection-repository.js';
-import { WhatsAppConversationService } from './services/whatsapp/whatsapp-conversation.service.js';
+// import { PostgresWhatsAppOrderCloseRepository } from './services/whatsapp/postgres-whatsapp-order-close-repository.js';
+// import { OrdersFeature } from './services/orders/orders-feature.js';
 import { WhatsAppMessageService } from './services/whatsapp/whatsapp-message.service.js';
 
 function requiredEnvironmentVariable(name: string): string {
@@ -111,20 +112,26 @@ const messageService = new WhatsAppMessageService({
   phoneNumberId: requiredEnvironmentVariable('WHATSAPP_PHONE_NUMBER_ID'),
   graphApiVersion: process.env['WHATSAPP_GRAPH_API_VERSION'] ?? 'v25.0',
 });
-const whatsAppConversationService = new WhatsAppConversationService(
-  conversationService,
-  messageService,
-  articleImageStorage,
-  new PostgresWhatsAppCatalogSelectionRepository(postgresPool),
-  { orders: new OrderService(new PostgresOrderRepository(postgresPool)), articles: articleRepository },
-  dailyArticleCatalog,
-  faqRepository,
-);
+// const orderCloseRepository = new PostgresWhatsAppOrderCloseRepository(postgresPool);
+// const orders = new OrdersFeature(
+//   new OrderService(new PostgresOrderRepository(postgresPool, orderCloseRepository)),
+//   articleRepository,
+//   orderCloseRepository,
+// );
 const app = createApp({
   auth,
+  //orders,
   whatsApp: {
     verifyToken: requiredEnvironmentVariable('WHATSAPP_VERIFY_TOKEN'),
     appSecret: requiredEnvironmentVariable('WHATSAPP_APP_SECRET'),
+  },
+  whatsAppConversation: {
+    conversation: conversationService,
+    messages: messageService,
+    images: articleImageStorage,
+    selections: new PostgresWhatsAppCatalogSelectionRepository(postgresPool),
+    catalog: dailyArticleCatalog,
+    faqs: faqRepository,
   },
   faqAdmin: {
     administration: faqAdministrationService,
@@ -134,34 +141,6 @@ const app = createApp({
     administration: articleAdministrationService,
     authentication: adminAuthService,
     inference: articleInferenceService,
-  },
-  onWhatsAppMessage: async (message) => {
-    console.info(
-      JSON.stringify({
-        event: 'whatsapp.message.received',
-        messageId: message.id,
-        messageType: message.type,
-        senderId: message.from_user_id ?? message.from ?? null,
-      }),
-    );
-
-    try {
-      await whatsAppConversationService.handleMessage(message);
-      console.info(
-        JSON.stringify({
-          event: 'whatsapp.message.reply.sent',
-          replyTo: message.id,
-        }),
-      );
-    } catch (error) {
-      console.error(
-        JSON.stringify({
-          event: 'whatsapp.message.reply.failed',
-          replyTo: message.id,
-          error: error instanceof Error ? error.message : 'UnknownError',
-        }),
-      );
-    }
   },
 });
 
