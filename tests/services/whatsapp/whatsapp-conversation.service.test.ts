@@ -504,6 +504,7 @@ describe('WhatsAppConversationService', () => {
     await send('Intenta la búsqueda otra vez');
     expect(selections.save).toHaveBeenCalledExactlyOnceWith(incomingMessage.from_user_id, selection);
     await send('Más opciones');
+    expect(messages.sendTextReply.mock.lastCall?.[1]).toContain('No hay más artículos disponibles hoy.');
     expect(messages.sendTextReply.mock.lastCall?.[1]).toContain('lista anterior');
     expect(selections.save).toHaveBeenCalledTimes(1);
     const order = {

@@ -188,6 +188,19 @@ function catalogPageHeading(total: number, page: number): string {
   return `Resultados disponibles: ${String(total)}. Página ${String(page)}.`;
 }
 
+function catalogSearchMissReply(result?: { total: number; filtered?: boolean }): AIMessage {
+  let content = 'Por ahora no pude consultar el catálogo.';
+  if (result) {
+    if (result.total > 0) content = 'No hay más artículos disponibles hoy.';
+    else if (result.filtered) content = 'No encontré artículos disponibles hoy que coincidan con tu búsqueda.';
+    else content = 'Hoy no hay artículos disponibles.';
+  }
+  return new AIMessage({
+    content,
+    response_metadata: { catalog_search_miss: true, guardrail_approved: true },
+  });
+}
+
 async function generalCatalogReply(
   catalog: DailyArticleCatalogService,
   page: number,
@@ -196,11 +209,7 @@ async function generalCatalogReply(
 ): Promise<AIMessage> {
   const result = await catalog.list({ page, pageSize: 20 }).catch(() => null);
   if (!result?.articles.length) {
-    return new AIMessage({
-      content: result ? 'No encontré artículos disponibles hoy que coincidan con tu búsqueda.'
-        : 'Por ahora no pude consultar el catálogo.',
-      response_metadata: { catalog_search_miss: true },
-    });
+    return catalogSearchMissReply(result ?? undefined);
   }
   const header = catalogPageHeading(result.total, result.page);
   const entries = result.articles.map((article, index) => ({
@@ -260,6 +269,10 @@ async function reviewReply(
   const evidence = catalogResults.map((message) => responseText(message.content));
   const catalogContent = evidence.at(-1);
   const catalog = catalogContent === undefined ? undefined : parseCatalogResult(catalogContent);
+  if (catalog?.status === 'unavailable') return catalogSearchMissReply();
+  if (catalog?.status === 'ok' && !catalog.articles.length) {
+    return catalogSearchMissReply({ total: catalog.total, filtered: catalog.filtered ?? catalog.detailsOnly ?? false });
+  }
   if (managedKnowledge) {
     evidence.push(JSON.stringify({
       status: managedKnowledge.status,
@@ -273,15 +286,8 @@ async function reviewReply(
   const draftText = draft.replace(photoMarker, '').trim();
   const showList = !photo && catalog?.status === 'ok' && catalog.articles.length > 0 &&
     (numberedCatalog || !catalog.detailsOnly);
-  const missedSearch = !photo && catalog !== undefined &&
-    (catalog.status === 'unavailable' || !catalog.articles.length);
-  const unavailable = () => {
-    const message = fixedGuardrailMessage('unavailable');
-    if (missedSearch) message.response_metadata['catalog_search_miss'] = true;
-    return message;
-  };
   if ((!numberedCatalog || !showList) && (!draftText || extraPhoto || /\[photo:/i.test(draftText))) {
-    return unavailable();
+    return fixedGuardrailMessage('unavailable');
   }
 
   const metadata = { ...response.response_metadata };
@@ -292,14 +298,7 @@ async function reviewReply(
   delete metadata['catalog_detail_requested'];
   delete metadata['catalog_photos'];
   let candidate = draftText;
-  if (missedSearch) {
-    metadata['catalog_search_miss'] = true;
-    if (numberedCatalog) {
-      candidate = catalog.status === 'unavailable'
-        ? 'Por ahora no pude consultar el catálogo.'
-        : 'No encontré artículos disponibles hoy que coincidan con tu búsqueda.';
-    }
-  } else if (showList) {
+  if (showList) {
     const detailRequested = numberedCatalog && messages.slice(turnStart + 1).some(
       (message) => AIMessage.isInstance(message) && message.tool_calls?.length &&
         message.response_metadata['catalog_detail_requested'] === true,
@@ -341,7 +340,7 @@ async function reviewReply(
       candidate = formatArticleHeading(catalogHeadingArticleSchema.parse(JSON.parse(image.product)));
     }
     if (await guardrail.validateOutput({ request, candidate, evidence }) !== 'approved') {
-      return unavailable();
+      return fixedGuardrailMessage('unavailable');
     }
     if (image) {
       if (await guardrail.validatePhoto({
@@ -355,7 +354,7 @@ async function reviewReply(
       metadata['guardrail_image_key'] = image.key;
     }
   } catch {
-    return unavailable();
+    return fixedGuardrailMessage('unavailable');
   }
 
   response.content = candidate;

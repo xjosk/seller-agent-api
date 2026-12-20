@@ -37,6 +37,7 @@ const catalogResultSchema = z.discriminatedUnion('status', [
     })),
     total: z.number(),
     page: z.number(),
+    filtered: z.boolean().optional(),
     detailsOnly: z.boolean().optional(),
   }),
   z.object({ status: z.literal('unavailable') }),
@@ -69,6 +70,8 @@ export function createDailyArticleCatalogTool(catalog: DailyArticleCatalogServic
         });
         const content = JSON.stringify({
           status: 'ok',
+          ...(filters.type !== undefined || filters.brand !== undefined || filters.model !== undefined
+            ? { filtered: true } : {}),
           ...(filters.detailsOnly ? { detailsOnly: true } : {}),
           date: result.date,
           timeZone: result.timeZone,
