@@ -20,7 +20,9 @@ import { OpenAIFaqEmbeddingModel } from './services/faq/openai-faq-embedding-mod
 import { createPostgresPool } from './services/database/postgres-database.js';
 import { PostgresFaqRepository } from './services/faq/postgres-faq-repository.js';
 import { PostgresArticleRepository } from './services/articles/postgres-article-repository.js';
+import { PostgresReservationAdminRepository } from './services/reservations/postgres-reservation-admin-repository.js';
 import { PostgresWhatsAppReservationRepository } from './services/reservations/postgres-whatsapp-reservation-repository.js';
+import { ReservationAdministrationService } from './services/reservations/reservation-administration.service.js';
 import { WhatsAppReservationService } from './services/reservations/whatsapp-reservation.service.js';
 import { PostgresWhatsAppCatalogSelectionRepository } from './services/whatsapp/postgres-whatsapp-catalog-selection-repository.js';
 import { WhatsAppMessageService } from './services/whatsapp/whatsapp-message.service.js';
@@ -115,6 +117,13 @@ const messageService = new WhatsAppMessageService({
 const agentMessageAdministrationService = new AgentMessageAdministrationService(
   new PostgresAgentMessageRepository(postgresPool),
 );
+const reservationAdministrationService = new ReservationAdministrationService(
+  new PostgresReservationAdminRepository(postgresPool),
+  () => new Date(),
+  (event) => {
+    console.info(JSON.stringify({ event: 'reservation.administration.mutation', ...event }));
+  },
+);
 const app = createApp({
   auth: auth,
   catalog: {
@@ -147,6 +156,10 @@ const app = createApp({
     administration: articleAdministrationService,
     authentication: adminAuthService,
     inference: articleInferenceService,
+  },
+  reservationAdmin: {
+    administration: reservationAdministrationService,
+    authentication: adminAuthService,
   },
 });
 

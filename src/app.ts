@@ -13,12 +13,14 @@ import {
 import { createFaqAdminRouter } from './routes/faq-admin.routes.js';
 import { createArticleAdminRouter } from './routes/article-admin.routes.js';
 import { createAgentMessageAdminRouter } from './routes/agent-message-admin.routes.js';
+import { createReservationAdminRouter } from './routes/reservation-admin.routes.js';
 import type { AgentMessageAdministrationService } from './services/agent-messages/agent-message-administration.service.js';
 import type { AdminAuthService } from './services/auth/admin-auth.service.js';
 import type { ArticleAdministrationService } from './services/articles/article-administration.service.js';
 import type { CatalogFeatureOptions } from './services/articles/catalog/catalog-feature.js';
 import type { ArticleInferenceService } from './services/articles/article-inference.service.js';
 import type { FaqAdministrationService } from './services/faq/faq-administration.service.js';
+import type { ReservationAdministrationService } from './services/reservations/reservation-administration.service.js';
 import {
   WhatsAppConversationService,
   type WhatsAppConversationDependencies,
@@ -45,6 +47,10 @@ export interface CreateAppOptions {
   };
   readonly agentMessageAdmin?: {
     readonly administration: AgentMessageAdministrationService;
+    readonly authentication: AdminAuthService;
+  };
+  readonly reservationAdmin?: {
+    readonly administration: ReservationAdministrationService;
     readonly authentication: AdminAuthService;
   };
 }
@@ -151,12 +157,23 @@ export function createApp(options: CreateAppOptions): Express {
     );
   }
 
+  if (options.reservationAdmin) {
+    app.use(
+      '/api/admin/reservations',
+      createReservationAdminRouter(
+        options.reservationAdmin.administration,
+        options.reservationAdmin.authentication,
+      ),
+    );
+  }
+
   const openApi = createOpenApiDocument({
     auth: options.auth !== undefined,
     articles: options.articleAdmin !== undefined,
     articleInference: options.articleAdmin?.inference !== undefined,
     faqs: options.faqAdmin !== undefined,
     agentMessages: options.agentMessageAdmin !== undefined,
+    reservations: options.reservationAdmin !== undefined,
   });
   const swaggerOptions = {
     customSiteTitle: 'Seller Agent API',

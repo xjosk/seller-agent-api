@@ -22,6 +22,10 @@ import {
 import type { ArticleType, CreateArticleInput } from './models/article.model.js';
 import { publicArticleImagesSchema } from './models/article-image.model.js';
 import { createFaqSchema, faqCollectionSchema, faqSchema, updateFaqSchema } from './models/faq.model.js';
+import {
+  reservationFolioSchema, reservationPageSchema, reservationSchema, reservationStatusPatchSchema,
+  reservationStatusSchema,
+} from './models/reservation-admin.model.js';
 import { whatsAppWebhookSchema } from './models/whatsapp-webhook.model.js';
 import { MAX_IMAGE_FILE_BYTES } from './services/articles/images/article-image-processor.js';
 
@@ -444,12 +448,77 @@ const authPaths = {
   },
 };
 
+const reservationAdmin = { tags: ['Reservas'], security: adminSecurity };
+const reservationFolio = { name: 'folio', in: 'path', required: true, schema: schema(reservationFolioSchema) };
+const reservationPaths = {
+  '/api/admin/reservations': {
+    get: {
+      ...reservationAdmin,
+      summary: 'Listar reservas',
+      parameters: [
+        { name: 'page', schema: { type: 'integer', minimum: 1, default: 1 } },
+        { name: 'pageSize', schema: { type: 'integer', minimum: 1, maximum: 100, default: 20 } },
+        { name: 'status', schema: schema(reservationStatusSchema) },
+      ].map((parameter) => ({ in: 'query', required: false, ...parameter })),
+      responses: {
+        200: response('Reservas por fecha y folio descendentes, con el total filtrado.', schema(reservationPageSchema)),
+        400: error('Consulta inválida.'),
+        ...adminErrors,
+      },
+    },
+  },
+  '/api/admin/reservations/statuses': {
+    get: {
+      ...reservationAdmin,
+      summary: 'Consultar el catálogo de estados',
+      responses: {
+        200: response('Estados y etiquetas.', schema(z.object({
+          statuses: z.array(z.object({ value: reservationStatusSchema, label: z.string() })),
+        }))),
+        ...adminErrors,
+      },
+    },
+  },
+  '/api/admin/reservations/{folio}': {
+    get: {
+      ...reservationAdmin,
+      summary: 'Consultar una reserva por folio',
+      parameters: [reservationFolio],
+      responses: {
+        200: response('Detalle de la reserva.', schema(reservationSchema)),
+        400: error('Folio inválido.'),
+        404: missingResource,
+        ...adminErrors,
+      },
+    },
+  },
+  '/api/admin/reservations/{folio}/status': {
+    patch: {
+      ...reservationAdmin,
+      summary: 'Confirmar o cancelar una reserva pendiente',
+      parameters: [reservationFolio],
+      requestBody: body(schema(reservationStatusPatchSchema, 'input'), 'Estado solicitado.'),
+      responses: {
+        200: response('Reserva resultante, incluso al repetir una transición ya aplicada.', schema(reservationSchema)),
+        400: error('Folio, JSON o estado solicitado inválido.'),
+        404: missingResource,
+        409: response('Transición no viable. Una confirmación sin inventario deja la reserva como unavailable.', schema(
+          z.object({ error: z.string(), currentStatus: reservationStatusSchema }),
+        )),
+        413: payloadTooLarge,
+        ...adminErrors,
+      },
+    },
+  },
+};
+
 export function createOpenApiDocument(options: {
   readonly auth: boolean;
   readonly articles: boolean;
   readonly articleInference?: boolean;
   readonly faqs: boolean;
   readonly agentMessages?: boolean;
+  readonly reservations?: boolean;
 }) {
   return {
     openapi: '3.1.0',
@@ -494,6 +563,7 @@ export function createOpenApiDocument(options: {
       ...(options.articles && options.articleInference && articleInferencePaths),
       ...(options.faqs && faqPaths),
       ...(options.agentMessages && agentMessagePaths),
+      ...(options.reservations && reservationPaths),
     },
     components: {
       schemas: options.articles ? { Article: publicArticle } : {},

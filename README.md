@@ -258,6 +258,21 @@ Sin coincidencias, el agente indica que no hay artículos disponibles que cumpla
 
 La selección numerada de WhatsApp vence al cambiar el día en `America/Mexico_City`. Al pedir el detalle o la foto por número, el agente vuelve a comprobar que el artículo sigue disponible.
 
+## Gestión administrativa de reservas
+
+Las reservas de WhatsApp se crean como `pending_admin_confirmation`. Las rutas administrativas requieren una sesión con rol `admin` (`401` sin sesión válida, `403` sin el rol).
+
+| Método | Ruta | Respuesta |
+|---|---|---|
+| `GET` | `/api/admin/reservations` | `reservations`, `total`, `page` y `pageSize`. Acepta `status` opcional, `page` (1 por defecto) y `pageSize` (20 por defecto, máximo 100). Ordena por fecha y folio descendentes. |
+| `GET` | `/api/admin/reservations/statuses` | `statuses`, con `value` y `label` de cada estado. |
+| `GET` | `/api/admin/reservations/:folio` | Reserva por folio o `404`. |
+| `PATCH` | `/api/admin/reservations/:folio/status` | Acepta solo `{"status":"confirmed"}` o `{"status":"cancelled"}`. Devuelve la reserva, `400` por entrada inválida, `404` si no existe o `409` con `currentStatus` si la transición no es viable. |
+
+Cada reserva incluye `folio` como texto, `createdAt`, `status`, los `articleIds` y `articleNames` históricos, y `displayName` y `phoneNumber` (`null` si faltan). El listado devuelve el total del filtro aunque la página esté vacía.
+
+Confirmar aparta todos los artículos de la reserva y marca como `unavailable` las demás reservas pendientes con algún artículo ausente o no disponible. Si no se puede confirmar, solo la reserva solicitada pasa a `unavailable` y se devuelve `409`. Cancelar pasa a `cancelled` sin cambios de inventario. Repetir una confirmación o cancelación ya aplicada devuelve la reserva sin repetir sus efectos. Los intentos de cambio se auditan y no envían notificaciones.
+
 ## Base de conocimiento FAQ
 
 Las FAQs, preguntas alternativas y embeddings se almacenan en PostgreSQL, configurado mediante `DATABASE_URL`. La misma base contiene los checkpoints de LangGraph, pero sus tablas son administradas exclusivamente por `PostgresSaver`. PostgreSQL comienza vacío: no se importan datos ni historiales desde los archivos SQLite anteriores, que se conservan fuera de uso.
