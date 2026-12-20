@@ -1,6 +1,8 @@
 import { ChatOpenAI } from '@langchain/openai';
 import { createApp } from './app.js';
 import { createAuth } from './auth.js';
+import { AgentMessageAdministrationService } from './services/agent-messages/agent-message-administration.service.js';
+import { PostgresAgentMessageRepository } from './services/agent-messages/postgres-agent-message-repository.js';
 import { AdminAuthService } from './services/auth/admin-auth.service.js';
 import { ArticleAdministrationService } from './services/articles/article-administration.service.js';
 import { ArticleImageDeletionService } from './services/articles/images/article-image-deletion.service.js';
@@ -139,6 +141,10 @@ const app = createApp({
   },
   faqAdmin: {
     administration: faqAdministrationService,
+    authentication: adminAuthService,
+  },
+  agentMessageAdmin: {
+    administration: new AgentMessageAdministrationService(new PostgresAgentMessageRepository(postgresPool)),
     authentication: adminAuthService,
   },
   articleAdmin: {

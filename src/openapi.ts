@@ -1,4 +1,13 @@
 import { z } from 'zod';
+import {
+  agentMessageIdSchema,
+  agentMessageListSchema,
+  agentMessageSchema,
+  createAgentMessageBatchSchema,
+  createAgentMessageSchema,
+  updateAgentMessageBatchSchema,
+  updateAgentMessageSchema,
+} from './models/agent-message.model.js';
 import { articleInferenceInputSchema, articleInferenceSchema } from './models/article-inference.model.js';
 import {
   articleIdSchema,
@@ -51,6 +60,89 @@ const adminErrors = {
   401: error('Sesión ausente, inválida, expirada o revocada.'),
   403: error('La sesión no tiene el rol admin.'),
   500: serverError,
+};
+
+const agentMessages = { tags: ['Mensajes del agente'], security: adminSecurity };
+const agentMessageId = { name: 'id', in: 'path', required: true, schema: schema(agentMessageIdSchema) };
+const agentMessage = schema(agentMessageSchema);
+const agentMessageArray = schema(z.array(agentMessageSchema).min(1));
+const agentMessageWriteErrors = {
+  ...adminErrors,
+  400: error('JSON, ID o datos del mensaje inválidos.'),
+  413: payloadTooLarge,
+};
+const agentMessagePaths = {
+  '/api/admin/agent-messages': {
+    get: {
+      ...agentMessages,
+      summary: 'Listar mensajes del agente',
+      responses: {
+        200: response(
+          'Mensajes ordenados por posición ascendente y, en caso de empate, por ID. El catálogo showWhen se incluye aunque no haya mensajes.',
+          schema(agentMessageListSchema),
+        ),
+        ...adminErrors,
+      },
+    },
+    post: {
+      ...agentMessages,
+      summary: 'Crear uno o varios mensajes del agente',
+      requestBody: body({
+        oneOf: [schema(createAgentMessageSchema, 'input'), schema(createAgentMessageBatchSchema, 'input')],
+      }, 'Envía un objeto o un arreglo no vacío. Cada texto debe contener un carácter distinto de espacio en blanco. El lote se guarda de forma atómica.'),
+      responses: {
+        201: response('Mensaje o arreglo de mensajes creados en el orden de la solicitud.', {
+          oneOf: [agentMessage, agentMessageArray],
+        }),
+        ...agentMessageWriteErrors,
+      },
+    },
+    patch: {
+      ...agentMessages,
+      summary: 'Actualizar un lote de mensajes del agente',
+      requestBody: body({
+        ...schema(updateAgentMessageBatchSchema, 'input'),
+        items: { ...schema(updateAgentMessageBatchSchema.element, 'input'), minProperties: 2 },
+      }, 'Cada elemento requiere un ID no repetido y al menos un campo editable. Cualquier fallo revierte el lote completo.'),
+      responses: {
+        200: response('Mensajes actualizados en el orden de la solicitud.', agentMessageArray),
+        ...agentMessageWriteErrors,
+        404: error('Al menos un ID del lote no existe.'),
+      },
+    },
+  },
+  '/api/admin/agent-messages/{id}': {
+    get: {
+      ...agentMessages, summary: 'Consultar un mensaje del agente', parameters: [agentMessageId],
+      responses: {
+        200: response('Mensaje del agente.', agentMessage),
+        ...adminErrors,
+        400: error('ID inválido.'),
+        404: missingResource,
+      },
+    },
+    patch: {
+      ...agentMessages, summary: 'Actualizar un mensaje del agente', parameters: [agentMessageId],
+      requestBody: body(
+        { ...schema(updateAgentMessageSchema, 'input'), minProperties: 1 },
+        'Incluye al menos un campo editable. Cambiar la posición no desplaza otros mensajes.',
+      ),
+      responses: {
+        200: response('Mensaje actualizado.', agentMessage),
+        ...agentMessageWriteErrors,
+        404: missingResource,
+      },
+    },
+    delete: {
+      ...agentMessages, summary: 'Eliminar un mensaje del agente', parameters: [agentMessageId],
+      responses: {
+        204: response('Mensaje eliminado.'),
+        ...adminErrors,
+        400: error('ID inválido.'),
+        404: missingResource,
+      },
+    },
+  },
 };
 
 const publicArticle = schema(z.discriminatedUnion('type', [
@@ -342,6 +434,7 @@ export function createOpenApiDocument(options: {
   readonly articles: boolean;
   readonly articleInference?: boolean;
   readonly faqs: boolean;
+  readonly agentMessages?: boolean;
 }) {
   return {
     openapi: '3.1.0',
@@ -385,6 +478,7 @@ export function createOpenApiDocument(options: {
       ...(options.articles && articlePaths),
       ...(options.articles && options.articleInference && articleInferencePaths),
       ...(options.faqs && faqPaths),
+      ...(options.agentMessages && agentMessagePaths),
     },
     components: {
       schemas: options.articles ? { Article: publicArticle } : {},

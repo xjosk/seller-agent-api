@@ -12,6 +12,8 @@ import {
 } from './routes/whatsapp-webhook.routes.js';
 import { createFaqAdminRouter } from './routes/faq-admin.routes.js';
 import { createArticleAdminRouter } from './routes/article-admin.routes.js';
+import { createAgentMessageAdminRouter } from './routes/agent-message-admin.routes.js';
+import type { AgentMessageAdministrationService } from './services/agent-messages/agent-message-administration.service.js';
 import type { AdminAuthService } from './services/auth/admin-auth.service.js';
 import type { ArticleAdministrationService } from './services/articles/article-administration.service.js';
 import type { CatalogFeatureOptions } from './services/articles/catalog/catalog-feature.js';
@@ -40,6 +42,10 @@ export interface CreateAppOptions {
     readonly administration: ArticleAdministrationService;
     readonly authentication: AdminAuthService;
     readonly inference?: ArticleInferenceService;
+  };
+  readonly agentMessageAdmin?: {
+    readonly administration: AgentMessageAdministrationService;
+    readonly authentication: AdminAuthService;
   };
 }
 
@@ -133,11 +139,22 @@ export function createApp(options: CreateAppOptions): Express {
     );
   }
 
+  if (options.agentMessageAdmin) {
+    app.use(
+      '/api/admin/agent-messages',
+      createAgentMessageAdminRouter(
+        options.agentMessageAdmin.administration,
+        options.agentMessageAdmin.authentication,
+      ),
+    );
+  }
+
   const openApi = createOpenApiDocument({
     auth: options.auth !== undefined,
     articles: options.articleAdmin !== undefined,
     articleInference: options.articleAdmin?.inference !== undefined,
     faqs: options.faqAdmin !== undefined,
+    agentMessages: options.agentMessageAdmin !== undefined,
   });
   const swaggerOptions = {
     customSiteTitle: 'Seller Agent API',
