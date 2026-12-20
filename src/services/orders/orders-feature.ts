@@ -57,6 +57,7 @@ export interface OrderCloseAttempt {
 }
 
 export interface OrderCloseRepository {
+  findOrderCloseAttempt(customerId: string, eventId: string): Promise<OrderCloseAttempt | undefined>;
   expectOrderClose(customerId: string, orderId: string, action?: OrderCloseAction): Promise<void>;
   clearOrderClosePrompt(customerId: string): Promise<void>;
   beginOrderClose(customerId: string, eventId: string, intent: OrderCloseIntent): Promise<{
@@ -173,6 +174,11 @@ export class OrdersFeature {
     return 'handled';
   }
 
+  async resumeClose(turn: OrderTurn): Promise<boolean> {
+    const attempt = await this.closeRepository.findOrderCloseAttempt(turn.customerId, turn.eventId);
+    return attempt ? this.completeClose(turn, attempt, this.closeRepository) : false;
+  }
+
   async handleCartQuery(turn: OrderTurn, text: string): Promise<boolean> {
     const query = cartQuery(text);
     if (!query) return false;
@@ -240,6 +246,12 @@ export class OrdersFeature {
     const { customerId, eventId } = turn;
     const { attempt, created } = await repository.beginOrderClose(customerId, eventId, intent);
     if (attempt.ignored) return !created;
+    return this.completeClose(turn, attempt, repository);
+  }
+
+  private async completeClose(turn: OrderTurn, attempt: OrderCloseAttempt, repository: OrderCloseRepository): Promise<boolean> {
+    const { customerId, eventId } = turn;
+    if (attempt.ignored) return true;
     if (attempt.sent) return true;
 
     let outcome = attempt;

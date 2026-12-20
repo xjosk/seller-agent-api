@@ -4,7 +4,7 @@ import type { AgentMessageAdministrationService } from '../agent-messages/agent-
 import { articleCurrency, formatArticleHeading } from '../articles/article-heading.js';
 import { CatalogFeature, type CatalogFeatureOptions } from '../articles/catalog/catalog-feature.js';
 import { catalogChoice, normalizeCatalogChoice, normalizeText, selectionNumber } from '../articles/catalog/catalog-choice.js';
-import type { ConversationService } from '../conversation/conversation.service.js';
+import type { ConversationReply, ConversationService } from '../conversation/conversation.service.js';
 import { guardrailReplies } from '../conversation/conversation-guardrail.service.js';
 import type { FaqRepository } from '../faq/faq-repository.js';
 import type { DailyArticleCatalogService } from '../articles/catalog/daily-article-catalog.service.js';
@@ -30,7 +30,8 @@ type SelectionRepository = Pick<PostgresWhatsAppCatalogSelectionRepository,
 
 export interface WhatsAppConversationDependencies {
   readonly conversation: Pick<ConversationService,
-    'tryKnowledgeReply' | 'generateFallbackReplyWithMedia' | 'deleteThread' | 'hasActiveThread' | 'ensureThread'>;
+    'tryKnowledgeReply' | 'generateFallbackReplyWithMedia' | 'openWelcomeCatalog' |
+    'deleteThread' | 'hasActiveThread' | 'ensureThread'>;
   readonly messages: Pick<WhatsAppMessageService, 'sendTextReply' | 'sendImageReply'>;
   readonly images: Pick<S3ArticleImageStorage, 'download'>;
   readonly selections?: SelectionRepository;
@@ -154,20 +155,32 @@ export class WhatsAppConversationService {
       .then(async () => {
         await this.orders?.cleanClosedOrder(turn);
         const text = message.type === 'text' ? message.text?.body : undefined;
-        const firstTurn = Boolean(text?.trim()) && !await this.conversation.hasActiveThread(threadId);
-        const greeted = firstTurn && await this.sendGreetings(message);
-        if (greeted) {
-          const current = await this.selections?.getCurrent(senderId);
-          await this.sendSuggestions(message, senderId, current, undefined, true);
-        }
-        const outcome = await this.processMessage(message, turn, text, firstTurn, greeted);
-        if (firstTurn && outcome !== 'orderClose') {
-          if (this.faqs && !greeted && outcome !== 'suggestions') {
+        if (text?.trim() && !await this.conversation.hasActiveThread(threadId)) {
+          if (await this.orders?.resumeClose(turn)) return;
+          await this.sendGreetings(message);
+          const suggest = async () => {
             const current = await this.selections?.getCurrent(senderId);
-            await this.sendSuggestions(message, senderId, current, guardrailReplies.greeting, true);
+            await this.sendSuggestions(message, senderId, current, undefined, true);
+          };
+          if (this.catalogFeature.showOnFirstGreet) {
+            await this.conversation.openWelcomeCatalog(threadId, {
+              catalogFormat: this.catalogFeature.catalogFormat,
+              ...(this.orders ? { catalogListFollowUp: this.orders.catalogListFollowUp } : {}),
+            }, async (reply) => {
+              if (reply.catalogSelection) {
+                await this.sendCatalogPage(message, senderId, reply, reply.catalogSelection);
+              } else {
+                await this.sendLongReply(message, reply.text);
+              }
+              await suggest();
+            });
+          } else {
+            await suggest();
           }
           await this.conversation.ensureThread(threadId);
+          return;
         }
+        await this.processMessage(message, turn, text);
       });
     this.queues.set(threadId, currentTurn);
 
@@ -180,27 +193,24 @@ export class WhatsAppConversationService {
     }
   }
 
-  private async sendGreetings(message: WhatsAppMessage): Promise<boolean> {
+  private async sendGreetings(message: WhatsAppMessage): Promise<void> {
     const records = await this.agentMessages?.list().catch(() => []) ?? [];
     // WhatsApp only handles greeting records, even if the administration service gains other events.
     // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
     const greetings = records.filter(({ showWhen }) => showWhen === 'greeting');
-    for (const { text } of greetings) {
+    for (const { text } of greetings.length ? greetings : [{ text: guardrailReplies.greeting }]) {
       await this.sendLongReply(message, text);
     }
-    return greetings.length > 0;
   }
 
   private async processMessage(
     message: WhatsAppMessage,
     turn: OrderTurn,
     text: string | undefined,
-    firstTurn: boolean,
-    greeted: boolean,
-  ): Promise<'suggestions' | 'orderClose' | undefined> {
+  ): Promise<void> {
     const { customerId: senderId, conversationId: threadId } = turn;
     const close = await this.orders?.handleClose(turn, text);
-    if (close) return close === 'closed' ? 'orderClose' : undefined;
+    if (close) return;
     if (!text?.trim()) {
       await this.messages.sendTextReply(message, unsupportedContentReply);
       return;
@@ -252,14 +262,13 @@ export class WhatsAppConversationService {
 
     const paginate = /^(?:muestrame )?mas opciones$/.test(normalizeCatalogChoice(text));
     const openCatalog = this.catalogFeature.matchesOpenCommand(text);
-    const openOnGreeting = firstTurn && this.catalogFeature.showOnFirstGreet;
-    const reply = this.selections || openCatalog || openOnGreeting || photoCatalog
+    const reply = this.selections || openCatalog || photoCatalog
       ? await this.conversation.generateFallbackReplyWithMedia(threadId, text, {
         ...(this.selections ? {
           numberedCatalog: current ? 'current' : 'missing',
           catalogDetailRequested: request.detail,
         } : {}),
-        ...(openCatalog ? { openCatalog: 'request' } : openOnGreeting ? { openCatalog: 'greeting' } : {}),
+        ...(openCatalog ? { openCatalog: 'request' } : {}),
         ...(photoCatalog ? { catalogFormat: 'photo' } : {}),
         ...(paginate && current
           ? { catalogPageSelection: { catalogDate: current.catalogDate, articleIds: [...current.articleIds] } }
@@ -270,31 +279,12 @@ export class WhatsAppConversationService {
     if (reply.guardrailDecision) {
       const intro = reply.guardrailDecision === 'blocked' || reply.guardrailDecision === 'unavailable'
         ? undefined : reply.text;
-      if (greeted) {
-        if (intro && reply.guardrailDecision !== 'greeting') await this.sendLongReply(message, intro);
-        return 'suggestions';
-      }
-      const includeFaqs = firstTurn && this.faqs !== undefined;
-      const welcome = includeFaqs && reply.guardrailDecision !== 'greeting'
-        ? [guardrailReplies.greeting, intro].filter(Boolean).join('\n\n')
-        : intro;
-      await this.sendSuggestions(message, senderId, current, welcome, includeFaqs);
-      return 'suggestions';
+      await this.sendSuggestions(message, senderId, current, intro);
+      return;
     }
     if (!reply.imageKey) {
       if (reply.catalogSelection) {
-        if (reply.catalogPhotos) {
-          const { header, entries, followUp } = reply.catalogPhotos;
-          await this.messages.sendTextReply(message, header);
-          for (const { caption, imageKey } of entries) {
-            if (imageKey) await this.sendPhoto(message, imageKey, caption, caption);
-            else await this.messages.sendTextReply(message, caption);
-          }
-          await this.messages.sendTextReply(message, followUp);
-        } else {
-          await this.sendLongReply(message, reply.text);
-        }
-        await this.selections?.save(senderId, reply.catalogSelection);
+        await this.sendCatalogPage(message, senderId, reply, reply.catalogSelection);
       } else if (reply.catalogDetailRequested && current && this.selections) {
         const updated = await this.selections.updateFollowUp(senderId, current, { pendingStep: 'choose_detail_number' });
         await this.messages.sendTextReply(message, updated ? reply.text : staleSelectionReply);
@@ -306,11 +296,30 @@ export class WhatsAppConversationService {
       } else {
         await this.messages.sendTextReply(message, reply.text);
       }
-      return reply.catalogSelection && (openOnGreeting || openCatalog) ? 'suggestions' : undefined;
+      return;
     }
 
     await this.sendPhoto(message, reply.imageKey, reply.text, 'Por ahora no pude mostrarte la foto.');
-    return undefined;
+  }
+
+  private async sendCatalogPage(
+    message: WhatsAppMessage,
+    senderId: string,
+    reply: ConversationReply,
+    selection: WhatsAppCatalogSelection,
+  ): Promise<void> {
+    if (reply.catalogPhotos) {
+      const { header, entries, followUp } = reply.catalogPhotos;
+      await this.messages.sendTextReply(message, header);
+      for (const { caption, imageKey } of entries) {
+        if (imageKey) await this.sendPhoto(message, imageKey, caption, caption);
+        else await this.messages.sendTextReply(message, caption);
+      }
+      await this.messages.sendTextReply(message, followUp);
+    } else {
+      await this.sendLongReply(message, reply.text);
+    }
+    await this.selections?.save(senderId, selection);
   }
 
   private async sendSuggestions(

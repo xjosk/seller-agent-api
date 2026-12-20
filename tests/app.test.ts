@@ -5,6 +5,7 @@ import type { Auth } from '../src/auth.js';
 import type { AdminAuthService } from '../src/services/auth/admin-auth.service.js';
 import type { ArticleAdministrationService } from '../src/services/articles/article-administration.service.js';
 import type { CatalogFeatureOptions } from '../src/services/articles/catalog/catalog-feature.js';
+import type { ConversationService } from '../src/services/conversation/conversation.service.js';
 import { AgentMessageAdministrationService } from '../src/services/agent-messages/agent-message-administration.service.js';
 import { postWhatsAppMessage } from './helpers/webhook-test.helper.js';
 
@@ -36,6 +37,7 @@ it('reads configured greetings directly from the administration service for a Wh
     whatsAppConversation: {
       conversation: {
         generateFallbackReplyWithMedia: vi.fn().mockResolvedValue({ text: 'Sí, tenemos iPhone 15.' }),
+        openWelcomeCatalog: vi.fn(),
         tryKnowledgeReply: vi.fn().mockResolvedValue(null),
         hasActiveThread: vi.fn().mockResolvedValue(false),
         ensureThread: vi.fn(),
@@ -54,20 +56,18 @@ it('reads configured greetings directly from the administration service for a Wh
 
   expect(list).toHaveBeenCalledTimes(1);
   expect(authenticate).not.toHaveBeenCalled();
-  expect(sendTextReply).toHaveBeenCalledTimes(3);
+  expect(sendTextReply).toHaveBeenCalledTimes(2);
   expect(sendTextReply).toHaveBeenNthCalledWith(1, expect.anything(), 'Gracias por escribirnos');
   expect(sendTextReply).toHaveBeenNthCalledWith(2, expect.anything(), expect.stringContaining('Puedes usar estas sugerencias'));
-  expect(sendTextReply).toHaveBeenNthCalledWith(3, expect.anything(), 'Sí, tenemos iPhone 15.');
 });
 
 describe('WhatsApp catalog behavior', () => {
   it.each<{ catalog?: CatalogFeatureOptions; body: string; context?: object }>([
-    { catalog: { showOnFirstGreet: true }, body: 'Hola', context: { openCatalog: 'greeting' } },
     { body: 'Hola' },
     { body: '¡VÉR, CATÁLOGO!', context: { openCatalog: 'request' } },
     { catalog: { catalogFormat: 'photo' }, body: 'Ver catálogo', context: { openCatalog: 'request', catalogFormat: 'photo' } },
     { body: 'Ver catálogo de iPhone' },
-  ])('passes the configured opening for "$body" to the conversation', async ({ catalog, body, context }) => {
+  ])('passes the configured opening for "$body" on an active thread', async ({ catalog, body, context }) => {
     const generateFallbackReplyWithMedia = vi.fn().mockResolvedValue({ text: 'Respuesta' });
     const app = createApp({
       whatsApp,
@@ -75,8 +75,9 @@ describe('WhatsApp catalog behavior', () => {
       whatsAppConversation: {
         conversation: {
           generateFallbackReplyWithMedia,
+          openWelcomeCatalog: vi.fn(),
           tryKnowledgeReply: vi.fn().mockResolvedValue(null),
-          hasActiveThread: vi.fn().mockResolvedValue(false),
+          hasActiveThread: vi.fn().mockResolvedValue(true),
           ensureThread: vi.fn(),
           deleteThread: vi.fn(),
         },
@@ -91,6 +92,40 @@ describe('WhatsApp catalog behavior', () => {
     expect(generateFallbackReplyWithMedia).toHaveBeenCalledWith(
       'whatsapp:16505551234', body, ...(context ? [context] : []),
     );
+  });
+
+  it('sends the empty catalog notice between the greeting and suggestions', async () => {
+    const generateFallbackReplyWithMedia = vi.fn();
+    const openWelcomeCatalog = vi.fn<ConversationService['openWelcomeCatalog']>(
+      (_threadId, _options, deliver) => deliver({ text: 'Hoy no hay artículos disponibles.' }),
+    );
+    const sendTextReply = vi.fn();
+    const app = createApp({
+      whatsApp,
+      catalog: { showOnFirstGreet: true },
+      whatsAppConversation: {
+        conversation: {
+          generateFallbackReplyWithMedia, openWelcomeCatalog,
+          tryKnowledgeReply: vi.fn(), hasActiveThread: vi.fn().mockResolvedValue(false),
+          ensureThread: vi.fn(), deleteThread: vi.fn(),
+        },
+        messages: { sendTextReply, sendImageReply: vi.fn() },
+        images: { download: vi.fn() },
+      },
+    });
+
+    await postWhatsAppMessage(app, whatsApp.appSecret, {
+      from: '16505551234', id: 'wamid.catalog', timestamp: String(Math.floor(Date.now() / 1000)),
+      type: 'text', text: { body: '¿Tienen iPhone 15?' },
+    }).expect(200);
+
+    expect(openWelcomeCatalog).toHaveBeenCalledExactlyOnceWith(
+      'whatsapp:16505551234', { catalogFormat: 'text' }, expect.any(Function),
+    );
+    expect(generateFallbackReplyWithMedia).not.toHaveBeenCalled();
+    expect(sendTextReply).toHaveBeenCalledTimes(3);
+    expect(sendTextReply).toHaveBeenNthCalledWith(2, expect.anything(), 'Hoy no hay artículos disponibles.');
+    expect(sendTextReply).toHaveBeenNthCalledWith(3, expect.anything(), expect.stringContaining('Puedes usar estas sugerencias'));
   });
 });
 

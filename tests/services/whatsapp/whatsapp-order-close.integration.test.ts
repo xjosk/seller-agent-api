@@ -42,6 +42,7 @@ describe.skipIf(!databaseUrl)('WhatsApp order close with PostgreSQL', () => {
         tryKnowledgeReply: vi.fn<ConversationService['tryKnowledgeReply']>().mockResolvedValue(null),
         generateFallbackReplyWithMedia: vi.fn<ConversationService['generateFallbackReplyWithMedia']>()
           .mockResolvedValue({ text: 'Otra consulta' }),
+        openWelcomeCatalog: vi.fn<ConversationService['openWelcomeCatalog']>(),
         deleteThread: vi.fn<ConversationService['deleteThread']>().mockRejectedValueOnce(new Error('Interrupted')),
         hasActiveThread: vi.fn<ConversationService['hasActiveThread']>().mockResolvedValue(true),
         ensureThread: vi.fn<ConversationService['ensureThread']>(),
@@ -99,6 +100,7 @@ describe.skipIf(!databaseUrl)('WhatsApp order close with PostgreSQL', () => {
       await send('Mi pedido');
       messages.sendTextReply.mockClear();
       const confirmation = event('Sí');
+      conversation.tryKnowledgeReply.mockClear().mockResolvedValueOnce('Respuesta FAQ');
       await post(confirmation, 500);
       expect(messages.sendTextReply).not.toHaveBeenCalled();
       expect(await orders.getById(sender, order.id)).toMatchObject({
@@ -115,6 +117,8 @@ describe.skipIf(!databaseUrl)('WhatsApp order close with PostgreSQL', () => {
       expect(await selections.getCurrent(otherSender)).toEqual(selection);
       expect(conversation.deleteThread.mock.calls).toEqual([[`whatsapp:${sender}`], [`whatsapp:${sender}`]]);
       expect(conversation.ensureThread).not.toHaveBeenCalled();
+      expect(conversation.tryKnowledgeReply).not.toHaveBeenCalled();
+      conversation.tryKnowledgeReply.mockReset().mockResolvedValue(null);
 
       const next = await orders.addToPending(sender, first);
       await selections.save(sender, selection);

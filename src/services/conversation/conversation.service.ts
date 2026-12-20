@@ -58,7 +58,7 @@ const catalogContextSchema = z.object({
   numberedCatalog: z.enum(['current', 'missing']).optional(),
   catalogDetailRequested: z.boolean().optional(),
   catalogListFollowUp: z.string().optional(),
-  openCatalog: z.enum(['request', 'greeting']).optional(),
+  openCatalog: z.literal('request').optional(),
   catalogPageSelection: z.object({ catalogDate: z.string(), articleIds: z.array(z.string()) }).optional(),
   catalogFormat: z.enum(['photo', 'text']).optional(),
 });
@@ -69,7 +69,7 @@ const conversationContextSchema = catalogContextSchema.extend({
 type ConversationContext = z.infer<typeof conversationContextSchema>;
 
 interface ConversationAgent {
-  updateState(config: { configurable: { thread_id: string } }, values: { messages: [] }): Promise<unknown>;
+  updateState(config: { configurable: { thread_id: string } }, values: { messages: BaseMessage[] }): Promise<unknown>;
   invoke(
     input: { messages: Array<{ role: 'user'; content: string }> },
     config: { configurable: { thread_id: string }; context: ConversationContext },
@@ -396,8 +396,7 @@ function commercialRoutingMiddleware(
         return fixedGuardrailMessage('unavailable');
       }
       if (dailyCatalog) {
-        if ((openCatalog === 'greeting' && decision === 'greeting') ||
-          (openCatalog === 'request' && (decision === 'article' || decision === 'clarify'))) {
+        if (openCatalog === 'request' && (decision === 'article' || decision === 'clarify')) {
           return generalCatalogReply(dailyCatalog, 1, catalogListFollowUp, catalogFormat === 'photo');
         }
         if (catalogPageSelection && (decision === 'article' || decision === 'clarify')) {
@@ -483,6 +482,7 @@ export class ConversationService {
     private readonly knowledgeBase: KnowledgeBase,
     private readonly classifyQuestion: QuestionClassifier,
     private readonly checkpointer: Pick<PostgresSaver, 'deleteThread' | 'getTuple'>,
+    private readonly dailyCatalog?: DailyArticleCatalogService,
   ) {}
 
   static async create(
@@ -523,7 +523,7 @@ If an inventory search returns no articles, say there are no available articles 
       middleware: [commercialRoutingMiddleware(guardrail, knowledgeBase, now, classifier, dailyCatalog), recentMessagesMiddleware],
     });
 
-    return new ConversationService(agent, knowledgeBase, classifyQuestion, checkpointer);
+    return new ConversationService(agent, knowledgeBase, classifyQuestion, checkpointer, dailyCatalog);
   }
 
   async deleteThread(threadId: string): Promise<void> {
@@ -560,12 +560,30 @@ If an inventory search returns no articles, say there are no available articles 
     return this.invoke(threadId, text, context);
   }
 
+  async openWelcomeCatalog(
+    threadId: string,
+    { catalogListFollowUp, catalogFormat }: Pick<CatalogContext, 'catalogListFollowUp' | 'catalogFormat'>,
+    deliver: (reply: ConversationReply) => Promise<void>,
+  ): Promise<void> {
+    const message = this.dailyCatalog
+      ? await generalCatalogReply(this.dailyCatalog, 1, catalogListFollowUp, catalogFormat === 'photo')
+      : catalogSearchMissReply();
+    const reply = this.readReply(message);
+    await deliver(reply);
+    if (reply.catalogSelection) {
+      await this.agent.updateState({ configurable: { thread_id: threadId } }, { messages: [message] });
+    }
+  }
+
   private async invoke(threadId: string, text: string, context: ConversationContext): Promise<ConversationReply> {
     const result = await this.agent.invoke(
       { messages: [{ role: 'user', content: text }] },
       { configurable: { thread_id: threadId }, context },
     );
-    const lastMessage = result.messages.at(-1);
+    return this.readReply(result.messages.at(-1));
+  }
+
+  private readReply(lastMessage: BaseMessage | undefined): ConversationReply {
     if (!lastMessage || lastMessage.type !== 'ai') {
       return { text: guardrailReplies.unavailable, guardrailDecision: 'unavailable' };
     }

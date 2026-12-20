@@ -49,11 +49,16 @@ export class PostgresWhatsAppOrderCloseRepository implements OrderCloseRepositor
   }
 
   async getOrderCloseAttempt(senderId: string, messageId: string): Promise<OrderCloseAttempt> {
+    const attempt = await this.findOrderCloseAttempt(senderId, messageId);
+    if (!attempt) throw new Error('Missing WhatsApp order close attempt');
+    return attempt;
+  }
+
+  async findOrderCloseAttempt(senderId: string, messageId: string): Promise<OrderCloseAttempt | undefined> {
     const [attempt] = await queryRows<OrderCloseAttempt>(this.pool, `
       SELECT order_id AS "orderId", action, ignored, reply, sent FROM whatsapp_order_close_attempts
       WHERE whatsapp_sender_id = $1 AND message_id = $2
     `, [senderId, messageId]);
-    if (!attempt) throw new Error('Missing WhatsApp order close attempt');
     return attempt;
   }
 
