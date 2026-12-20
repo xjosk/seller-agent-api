@@ -11,6 +11,8 @@ const multipleChoices = new RegExp(
   `^${numberToken}\\b.*(?:\\by\\b|\\bo\\b|[.,/;+-]|\\s)\\s*(?:(?:el|la|numero|opcion)\\s+)*${numberToken}\\b`,
 );
 
+export const reopenCatalogReply = 'Para asegurarme de elegir el artículo correcto, vuelve a abrir el catálogo y dime el número.';
+
 export function normalizeText(text: string): string {
   return text.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase().trim()
     .replace(/\s+/g, ' ');

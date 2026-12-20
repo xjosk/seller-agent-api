@@ -47,11 +47,17 @@ export interface ConversationReply {
   readonly catalogSelection?: WhatsAppCatalogSelection;
   readonly catalogSearchMiss?: true;
   readonly catalogDetailRequested?: true;
-  readonly catalogPhotos?: {
-    readonly header: string;
-    readonly entries: readonly { readonly caption: string; readonly imageKey?: string }[];
-    readonly followUp: string;
-  };
+  readonly catalogPhotos?: CatalogPage;
+  readonly publishCatalog?: (
+    numberedArticleIds: readonly string[],
+    deliver: (reply: ConversationReply) => Promise<void>,
+  ) => Promise<void>;
+}
+
+interface CatalogPage {
+  readonly header: string;
+  readonly entries: readonly { readonly caption: string; readonly imageKey?: string }[];
+  readonly followUp: string;
 }
 
 const catalogContextSchema = z.object({
@@ -61,6 +67,7 @@ const catalogContextSchema = z.object({
   openCatalog: z.literal('request').optional(),
   catalogPageSelection: z.object({ catalogDate: z.string(), articleIds: z.array(z.string()) }).optional(),
   catalogFormat: z.enum(['photo', 'text']).optional(),
+  deferCatalogDelivery: z.boolean().optional(),
 });
 type CatalogContext = z.infer<typeof catalogContextSchema>;
 const conversationContextSchema = catalogContextSchema.extend({
@@ -69,6 +76,7 @@ const conversationContextSchema = catalogContextSchema.extend({
 type ConversationContext = z.infer<typeof conversationContextSchema>;
 
 interface ConversationAgent {
+  getState(config: { configurable: { thread_id: string } }): Promise<{ values: { messages?: BaseMessage[] } }>;
   updateState(config: { configurable: { thread_id: string } }, values: { messages: BaseMessage[] }): Promise<unknown>;
   invoke(
     input: { messages: Array<{ role: 'user'; content: string }> },
@@ -162,6 +170,9 @@ function conversationContext(messages: readonly BaseMessage[]): BaseMessage[] {
     if (message.type === 'human') {
       turnStart = context.length;
     }
+    if (message.response_metadata['catalog_unpublished'] === true) {
+      continue;
+    }
     if (message.type === 'ai' && message.response_metadata['guardrail_fixed'] !== undefined) {
       context.length = turnStart;
     } else if (index >= currentTurnStart || message.type === 'human') {
@@ -221,6 +232,7 @@ async function generalCatalogReply(
     response_metadata: {
       guardrail_approved: true,
       general_catalog_page: result.page,
+      catalog_page: { header, entries, followUp } satisfies CatalogPage,
       ...(photo ? { catalog_photos: { header, entries, followUp } satisfies ConversationReply['catalogPhotos'] } : {}),
       catalog_selection: {
         catalogDate: result.date,
@@ -251,6 +263,7 @@ async function reviewReply(
   numberedCatalog = false,
   catalogListFollowUp = defaultCatalogFollowUp,
   photoCatalog = false,
+  deferCatalogDelivery = false,
 ): Promise<AIMessage> {
   if (response.tool_calls?.length) {
     response.content = '';
@@ -297,6 +310,8 @@ async function reviewReply(
   delete metadata['catalog_search_miss'];
   delete metadata['catalog_detail_requested'];
   delete metadata['catalog_photos'];
+  delete metadata['catalog_page'];
+  delete metadata['catalog_unpublished'];
   let candidate = draftText;
   if (showList) {
     const detailRequested = numberedCatalog && messages.slice(turnStart + 1).some(
@@ -317,6 +332,8 @@ async function reviewReply(
       };
     });
     candidate = [header, ...entries.map(({ caption }) => caption), followUp].join('\n');
+    metadata['catalog_page'] = { header, entries, followUp } satisfies CatalogPage;
+    if (deferCatalogDelivery) metadata['catalog_unpublished'] = true;
     if (photoCatalog && numberedCatalog) {
       metadata['catalog_photos'] = { header, entries, followUp } satisfies ConversationReply['catalogPhotos'];
     }
@@ -375,12 +392,20 @@ function commercialRoutingMiddleware(
     wrapModelCall: async (originalRequest, handler) => {
       const request = { ...originalRequest, messages: conversationContext(originalRequest.messages) };
       const { numberedCatalog, catalogDetailRequested, catalogListFollowUp, knowledgeAnswer,
-        openCatalog, catalogPageSelection, catalogFormat } = request.runtime.context;
+        openCatalog, catalogPageSelection, catalogFormat, deferCatalogDelivery } = request.runtime.context;
+      const photo = catalogFormat === 'photo';
+      const generalPage = async (page: number, catalog: DailyArticleCatalogService) => {
+        const reply = await generalCatalogReply(catalog, page, catalogListFollowUp, photo);
+        if (deferCatalogDelivery && reply.response_metadata['catalog_selection']) {
+          reply.response_metadata['catalog_unpublished'] = true;
+        }
+        return reply;
+      };
 
       const lastHumanMessage = request.messages.at(-1);
       if (lastHumanMessage?.type !== 'human') {
         return reviewReply(guardrail, await handler(request), request.messages, undefined, false, !!numberedCatalog,
-          catalogListFollowUp, catalogFormat === 'photo');
+          catalogListFollowUp, photo, deferCatalogDelivery);
       }
       if (knowledgeAnswer) return directAnswerMessage(knowledgeAnswer, request.messages, now);
 
@@ -397,11 +422,11 @@ function commercialRoutingMiddleware(
       }
       if (dailyCatalog) {
         if (openCatalog === 'request' && (decision === 'article' || decision === 'clarify')) {
-          return generalCatalogReply(dailyCatalog, 1, catalogListFollowUp, catalogFormat === 'photo');
+          return generalPage(1, dailyCatalog);
         }
         if (catalogPageSelection && (decision === 'article' || decision === 'clarify')) {
           const page = nextGeneralCatalogPage(request.messages, catalogPageSelection);
-          if (page !== undefined) return generalCatalogReply(dailyCatalog, page, catalogListFollowUp, catalogFormat === 'photo');
+          if (page !== undefined) return generalPage(page, dailyCatalog);
         }
       }
       switch (decision) {
@@ -438,7 +463,8 @@ function commercialRoutingMiddleware(
           if (intent === 'detail' && numberedCatalog && response.tool_calls?.length) {
             response.response_metadata['catalog_detail_requested'] = true;
           }
-          return reviewReply(guardrail, response, request.messages, undefined, true, !!numberedCatalog, catalogListFollowUp);
+          return reviewReply(guardrail, response, request.messages, undefined, true, !!numberedCatalog,
+            catalogListFollowUp, photo, deferCatalogDelivery);
         }
         if (intent === 'unknown') {
           return fixedGuardrailMessage('clarify');
@@ -448,7 +474,8 @@ function commercialRoutingMiddleware(
 
       const previous = latestManagedKnowledge(request.messages);
       if (previous === null) {
-        return reviewReply(guardrail, await handler(request), request.messages, undefined, false, !!numberedCatalog, catalogListFollowUp);
+        return reviewReply(guardrail, await handler(request), request.messages, undefined, false, !!numberedCatalog,
+          catalogListFollowUp, photo, deferCatalogDelivery);
       }
 
       const record = await knowledgeBase.findActiveById(previous.record_id);
@@ -465,7 +492,8 @@ function commercialRoutingMiddleware(
         ...response.response_metadata,
         managed_knowledge: managedKnowledge,
       };
-      return reviewReply(guardrail, response, request.messages, managedKnowledge);
+      return reviewReply(guardrail, response, request.messages, managedKnowledge, false, !!numberedCatalog,
+        catalogListFollowUp, photo, deferCatalogDelivery);
     },
   });
 }
@@ -534,6 +562,18 @@ If an inventory search returns no articles, say there are no available articles 
     return (await this.checkpointer.getTuple({ configurable: { thread_id: threadId } })) !== undefined;
   }
 
+  async hasCatalogReference(threadId: string, current: WhatsAppCatalogSelection): Promise<boolean> {
+    const { values } = await this.agent.getState({ configurable: { thread_id: threadId } });
+    return conversationContext(values.messages ?? []).slice(-20).some((message) => {
+      if (message.type !== 'ai') return false;
+      const selection = message.response_metadata['catalog_selection'] as WhatsAppCatalogSelection | undefined;
+      if (selection?.catalogDate !== current.catalogDate) return false;
+      return message.response_metadata['catalog_numbering_published'] === true ||
+        (selection.articleIds.length === current.articleIds.length &&
+          selection.articleIds.every((id, index) => id === current.articleIds[index]));
+    });
+  }
+
   async ensureThread(threadId: string): Promise<void> {
     // Some WhatsApp replies (for example, a cart lookup) bypass the agent.
     if (!await this.hasActiveThread(threadId)) {
@@ -562,13 +602,18 @@ If an inventory search returns no articles, say there are no available articles 
 
   async openWelcomeCatalog(
     threadId: string,
-    { catalogListFollowUp, catalogFormat }: Pick<CatalogContext, 'catalogListFollowUp' | 'catalogFormat'>,
+    { catalogListFollowUp, catalogFormat, deferCatalogDelivery }:
+      Pick<CatalogContext, 'catalogListFollowUp' | 'catalogFormat' | 'deferCatalogDelivery'>,
     deliver: (reply: ConversationReply) => Promise<void>,
   ): Promise<void> {
     const message = this.dailyCatalog
       ? await generalCatalogReply(this.dailyCatalog, 1, catalogListFollowUp, catalogFormat === 'photo')
       : catalogSearchMissReply();
     const reply = this.readReply(message);
+    if (deferCatalogDelivery && reply.catalogSelection) {
+      await deliver(this.withCatalogPublisher(threadId, message, reply));
+      return;
+    }
     await deliver(reply);
     if (reply.catalogSelection) {
       await this.agent.updateState({ configurable: { thread_id: threadId } }, { messages: [message] });
@@ -580,7 +625,43 @@ If an inventory search returns no articles, say there are no available articles 
       { messages: [{ role: 'user', content: text }] },
       { configurable: { thread_id: threadId }, context },
     );
-    return this.readReply(result.messages.at(-1));
+    const message = result.messages.at(-1);
+    const reply = this.readReply(message);
+    return message && reply.catalogSelection && context.deferCatalogDelivery
+      ? this.withCatalogPublisher(threadId, message, reply) : reply;
+  }
+
+  private withCatalogPublisher(threadId: string, message: BaseMessage, reply: ConversationReply): ConversationReply {
+    const { catalogSelection } = reply;
+    const page = message.response_metadata['catalog_page'] as CatalogPage | undefined;
+    if (!catalogSelection || !page) return reply;
+    return {
+      ...reply,
+      publishCatalog: async (numberedArticleIds, deliver) => {
+        const numbers = new Map(numberedArticleIds.map((id, index) => [id, index + 1]));
+        const entries = page.entries.map((entry, index) => {
+          const id = catalogSelection.articleIds[index];
+          const number = id === undefined ? undefined : numbers.get(id);
+          if (id === undefined || number === undefined) throw new Error('Missing catalog number');
+          return { id, number, ...entry, caption: entry.caption.replace(/^\d+\./, `${String(number)}.`) };
+        }).sort((left, right) => left.number - right.number);
+        const selection = { ...catalogSelection, articleIds: entries.map(({ id }) => id) };
+        const text = [page.header, ...entries.map(({ caption }) => caption), page.followUp].join('\n');
+        const photos = reply.catalogPhotos ? { ...page, entries } : undefined;
+        await deliver({ text, catalogSelection: selection, ...(photos ? { catalogPhotos: photos } : {}) });
+        const metadata: BaseMessage['response_metadata'] = {
+          ...message.response_metadata, catalog_selection: selection, catalog_numbering_published: true,
+        };
+        delete metadata['catalog_unpublished'];
+        delete metadata['catalog_page'];
+        delete metadata['catalog_photos'];
+        await this.agent.updateState({ configurable: { thread_id: threadId } }, {
+          messages: [new AIMessage({
+            ...(message.id ? { id: message.id } : {}), content: text, response_metadata: metadata,
+          })],
+        });
+      },
+    };
   }
 
   private readReply(lastMessage: BaseMessage | undefined): ConversationReply {

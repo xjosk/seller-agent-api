@@ -98,7 +98,11 @@ export class PostgresWhatsAppOrderCloseRepository implements OrderCloseRepositor
 
   async finishOrderCloseCleanup(senderId: string): Promise<void> {
     await withTransaction(this.pool, async (client) => {
-      await client.query('DELETE FROM whatsapp_catalog_selections WHERE whatsapp_sender_id = $1', [senderId]);
+      await client.query(`
+        UPDATE whatsapp_catalog_selections
+        SET article_ids = '{}', pending_step = NULL, selected_article_id = NULL
+        WHERE whatsapp_sender_id = $1 AND cardinality(article_ids) > 0
+      `, [senderId]);
       await client.query('DELETE FROM whatsapp_order_close_prompts WHERE whatsapp_sender_id = $1', [senderId]);
       await client.query(`
         UPDATE whatsapp_order_close_attempts SET needs_cleanup = FALSE WHERE whatsapp_sender_id = $1 AND needs_cleanup

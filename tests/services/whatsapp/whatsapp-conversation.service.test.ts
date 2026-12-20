@@ -575,6 +575,81 @@ describe('WhatsAppConversationService', () => {
     expect(cart.orders.addToPending).toHaveBeenCalledTimes(5);
   });
 
+  it.each(['text', 'photo'] as const)('keeps stable %s numbers after filters and requires a recent list', async (catalogFormat) => {
+    const iphone: CellPhoneArticle = {
+      id: '42', type: 'cell_phone', status: 'available', brand: 'Apple', model: 'iPhone',
+      variant: null, description: null, priceMxn: '100.00', productLine: null, generation: null,
+      createdAt: '2026-12-16T12:00:00Z', updatedAt: '2026-12-16T12:00:00Z',
+      storageGb: null, ramGb: null, carrier: null, simType: null,
+      batteryPercentage: null, screenSizeInches: null,
+      images: [{
+        id: '00000000-0000-4000-8000-000000000042', key: 'phone.webp', url: 'https://example.com/phone.webp',
+        width: 100, height: 100,
+      }],
+    };
+    const samsung = { ...iphone, id: '43', brand: 'Samsung', model: 'Galaxy' };
+    const pixel = { ...iphone, id: '44', brand: 'Google', model: 'Pixel' };
+    const motorola = { ...iphone, id: '45', brand: 'Motorola', model: 'Moto' };
+    const list = vi.fn<ArticleRepository['list']>()
+      .mockResolvedValue({ articles: [iphone, samsung, pixel], total: 3, page: 1, pageSize: 20 })
+      .mockResolvedValueOnce({ articles: [iphone, samsung, pixel], total: 3, page: 1, pageSize: 20 })
+      .mockResolvedValueOnce({ articles: [motorola, pixel], total: 2, page: 1, pageSize: 20 });
+    const findById = vi.fn<ArticleRepository['findById']>().mockResolvedValue(iphone);
+    const catalog = new DailyArticleCatalogService({ list, findById }, () => new Date('2026-12-16T18:00:00Z'));
+    const model = fakeModel()
+      .respond(new AIMessage({
+        content: '', tool_calls: [{ name: 'search_available_articles', args: { model: 'Pixel' }, id: 'filter' }],
+      }))
+      .respond(new AIMessage('Hay opciones.'));
+    const conversation = await ConversationService.create(
+      { apiKey: 'test-key', model: 'test-model', databaseUrl: 'postgresql://test/whatsapp' },
+      model, {
+        findAnswer: vi.fn().mockResolvedValue({ recordId: 'faq', value: 'Respuesta FAQ', version: 1 }),
+        findActiveById: vi.fn(),
+      }, undefined, catalog, { classify: () => Promise.resolve('inventory') }, {
+        classifyInput: () => Promise.resolve('article'),
+        validateOutput: () => Promise.resolve('approved'),
+        validatePhoto: vi.fn(),
+      }, (text) => Promise.resolve(text === '¿Pregunta frecuente?'),
+    );
+    const { images, messages } = dependencies();
+    images.download.mockResolvedValue(Buffer.from('webp'));
+    const selections = selectionDependencies();
+    const numberedArticleIds: string[] = [];
+    const save = selections.save.getMockImplementation();
+    selections.save.mockImplementation(async (senderId, selection) => {
+      await save?.(senderId, { ...selection, numberedArticleIds: [...numberedArticleIds] });
+    });
+    const service = new WhatsAppConversationService(conversation, messages, images, {
+      ...selections,
+      allocateNumbers: (_senderId, _date, ids) => {
+        numberedArticleIds.push(...ids.filter((id) => !numberedArticleIds.includes(id)));
+        return Promise.resolve(numberedArticleIds);
+      },
+    }, { catalogFormat, showOnFirstGreet: true }, catalog);
+    const send = (body: string) => service.handleMessage({ ...incomingMessage, text: { body } });
+
+    await send('Hola');
+    messages.sendImageReply.mockClear();
+    messages.sendTextReply.mockClear();
+    await send('Solo Pixel o Motorola');
+    const headings = catalogFormat === 'photo'
+      ? messages.sendImageReply.mock.calls.map(([, , caption]) => caption)
+      : messages.sendTextReply.mock.calls.flatMap(([, text]) => text.split('\n').filter((line) => /^\d+\./.test(line)));
+    expect(headings).toEqual([`3. ${formatArticleHeading(pixel)}`, `4. ${formatArticleHeading(motorola)}`]);
+    await send('Detalle del 1');
+    expect(findById).toHaveBeenCalledExactlyOnceWith(iphone.id);
+
+    for (let i = 0; i < 10; i += 1) await send('¿Pregunta frecuente?');
+    await send('Detalle del 1');
+    expect(messages.sendTextReply.mock.lastCall?.[1]).toContain('vuelve a abrir el catálogo');
+    expect(findById).toHaveBeenCalledTimes(1);
+    await send('Ver catálogo');
+    expect(numberedArticleIds).toEqual([iphone.id, samsung.id, pixel.id, motorola.id]);
+    await send('Detalle del 1');
+    expect(findById).toHaveBeenCalledTimes(2);
+  });
+
   it('routes a specific product question to numbered options and leaves general FAQs searchable', async () => {
     const model = fakeModel()
       .respond(new AIMessage({

@@ -45,6 +45,7 @@ describe.skipIf(!databaseUrl)('WhatsApp order close with PostgreSQL', () => {
         openWelcomeCatalog: vi.fn<ConversationService['openWelcomeCatalog']>(),
         deleteThread: vi.fn<ConversationService['deleteThread']>().mockRejectedValueOnce(new Error('Interrupted')),
         hasActiveThread: vi.fn<ConversationService['hasActiveThread']>().mockResolvedValue(true),
+        hasCatalogReference: vi.fn<ConversationService['hasCatalogReference']>().mockResolvedValue(true),
         ensureThread: vi.fn<ConversationService['ensureThread']>(),
       };
       const messages = { sendTextReply: vi.fn(), sendImageReply: vi.fn() };
@@ -75,6 +76,7 @@ describe.skipIf(!databaseUrl)('WhatsApp order close with PostgreSQL', () => {
       const send = (body: string) => post(event(body));
       const selection = {
         catalogDate: '2026-12-16', articleIds: [first, second],
+        numberedArticleIds: [first, second],
         pendingStep: 'offer_photo', selectedArticleId: first,
       } as const;
       await selections.save(sender, selection);
@@ -85,6 +87,7 @@ describe.skipIf(!databaseUrl)('WhatsApp order close with PostgreSQL', () => {
       const order = await orders.getPending(sender);
       if (!order) throw new Error('Expected pending order');
       expect(order.items.map(({ articleId }) => articleId)).toEqual([first, second]);
+      expect(await articles.findById(first)).toMatchObject({ status: 'available' });
 
       await send('¿Cómo puedo finalizar mi pedido?');
       await send('Mi pedido');
@@ -106,6 +109,8 @@ describe.skipIf(!databaseUrl)('WhatsApp order close with PostgreSQL', () => {
       expect(await orders.getById(sender, order.id)).toMatchObject({
         status: 'confirmed', items: [{ articleId: first }, { articleId: second }],
       });
+      expect(await articles.findById(first)).toMatchObject({ status: 'reserved' });
+      expect(await articles.findById(second)).toMatchObject({ status: 'reserved' });
 
       app = createTestApp();
       conversation.hasActiveThread.mockResolvedValueOnce(false);
@@ -114,13 +119,14 @@ describe.skipIf(!databaseUrl)('WhatsApp order close with PostgreSQL', () => {
         `Pedido #${order.id} confirmado\n• Marca Uno — $100.00 MXN\n• Marca Dos — $100.00 MXN\n` +
         'Total: $200.00 MXN\n\nReenvia este mensaje al vendedor para la compra');
       expect(await selections.getCurrent(sender)).toBeNull();
+      await expect(selections.allocateNumbers(sender, selection.catalogDate, [second])).resolves.toEqual([first, second]);
       expect(await selections.getCurrent(otherSender)).toEqual(selection);
       expect(conversation.deleteThread.mock.calls).toEqual([[`whatsapp:${sender}`], [`whatsapp:${sender}`]]);
       expect(conversation.ensureThread).not.toHaveBeenCalled();
       expect(conversation.tryKnowledgeReply).not.toHaveBeenCalled();
       conversation.tryKnowledgeReply.mockReset().mockResolvedValue(null);
 
-      const next = await orders.addToPending(sender, first);
+      const next = await orders.addToPending(sender, await addArticle('Siguiente'));
       await selections.save(sender, selection);
       await post(confirmation);
       expect(messages.sendTextReply).toHaveBeenCalledTimes(1);
@@ -131,7 +137,7 @@ describe.skipIf(!databaseUrl)('WhatsApp order close with PostgreSQL', () => {
         'Deseo finalizar mi pedido', 'Deseo continuar con mi pedido', 'Hagamos mi pedido',
         'Pasemos a concluir mi pedido', 'Quiero concluir mi pedido',
       ]) {
-        const pending = await orders.addToPending(sender, first);
+        const pending = await orders.addToPending(sender, await addArticle(phrase));
         await send(phrase);
         expect(await orders.getById(sender, pending.order.id)).toMatchObject({ status: 'confirmed' });
       }
@@ -182,9 +188,27 @@ describe.skipIf(!databaseUrl)('WhatsApp order close with PostgreSQL', () => {
 
       await send('Cancela mi pedido');
       expect(messages.sendTextReply.mock.lastCall?.[1]).toBe('No tienes un pedido pendiente para cancelar.');
-      const replacement = await orders.addToPending(sender, first);
+      const shared = await addArticle('Compartido');
+      const replacement = await orders.addToPending(sender, shared);
       await post(cancellation);
       expect(await orders.getPending(sender)).toEqual(replacement.order);
+
+      const extra = await addArticle('Exclusivo');
+      const competing = await orders.addToPending(otherSender, extra);
+      await orders.addToPending(otherSender, shared);
+      const results = await Promise.allSettled([
+        orders.confirm(sender, replacement.order.id),
+        orders.confirm(otherSender, competing.order.id),
+      ]);
+      expect(results.filter(({ status }) => status === 'fulfilled')).toHaveLength(1);
+      expect(await articles.findById(shared)).toMatchObject({ status: 'reserved' });
+      if (results[1].status === 'rejected') {
+        expect(await orders.getPending(otherSender)).toMatchObject({ id: competing.order.id });
+        expect(await articles.findById(extra)).toMatchObject({ status: 'available' });
+      } else {
+        expect(await orders.getPending(sender)).toMatchObject({ id: replacement.order.id });
+        expect(await articles.findById(extra)).toMatchObject({ status: 'reserved' });
+      }
     } finally {
       try {
         for (const table of ['whatsapp_order_close_attempts', 'whatsapp_order_close_prompts', 'whatsapp_catalog_selections', 'orders']) {

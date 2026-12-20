@@ -2,7 +2,7 @@ import type { Article } from '../../models/article.model.js';
 import type { Order } from '../../models/order.model.js';
 import type { ArticleRepository } from '../articles/article-repository.js';
 import { articleCurrency, formatArticleHeading } from '../articles/article-heading.js';
-import { catalogChoice, normalizeCatalogChoice, normalizeText } from '../articles/catalog/catalog-choice.js';
+import { catalogChoice, normalizeCatalogChoice, normalizeText, reopenCatalogReply } from '../articles/catalog/catalog-choice.js';
 import {
   OrderArticleNotFoundError, OrderArticleUnavailableError, OrderNotFoundError, OrderStateConflictError,
   type OrderSummaryArticle,
@@ -21,6 +21,19 @@ const staleSelectionReply = 'La lista cambió o ya no está vigente. Consulta la
 const noCurrentListReply = 'No hay una lista vigente. Pídeme una nueva búsqueda para ver opciones.';
 const unavailableArticleReply = 'Ese artículo ya no está disponible. Puedes elegir otro número.';
 const addRequest = /^(?:(?:quiero|puedes|podrias)\s+)?(?:agreg(?:a(?:rlo|r|me|lo)?|ue|ues)|anad(?:e(?:me|lo)?|ir|as)|sum(?:a(?:r|me)?|es)|pon(?:me)?|mete(?:r|me)?|me llevo|me quedo con)\b/;
+const reserveRequest = /^(?:quiero\s+)?reserv(?:a|ar)\b/;
+
+function orderCatalogChoice(text: string) {
+  const input = normalizeCatalogChoice(text);
+  const add = addRequest.exec(input);
+  const reserve = reserveRequest.exec(input);
+  return { add, reserve, ...catalogChoice(input.slice((add ?? reserve)?.[0].length ?? 0)) };
+}
+
+export function isNumberedOrderRequest(text: string): boolean {
+  const { number, add, reserve } = orderCatalogChoice(text);
+  return number !== null && !!(add ?? reserve);
+}
 const ownOrderTarget = '(?:(?:mi|el) pedido|(?:mi|la) orden)';
 const briefOrderClose = new RegExp([
   '^(?:si,? )?',
@@ -78,6 +91,7 @@ type OrderCatalogFollowUp = {
 
 export interface OrderCatalogSelection {
   readonly articleIds: readonly string[];
+  readonly numberedArticleIds?: readonly string[];
   readonly pendingStep?: OrderCatalogFollowUp['pendingStep'] | 'choose_detail_number' | 'offer_photo';
   readonly selectedArticleId?: string;
 }
@@ -191,22 +205,28 @@ export class OrdersFeature {
   }
 
   async handleSelection(turn: OrderTurn, text: string, catalog: OrderCatalog): Promise<boolean> {
-    const input = normalizeCatalogChoice(text);
-    const add = addRequest.exec(input);
-    const { choice, number } = catalogChoice(input.slice(add?.[0].length ?? 0));
+    const { add, reserve, choice, number } = orderCatalogChoice(text);
     const { current, updateFollowUp } = catalog;
-    if (!add && (number === null || !current || current.pendingStep === 'choose_detail_number')) return false;
+    if (reserve) {
+      if (number === null) return false;
+      await turn.sendReply(current
+        ? 'Para apartar un artículo, agrégalo al pedido por su número y luego confirma el pedido.'
+        : reopenCatalogReply);
+      return true;
+    }
+    if (!add && (number === null || current?.pendingStep === 'choose_detail_number')) return false;
     if (!current) {
-      await turn.sendReply(noCurrentListReply);
+      await turn.sendReply(number === null ? noCurrentListReply : `No hay una lista vigente. ${reopenCatalogReply}`);
       return true;
     }
 
-    const articleId = number !== null ? current.articleIds[number - 1]
+    const numbers = current.numberedArticleIds ?? current.articleIds;
+    const articleId = number !== null ? numbers[number - 1]
       : !choice && current.pendingStep === 'choose_action' ? current.selectedArticleId : undefined;
     if (!articleId) {
       const updated = !add || await updateFollowUp({ pendingStep: 'choose_add_number' });
       await turn.sendReply(updated
-        ? `Indícame un solo número válido de la lista (del 1 al ${String(current.articleIds.length)}).`
+        ? `Indícame un solo número válido de la lista (del 1 al ${String(numbers.length)}).`
         : staleSelectionReply);
     } else if (!add && current.pendingStep !== 'choose_add_number') {
       const updated = await updateFollowUp({ pendingStep: 'choose_action', selectedArticleId: articleId });
@@ -232,7 +252,8 @@ export class OrdersFeature {
     return [
       '«Agregar el 1» (cambia 1 por el número del artículo)',
       ...(current.pendingStep === 'choose_action' ? ['«Detalle»', '«Agregar»'] : []),
-      ...(current.pendingStep === 'choose_add_number' ? [`Un solo número del 1 al ${String(current.articleIds.length)}`] : []),
+      ...(current.pendingStep === 'choose_add_number'
+        ? [`Un solo número del 1 al ${String((current.numberedArticleIds ?? current.articleIds).length)}`] : []),
     ];
   }
 

@@ -14,7 +14,7 @@ import {
   type OrderCancellation,
   type OrderConfirmation,
 } from './order-repository.js';
-import { findLockedArticle, mapArticleRow } from '../articles/postgres-article-repository.js';
+import { articleTables, findLockedArticle, mapArticleRow } from '../articles/postgres-article-repository.js';
 import { queryRows, withTransaction, type PostgresPool } from '../database/postgres-database.js';
 
 interface OrderRow {
@@ -46,10 +46,9 @@ function mapOrder(row: OrderRow): Order {
   };
 }
 
-async function requireAvailableArticle(client: PoolClient, articleId: string) {
+async function requireAvailableArticle(client: PoolClient, articleId: string, lock: 'SHARE' | 'NO KEY UPDATE' = 'SHARE') {
   if (!articleIdSchema.safeParse(articleId).success) throw new OrderArticleNotFoundError(articleId);
-  // A shared row lock lets other orders select this article while blocking catalog updates.
-  const article = await findLockedArticle(client, articleId, 'SHARE');
+  const article = await findLockedArticle(client, articleId, lock);
   if (!article) throw new OrderArticleNotFoundError(articleId);
   if (article.status !== 'available') throw new OrderArticleUnavailableError(articleId);
   return article;
@@ -115,13 +114,13 @@ export class PostgresOrderRepository implements OrderRepository {
 
   async create(senderId: string, articleId: string): Promise<Order> {
     return withTransaction(this.pool, async (client) => {
-      const references = await availableArticleReferences(client, articleId);
       const { rows: [row] } = await client.query<{ id: string }>(`
         INSERT INTO orders (whatsapp_sender_id) VALUES ($1)
         ON CONFLICT (whatsapp_sender_id) WHERE status = 'pending' DO NOTHING
         RETURNING id
       `, [senderId]);
       if (!row) throw new PendingOrderConflictError(senderId);
+      const references = await availableArticleReferences(client, articleId);
       await insertItem(client, row.id, references);
       return mapOrder(await readOrder(client, row.id));
     });
@@ -221,9 +220,17 @@ export class PostgresOrderRepository implements OrderRepository {
       if (order.status !== 'pending') throw new OrderStateConflictError(orderId, order.status);
       const articles: OrderSummaryArticle[] = [];
       if (status === 'confirmed') {
+        // Every confirmation locks shared inventory in the same order.
+        const locked = new Map<string, Awaited<ReturnType<typeof requireAvailableArticle>>>();
+        const ids = order.items.map(({ articleId }) => articleId).sort();
+        for (const id of ids) {
+          locked.set(id, await requireAvailableArticle(client, id, 'NO KEY UPDATE'));
+        }
         for (const item of order.items) {
-          const row = await requireAvailableArticle(client, item.articleId);
+          const row = locked.get(item.articleId);
+          if (!row) throw new OrderArticleNotFoundError(item.articleId);
           if (eventReply) articles.push(mapArticleRow(row));
+          await client.query(`UPDATE ${articleTables[row.type]} SET status = 'reserved' WHERE id = $1`, [row.id]);
         }
       }
       if (eventReply) {

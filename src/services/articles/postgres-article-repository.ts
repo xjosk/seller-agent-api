@@ -175,7 +175,7 @@ const filteredArticlesCte = `
   )
 `;
 
-const articleTables = {
+export const articleTables = {
   cell_phone: 'cell_phone_articles',
   computer: 'computer_articles',
   smart_glasses: 'smart_glasses_articles',
@@ -190,7 +190,7 @@ const orderArticleConstraints = new Set([
 export async function findLockedArticle(
   client: PoolClient,
   id: string,
-  lock: 'UPDATE' | 'SHARE',
+  lock: 'UPDATE' | 'NO KEY UPDATE' | 'SHARE',
 ): Promise<ArticleRow | null> {
   const rows: ArticleRow[] = [];
   const cellPhones = await client.query<CellPhoneArticleRow>(
