@@ -5,6 +5,7 @@ import type { Auth } from '../src/auth.js';
 import type { AdminAuthService } from '../src/services/auth/admin-auth.service.js';
 import type { ArticleAdministrationService } from '../src/services/articles/article-administration.service.js';
 import type { CatalogFeatureOptions } from '../src/services/articles/catalog/catalog-feature.js';
+import { AgentMessageAdministrationService } from '../src/services/agent-messages/agent-message-administration.service.js';
 import { postWhatsAppMessage } from './helpers/webhook-test.helper.js';
 
 function authHandler(handle: (request: Request) => Promise<Response>) {
@@ -13,6 +14,51 @@ function authHandler(handle: (request: Request) => Promise<Response>) {
 }
 
 const whatsApp = { verifyToken: 'verify-token', appSecret: 'app-secret' };
+
+it('reads configured greetings directly from the administration service for a WhatsApp webhook', async () => {
+  const list = vi.fn().mockResolvedValue([{
+    id: '00000000-0000-4000-8000-000000000001',
+    text: 'Gracias por escribirnos',
+    showWhen: 'greeting',
+    position: 0,
+    createdAt: '2026-12-20T12:00:00Z',
+    updatedAt: '2026-12-20T12:00:00Z',
+  }]);
+  const administration = new AgentMessageAdministrationService({
+    list, findById: vi.fn(), create: vi.fn(), createBatch: vi.fn(),
+    update: vi.fn(), updateBatch: vi.fn(), delete: vi.fn(),
+  });
+  const authenticate = vi.fn();
+  const sendTextReply = vi.fn();
+  const app = createApp({
+    whatsApp,
+    agentMessageAdmin: { administration, authentication: { authenticate } as unknown as AdminAuthService },
+    whatsAppConversation: {
+      conversation: {
+        generateFallbackReplyWithMedia: vi.fn().mockResolvedValue({ text: 'Sí, tenemos iPhone 15.' }),
+        tryKnowledgeReply: vi.fn().mockResolvedValue(null),
+        hasActiveThread: vi.fn().mockResolvedValue(false),
+        ensureThread: vi.fn(),
+        deleteThread: vi.fn(),
+      },
+      messages: { sendTextReply, sendImageReply: vi.fn() },
+      images: { download: vi.fn() },
+      agentMessages: administration,
+    },
+  });
+
+  await postWhatsAppMessage(app, whatsApp.appSecret, {
+    from: '16505551234', id: 'wamid.greeting', timestamp: '1749416383',
+    type: 'text', text: { body: '¿Tienen iPhone 15?' },
+  }).expect(200);
+
+  expect(list).toHaveBeenCalledTimes(1);
+  expect(authenticate).not.toHaveBeenCalled();
+  expect(sendTextReply).toHaveBeenCalledTimes(3);
+  expect(sendTextReply).toHaveBeenNthCalledWith(1, expect.anything(), 'Gracias por escribirnos');
+  expect(sendTextReply).toHaveBeenNthCalledWith(2, expect.anything(), expect.stringContaining('Puedes usar estas sugerencias'));
+  expect(sendTextReply).toHaveBeenNthCalledWith(3, expect.anything(), 'Sí, tenemos iPhone 15.');
+});
 
 describe('WhatsApp catalog behavior', () => {
   it.each<{ catalog?: CatalogFeatureOptions; body: string; context?: object }>([

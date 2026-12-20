@@ -120,6 +120,9 @@ const messageService = new WhatsAppMessageService({
 //   articleRepository,
 //   orderCloseRepository,
 // );
+const agentMessageAdministrationService = new AgentMessageAdministrationService(
+  new PostgresAgentMessageRepository(postgresPool),
+);
 const app = createApp({
   auth: auth,
   catalog: {
@@ -138,13 +141,14 @@ const app = createApp({
     selections: new PostgresWhatsAppCatalogSelectionRepository(postgresPool),
     catalog: dailyArticleCatalog,
     faqs: faqRepository,
+    agentMessages: agentMessageAdministrationService,
   },
   faqAdmin: {
     administration: faqAdministrationService,
     authentication: adminAuthService,
   },
   agentMessageAdmin: {
-    administration: new AgentMessageAdministrationService(new PostgresAgentMessageRepository(postgresPool)),
+    administration: agentMessageAdministrationService,
     authentication: adminAuthService,
   },
   articleAdmin: {

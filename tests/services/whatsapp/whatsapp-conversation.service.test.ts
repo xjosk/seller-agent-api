@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { MemorySaver } from '@langchain/langgraph';
 import { AIMessage, fakeModel } from 'langchain';
 import { createApp } from '../../../src/app.js';
+import type { AgentMessage } from '../../../src/models/agent-message.model.js';
 import type { WhatsAppMessage } from '../../../src/models/whatsapp-webhook.model.js';
 import { ConversationService, type ConversationReply } from '../../../src/services/conversation/conversation.service.js';
 import { guardrailReplies } from '../../../src/services/conversation/conversation-guardrail.service.js';
@@ -76,7 +77,102 @@ function orderCloseDependencies() {
   };
 }
 
+function greetings(...texts: string[]): AgentMessage[] {
+  return texts.map<AgentMessage>((text, index) => ({
+    id: `00000000-0000-4000-8000-${String(index).padStart(12, '0')}`,
+    text, showWhen: 'greeting', position: 0,
+    createdAt: '2026-12-20T12:00:00Z', updatedAt: '2026-12-20T12:00:00Z',
+  })).reverse();
+}
+
 describe('WhatsAppConversationService', () => {
+  it.each([
+    ['Hola', { text: guardrailReplies.greeting, guardrailDecision: 'greeting' } as const],
+    ['¿Tienen iPhone 15?', { text: 'Sí, tenemos iPhone 15.' }],
+  ] as const)('sends three separate greetings before processing "%s" without FAQs or auto-opening', async (body, reply) => {
+    const { conversation, messages, images } = dependencies();
+    const records = greetings('Bienvenido', 'Somos la tienda', 'Gracias por escribir');
+    const list = vi.fn().mockResolvedValue(records);
+    conversation.hasActiveThread.mockResolvedValue(false);
+    conversation.generateFallbackReplyWithMedia.mockResolvedValue(reply);
+    const service = new WhatsAppConversationService(conversation, messages, images, undefined, undefined, undefined,
+      undefined, { list });
+
+    await service.handleMessage({ ...incomingMessage, text: { body } });
+
+    const sent = messages.sendTextReply.mock.calls.map(([, text]) => text);
+    expect(sent).toEqual([
+      ...records.map(({ text }) => text),
+      expect.stringContaining('Puedes usar estas sugerencias'),
+      ...(body === 'Hola' ? [] : [reply.text]),
+    ]);
+    expect(sent.join('\n')).not.toContain(guardrailReplies.greeting);
+    expect(conversation.hasActiveThread).toHaveBeenCalledBefore(list);
+    expect(messages.sendTextReply.mock.invocationCallOrder[3])
+      .toBeLessThan(conversation.tryKnowledgeReply.mock.invocationCallOrder[0] ?? 0);
+    expect(conversation.generateFallbackReplyWithMedia).toHaveBeenCalledExactlyOnceWith(
+      'whatsapp:US.13491208655302741918', body,
+    );
+  });
+
+  it('finishes the fragments of each greeting and only welcomes the first queued text', async () => {
+    const { conversation, messages, images } = dependencies();
+    const firstFragment = 'A'.repeat(1750);
+    const secondFragment = 'B'.repeat(1750);
+    const list = vi.fn().mockResolvedValue(greetings('Segundo saludo', `${firstFragment}${secondFragment}C`));
+    let active = false;
+    conversation.hasActiveThread.mockImplementation(() => Promise.resolve(active));
+    conversation.ensureThread.mockImplementation(() => {
+      active = true;
+      return Promise.resolve();
+    });
+    conversation.tryKnowledgeReply.mockResolvedValue('Respuesta directa');
+    const service = new WhatsAppConversationService(conversation, messages, images, undefined, undefined, undefined,
+      undefined, { list });
+
+    await service.handleMessage({ ...incomingMessage, text: { body: '   ' } });
+    expect(list).not.toHaveBeenCalled();
+    expect(conversation.ensureThread).not.toHaveBeenCalled();
+    expect(messages.sendTextReply.mock.calls.map(([, text]) => text))
+      .toEqual(['Por ahora solo puedo responder mensajes de texto.']);
+    messages.sendTextReply.mockClear();
+
+    await Promise.all([
+      service.handleMessage(incomingMessage),
+      service.handleMessage({ ...incomingMessage, id: 'wamid.follow-up', text: { body: '¿Hacen envíos?' } }),
+    ]);
+
+    expect(messages.sendTextReply.mock.calls.map(([, text]) => text))
+      .toEqual([
+        firstFragment, `${secondFragment}\nC`, 'Segundo saludo',
+        expect.stringContaining('Puedes usar estas sugerencias'),
+        'Respuesta directa', 'Respuesta directa',
+      ]);
+    expect(list).toHaveBeenCalledTimes(1);
+    expect(conversation.ensureThread).toHaveBeenCalledTimes(1);
+    expect(conversation.generateFallbackReplyWithMedia).not.toHaveBeenCalled();
+  });
+
+  it.each([undefined, new Error('No se pudo leer')])('preserves the fixed greeting and FAQ suggestions (%s)', async (error) => {
+    const { conversation, messages, images } = dependencies();
+    const list = error ? vi.fn().mockRejectedValue(error) : vi.fn().mockResolvedValue([]);
+    const faqs = { listActive: vi.fn().mockResolvedValue([{ question: '¿Hacen envíos?', alternativeQuestions: [] }]) };
+    conversation.hasActiveThread.mockResolvedValue(false);
+    conversation.generateFallbackReplyWithMedia.mockResolvedValue({
+      text: guardrailReplies.greeting, guardrailDecision: 'greeting',
+    });
+    const service = new WhatsAppConversationService(conversation, messages, images, undefined, undefined, undefined,
+      faqs, { list });
+
+    await service.handleMessage(incomingMessage);
+
+    expect(list).toHaveBeenCalledTimes(1);
+    expect(messages.sendTextReply).toHaveBeenCalledExactlyOnceWith(
+      incomingMessage, expect.stringContaining(`${guardrailReplies.greeting}\n\nPuedes usar estas sugerencias`),
+    );
+    expect(messages.sendTextReply.mock.lastCall?.[1]).toContain('¿Hacen envíos?');
+  });
+
   it.each([
     ['saludo en texto', 'text', 'Hola'],
     ['saludo en fotos', 'photo', 'Hola'],
@@ -118,8 +214,9 @@ describe('WhatsAppConversationService', () => {
     const options = opening === 'Hola' || format === 'photo'
       ? { showOnFirstGreet: opening === 'Hola', catalogFormat: format }
       : undefined;
+    const agentMessages = opening === 'Hola' ? { list: vi.fn().mockResolvedValue(greetings('Bienvenido')) } : undefined;
     const service = new WhatsAppConversationService(conversation, messages, images, selections,
-      options, catalog);
+      options, catalog, undefined, agentMessages);
     const send = (body: string) => service.handleMessage({ ...incomingMessage, text: { body } });
 
     if (opening !== 'Hola') {
@@ -130,6 +227,11 @@ describe('WhatsAppConversationService', () => {
     await send(opening);
     await send('Hola');
     expect(list).toHaveBeenCalledTimes(1);
+    if (agentMessages) {
+      expect(agentMessages.list).toHaveBeenCalledTimes(1);
+      expect(messages.sendTextReply.mock.calls[0]?.[1]).toBe('Bienvenido');
+      expect(messages.sendTextReply.mock.calls[1]?.[1]).toContain('Puedes usar estas sugerencias');
+    }
     expect(list).toHaveBeenCalledWith(expect.objectContaining({ page: 1, pageSize: 20, status: 'available' }));
     if (format === 'photo') {
       const openingMessage = { ...incomingMessage, text: { body: opening } };
@@ -144,7 +246,7 @@ describe('WhatsAppConversationService', () => {
       messages.sendImageReply.mockRejectedValueOnce(new Error('image failed'));
     } else {
       expect(messages.sendImageReply).not.toHaveBeenCalled();
-      expect(messages.sendTextReply.mock.calls[0]?.[1]).toContain(`2. ${formatArticleHeading(second)}`);
+      expect(messages.sendTextReply.mock.calls[agentMessages ? 2 : 0]?.[1]).toContain(`2. ${formatArticleHeading(second)}`);
     }
     await send('Más opciones');
     const pageTwoText = messages.sendTextReply.mock.calls.map(([, text]) => text);
@@ -210,10 +312,11 @@ describe('WhatsAppConversationService', () => {
       { apiKey: 'test-key', model: 'test-model', databaseUrl: 'postgresql://test/whatsapp' },
       fakeModel(),
     );
+    vi.spyOn(conversation, 'tryKnowledgeReply').mockResolvedValue('Respuesta directa');
     const listActive = vi.fn().mockResolvedValue([]);
     const service = new WhatsAppConversationService(conversation, messages, images, undefined, undefined, undefined,
       { listActive });
-    const first = { ...incomingMessage, text: { body: ' ' } };
+    const first = { ...incomingMessage, text: { body: '¿Hacen envíos?' } };
 
     await service.handleMessage(first);
     await service.handleMessage({ ...first, id: `${first.id}-2` });

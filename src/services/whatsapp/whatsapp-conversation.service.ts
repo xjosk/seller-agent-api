@@ -1,5 +1,6 @@
 import type { WhatsAppMessage } from '../../models/whatsapp-webhook.model.js';
 import type { Article } from '../../models/article.model.js';
+import type { AgentMessageAdministrationService } from '../agent-messages/agent-message-administration.service.js';
 import { articleCurrency, formatArticleHeading } from '../articles/article-heading.js';
 import { CatalogFeature, type CatalogFeatureOptions } from '../articles/catalog/catalog-feature.js';
 import { catalogChoice, normalizeCatalogChoice, normalizeText, selectionNumber } from '../articles/catalog/catalog-choice.js';
@@ -35,6 +36,7 @@ export interface WhatsAppConversationDependencies {
   readonly selections?: SelectionRepository;
   readonly catalog?: Pick<DailyArticleCatalogService, 'findCurrentById'>;
   readonly faqs?: Pick<FaqRepository, 'listActive'>;
+  readonly agentMessages?: Pick<AgentMessageAdministrationService, 'list'>;
 }
 
 function catalogRequest(text: string) {
@@ -120,6 +122,7 @@ export class WhatsAppConversationService {
     catalogOptions?: CatalogFeatureOptions,
     private readonly catalog?: WhatsAppConversationDependencies['catalog'],
     private readonly faqs?: WhatsAppConversationDependencies['faqs'],
+    private readonly agentMessages?: WhatsAppConversationDependencies['agentMessages'],
   ) {
     this.catalogFeature = new CatalogFeature(catalogOptions);
   }
@@ -150,11 +153,16 @@ export class WhatsAppConversationService {
       .catch(() => undefined)
       .then(async () => {
         await this.orders?.cleanClosedOrder(turn);
-        const firstTurn = (this.faqs !== undefined || this.catalogFeature.showOnFirstGreet) &&
-          !await this.conversation.hasActiveThread(threadId);
-        const outcome = await this.processMessage(message, turn, firstTurn);
+        const text = message.type === 'text' ? message.text?.body : undefined;
+        const firstTurn = Boolean(text?.trim()) && !await this.conversation.hasActiveThread(threadId);
+        const greeted = firstTurn && await this.sendGreetings(message);
+        if (greeted) {
+          const current = await this.selections?.getCurrent(senderId);
+          await this.sendSuggestions(message, senderId, current, undefined, true);
+        }
+        const outcome = await this.processMessage(message, turn, text, firstTurn, greeted);
         if (firstTurn && outcome !== 'orderClose') {
-          if (this.faqs && outcome !== 'suggestions') {
+          if (this.faqs && !greeted && outcome !== 'suggestions') {
             const current = await this.selections?.getCurrent(senderId);
             await this.sendSuggestions(message, senderId, current, guardrailReplies.greeting, true);
           }
@@ -172,13 +180,25 @@ export class WhatsAppConversationService {
     }
   }
 
+  private async sendGreetings(message: WhatsAppMessage): Promise<boolean> {
+    const records = await this.agentMessages?.list().catch(() => []) ?? [];
+    // WhatsApp only handles greeting records, even if the administration service gains other events.
+    // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
+    const greetings = records.filter(({ showWhen }) => showWhen === 'greeting');
+    for (const { text } of greetings) {
+      await this.sendLongReply(message, text);
+    }
+    return greetings.length > 0;
+  }
+
   private async processMessage(
     message: WhatsAppMessage,
     turn: OrderTurn,
+    text: string | undefined,
     firstTurn: boolean,
+    greeted: boolean,
   ): Promise<'suggestions' | 'orderClose' | undefined> {
     const { customerId: senderId, conversationId: threadId } = turn;
-    const text = message.type === 'text' ? message.text?.body : undefined;
     const close = await this.orders?.handleClose(turn, text);
     if (close) return close === 'closed' ? 'orderClose' : undefined;
     if (!text?.trim()) {
@@ -250,6 +270,10 @@ export class WhatsAppConversationService {
     if (reply.guardrailDecision) {
       const intro = reply.guardrailDecision === 'blocked' || reply.guardrailDecision === 'unavailable'
         ? undefined : reply.text;
+      if (greeted) {
+        if (intro && reply.guardrailDecision !== 'greeting') await this.sendLongReply(message, intro);
+        return 'suggestions';
+      }
       const includeFaqs = firstTurn && this.faqs !== undefined;
       const welcome = includeFaqs && reply.guardrailDecision !== 'greeting'
         ? [guardrailReplies.greeting, intro].filter(Boolean).join('\n\n')

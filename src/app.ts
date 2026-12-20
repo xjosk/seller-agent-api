@@ -62,8 +62,10 @@ function conversationHandler(
   dependencies: WhatsAppConversationDependencies,
   catalogOptions: CatalogFeatureOptions | undefined,
 ): WhatsAppMessageHandler {
-  const { conversation, messages, images, selections, catalog, faqs } = dependencies;
-  const service = new WhatsAppConversationService(conversation, messages, images, selections, catalogOptions, catalog, faqs);
+  const { conversation, messages, images, selections, catalog, faqs, agentMessages } = dependencies;
+  const service = new WhatsAppConversationService(
+    conversation, messages, images, selections, catalogOptions, catalog, faqs, agentMessages,
+  );
   return async (message) => {
     console.info(JSON.stringify({
       event: 'whatsapp.message.received',
