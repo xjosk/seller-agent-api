@@ -10,7 +10,6 @@ import {
   ArticleIdConflictError,
   ArticleImageLimitError,
   ArticleImageNotFoundError,
-  ArticleReferencedByOrderError,
   type ArticleImageMutation,
   type ArticleListQuery,
   type ArticlePage,
@@ -180,12 +179,6 @@ export const articleTables = {
   computer: 'computer_articles',
   smart_glasses: 'smart_glasses_articles',
 } as const satisfies Record<ArticleType, string>;
-
-const orderArticleConstraints = new Set([
-  'orders_cell_phone_article_fk',
-  'orders_computer_article_fk',
-  'orders_smart_glasses_article_fk',
-]);
 
 export async function findLockedArticle(
   client: PoolClient,
@@ -396,18 +389,8 @@ export class PostgresArticleRepository implements ArticleRepository {
       const row = await findLockedArticle(client, id, 'UPDATE');
       if (!row) return null;
       const article = mapArticleRow(row);
-      try {
-        const result = await client.query(`DELETE FROM ${articleTables[article.type]} WHERE id = $1`, [id]);
-        if (result.rowCount !== 1) throw new Error('PostgreSQL did not delete the article');
-      } catch (error) {
-        if (typeof error === 'object' && error !== null && 'code' in error &&
-          (error.code === '23001' || error.code === '23503') &&
-          'constraint' in error && typeof error.constraint === 'string' &&
-          orderArticleConstraints.has(error.constraint)) {
-          throw new ArticleReferencedByOrderError(id);
-        }
-        throw error;
-      }
+      const result = await client.query(`DELETE FROM ${articleTables[article.type]} WHERE id = $1`, [id]);
+      if (result.rowCount !== 1) throw new Error('PostgreSQL did not delete the article');
       const keys = article.images.map(({ key }) => key);
       await enqueueDeletions(client, keys);
       return keys;

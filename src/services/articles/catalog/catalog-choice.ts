@@ -30,6 +30,16 @@ export function catalogChoice(input: string) {
   return { choice, number: selectionNumber(choice) };
 }
 
+export function reservationNumbers(text: string): readonly number[] | null {
+  const request = /^(?:quiero reservar|reservar)(?:\s+(.*))?$/.exec(normalizeCatalogChoice(text));
+  if (!request) return null;
+
+  const numbers = (request[1] ?? '').split(/\s*(?:[,;/]\s*(?:y\s+)?|\s+y\s+)\s*/)
+    .map((choice) => catalogChoice(choice).number);
+  if (numbers.some((number) => number === null || !Number.isSafeInteger(number) || number < 1)) return [];
+  return [...new Set(numbers.filter((number) => number !== null))];
+}
+
 export function selectionNumber(text: string): number | null {
   const choice = text
     .replace(/^(?:quiero|dame|me das|elijo|selecciona|selecciono)\s+/, '')

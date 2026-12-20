@@ -20,11 +20,9 @@ import { OpenAIFaqEmbeddingModel } from './services/faq/openai-faq-embedding-mod
 import { createPostgresPool } from './services/database/postgres-database.js';
 import { PostgresFaqRepository } from './services/faq/postgres-faq-repository.js';
 import { PostgresArticleRepository } from './services/articles/postgres-article-repository.js';
-// import { PostgresOrderRepository } from './services/orders/postgres-order-repository.js';
-// import { OrderService } from './services/orders/order.service.js';
+import { PostgresWhatsAppReservationRepository } from './services/reservations/postgres-whatsapp-reservation-repository.js';
+import { WhatsAppReservationService } from './services/reservations/whatsapp-reservation.service.js';
 import { PostgresWhatsAppCatalogSelectionRepository } from './services/whatsapp/postgres-whatsapp-catalog-selection-repository.js';
-// import { PostgresWhatsAppOrderCloseRepository } from './services/whatsapp/postgres-whatsapp-order-close-repository.js';
-// import { OrdersFeature } from './services/orders/orders-feature.js';
 import { WhatsAppMessageService } from './services/whatsapp/whatsapp-message.service.js';
 
 function requiredEnvironmentVariable(name: string): string {
@@ -114,12 +112,6 @@ const messageService = new WhatsAppMessageService({
   phoneNumberId: requiredEnvironmentVariable('WHATSAPP_PHONE_NUMBER_ID'),
   graphApiVersion: process.env['WHATSAPP_GRAPH_API_VERSION'] ?? 'v25.0',
 });
-// const orderCloseRepository = new PostgresWhatsAppOrderCloseRepository(postgresPool);
-// const orders = new OrdersFeature(
-//   new OrderService(new PostgresOrderRepository(postgresPool, orderCloseRepository)),
-//   articleRepository,
-//   orderCloseRepository,
-// );
 const agentMessageAdministrationService = new AgentMessageAdministrationService(
   new PostgresAgentMessageRepository(postgresPool),
 );
@@ -128,7 +120,6 @@ const app = createApp({
   catalog: {
     showOnFirstGreet: true,
     catalogFormat: 'photo',
-    // orders: orders,
   },
   whatsApp: {
     verifyToken: requiredEnvironmentVariable('WHATSAPP_VERIFY_TOKEN'),
@@ -142,6 +133,7 @@ const app = createApp({
     catalog: dailyArticleCatalog,
     faqs: faqRepository,
     agentMessages: agentMessageAdministrationService,
+    reservations: new WhatsAppReservationService(new PostgresWhatsAppReservationRepository(postgresPool)),
   },
   faqAdmin: {
     administration: faqAdministrationService,

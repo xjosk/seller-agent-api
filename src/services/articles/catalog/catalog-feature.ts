@@ -1,12 +1,10 @@
 import { normalizeText } from './catalog-choice.js';
-import type { OrdersFeature } from '../../orders/orders-feature.js';
 
 export type CatalogFormat = 'photo' | 'text';
 
 export interface CatalogFeatureOptions {
   readonly showOnFirstGreet?: boolean;
   readonly catalogFormat?: CatalogFormat;
-  readonly orders?: OrdersFeature;
 }
 
 const openCommands = [
@@ -29,12 +27,10 @@ const normalizedCommands = new Set(openCommands.map(normalizeCommand));
 export class CatalogFeature {
   readonly showOnFirstGreet: boolean;
   readonly catalogFormat: CatalogFormat;
-  readonly orders: OrdersFeature | undefined;
 
   constructor(options: CatalogFeatureOptions = {}) {
     this.showOnFirstGreet = options.showOnFirstGreet ?? false;
     this.catalogFormat = options.catalogFormat ?? 'text';
-    this.orders = options.orders;
   }
 
   matchesOpenCommand(text: string): boolean {

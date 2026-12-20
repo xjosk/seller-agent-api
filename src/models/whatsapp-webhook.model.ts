@@ -10,7 +10,7 @@ const whatsAppMessageSchema = z.object({
 });
 
 const whatsAppContactSchema = z.object({
-  profile: z.object({ name: z.string() }),
+  profile: z.object({ name: z.string().optional() }).optional(),
   wa_id: z.string().min(1).optional(),
   user_id: z.string().min(1).optional(),
 });
@@ -42,6 +42,7 @@ export const whatsAppWebhookSchema = z.object({
 });
 
 export type WhatsAppMessage = z.infer<typeof whatsAppMessageSchema>;
+export type WhatsAppContact = z.infer<typeof whatsAppContactSchema>;
 export type WhatsAppWebhookPayload = z.infer<typeof whatsAppWebhookSchema>;
 
-export type WhatsAppMessageHandler = (message: WhatsAppMessage) => void | Promise<void>;
+export type WhatsAppMessageHandler = (message: WhatsAppMessage, contact?: WhatsAppContact) => void | Promise<void>;

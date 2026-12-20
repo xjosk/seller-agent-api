@@ -340,7 +340,6 @@ async function reviewReply(
     metadata['catalog_selection'] = {
       catalogDate: catalog.date,
       articleIds: catalog.articles.map(({ id }) => id),
-      ...(detailRequested ? { pendingStep: 'choose_detail_number' } : {}),
     } satisfies WhatsAppCatalogSelection;
   }
   try {
@@ -575,7 +574,7 @@ If an inventory search returns no articles, say there are no available articles 
   }
 
   async ensureThread(threadId: string): Promise<void> {
-    // Some WhatsApp replies (for example, a cart lookup) bypass the agent.
+    // A welcome without a catalog bypasses the agent.
     if (!await this.hasActiveThread(threadId)) {
       await this.agent.updateState({ configurable: { thread_id: threadId } }, { messages: [] });
     }

@@ -24,7 +24,15 @@ export class WhatsAppWebhookService {
             continue;
           }
 
-          await this.messageHandler(message);
+          const contacts = change.value.contacts ?? [];
+          const contactByUserId = message.from_user_id
+            ? contacts.find(({ user_id }) => user_id === message.from_user_id)
+            : undefined;
+          const contact = contactByUserId ?? contacts.find(({ wa_id, user_id }) =>
+            message.from && wa_id === message.from && (!message.from_user_id || !user_id || user_id === message.from_user_id),
+          );
+          if (contact) await this.messageHandler(message, contact);
+          else await this.messageHandler(message);
           messagesProcessed += 1;
         }
       }

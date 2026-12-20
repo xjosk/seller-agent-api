@@ -62,11 +62,11 @@ function conversationHandler(
   dependencies: WhatsAppConversationDependencies,
   catalogOptions: CatalogFeatureOptions | undefined,
 ): WhatsAppMessageHandler {
-  const { conversation, messages, images, selections, catalog, faqs, agentMessages } = dependencies;
+  const { conversation, messages, images, selections, catalog, faqs, agentMessages, reservations } = dependencies;
   const service = new WhatsAppConversationService(
-    conversation, messages, images, selections, catalogOptions, catalog, faqs, agentMessages,
+    conversation, messages, images, selections, catalogOptions, catalog, faqs, agentMessages, reservations,
   );
-  return async (message) => {
+  return async (message, contact) => {
     console.info(JSON.stringify({
       event: 'whatsapp.message.received',
       messageId: message.id,
@@ -74,7 +74,7 @@ function conversationHandler(
       senderId: message.from_user_id ?? message.from ?? null,
     }));
     try {
-      await service.handleMessage(message);
+      await service.handleMessage(message, contact);
       console.info(JSON.stringify({ event: 'whatsapp.message.reply.sent', replyTo: message.id }));
     } catch (error) {
       console.error(JSON.stringify({

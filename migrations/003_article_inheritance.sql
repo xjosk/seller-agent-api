@@ -1,4 +1,4 @@
-CREATE TYPE article_status AS ENUM ('available', 'reserved', 'sold');
+CREATE TYPE article_status AS ENUM ('available', 'reserved', 'sold', 'unavailable');
 CREATE TYPE mobile_carrier AS ENUM ('unlocked', 'at&t', 'telcel', 'movistar', 'other');
 CREATE TYPE sim_type AS ENUM ('esim', 'sim_tray', 'both');
 CREATE TYPE storage_type AS ENUM ('ssd', 'hdd', 'emmc');

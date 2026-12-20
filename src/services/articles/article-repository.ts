@@ -59,10 +59,3 @@ export class ArticleIdConflictError extends Error {
     this.name = 'ArticleIdConflictError';
   }
 }
-
-export class ArticleReferencedByOrderError extends Error {
-  constructor(readonly articleId: string) {
-    super(`Article is referenced by an order: ${articleId}`);
-    this.name = 'ArticleReferencedByOrderError';
-  }
-}

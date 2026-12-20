@@ -49,6 +49,7 @@ describe('WhatsAppWebhookService', () => {
         id: 'wamid.text-message',
         type: 'text',
       }),
+      expect.objectContaining({ wa_id: '16505551234' }),
     );
   });
 

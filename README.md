@@ -459,7 +459,7 @@ src/
     ├── conversation/                    # Agente, guardrail y clasificación de mensajes
     ├── database/                        # Pool compartido, transacciones y migraciones
     ├── faq/                             # Administración, búsqueda semántica y persistencia
-    ├── orders/                          # Gestión y persistencia de pedidos
+    ├── reservations/                    # Confirmaciones y órdenes de reserva de WhatsApp
     └── whatsapp/                        # Conversación, mensajería, firma y webhook
 
 tests/
@@ -499,19 +499,22 @@ Las pruebas reales del repositorio se habilitan con `TEST_DATABASE_URL`, que deb
 
 Las pruebas de integración de imágenes requieren además un bucket MinIO desechable configurado con descarga pública y un usuario con permisos de lectura, escritura y borrado sobre ese bucket. Se configuran con `TEST_S3_ENDPOINT`, `TEST_S3_BUCKET`, `TEST_S3_ACCESS_KEY_ID`, `TEST_S3_SECRET_ACCESS_KEY`, `TEST_S3_PUBLIC_BASE_URL` y, opcionalmente, `TEST_S3_REGION` (por omisión `us-east-1`). Las pruebas verifican la metadata en PostgreSQL, el contenido físico de los objetos en MinIO, la descarga pública, el rechazo de escrituras anónimas y los reintentos de borrado.
 
-Los webhooks duplicados todavía pueden producir respuestas duplicadas y turnos repetidos en el historial, porque la deduplicación por `messages[].id` no está implementada. Los estados `sent`, `delivered`, `read`, etc. se reconocen con HTTP 200 sin ejecutar lógica conversacional.
+La confirmación de una reserva deduplica la orden por remitente e ID de mensaje; un webhook repetido puede volver a enviar el folio. Los demás turnos no se deduplican. Los estados `sent`, `delivered`, `read`, etc. se reconocen con HTTP 200 sin ejecutar lógica conversacional.
 
 ## Borrar conversaciones
- 
+
+Este reinicio borra los hilos, la última página y las confirmaciones temporales. Conserva los remitentes, la numeración diaria y las órdenes de reserva.
+
+```sql
 BEGIN;
 
 TRUNCATE TABLE
     checkpoint_writes,
     checkpoint_blobs,
     checkpoints,
-    whatsapp_catalog_selections,
-    whatsapp_order_close_prompts,
-    whatsapp_order_close_attempts
+    whatsapp_catalog_pages,
+    whatsapp_reservation_confirmations
 RESTRICT;
 
 COMMIT;
+```

@@ -29,11 +29,11 @@ export async function withTransaction<T>(
 }
 
 export async function queryRows<T extends QueryResultRow>(
-  pool: PostgresPool,
+  connection: PostgresPool | PoolClient,
   text: string,
   values: readonly unknown[] = [],
 ): Promise<readonly T[]> {
-  const result = await pool.query<T>(text, [...values]);
+  const result = await connection.query<T>(text, [...values]);
   return result.rows;
 }
 
