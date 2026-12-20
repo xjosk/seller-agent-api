@@ -18,7 +18,7 @@ function emptyPage() {
 }
 
 function searchCall(args: Record<string, unknown> = {}) {
-  return { type: 'tool_call' as const, id: 'call-1', name: 'search_daily_articles', args };
+  return { type: 'tool_call' as const, id: 'call-1', name: 'search_available_articles', args };
 }
 
 describe('createDailyArticleCatalogTool', () => {
@@ -28,7 +28,7 @@ describe('createDailyArticleCatalogTool', () => {
 
     const output = await search.invoke(searchCall());
 
-    expect(search.name).toBe('search_daily_articles');
+    expect(search.name).toBe('search_available_articles');
     expect(list).toHaveBeenCalledExactlyOnceWith({ page: 1, pageSize: 20 });
     expect(JSON.parse(output.text)).toEqual({ status: 'ok', ...emptyPage() });
   });

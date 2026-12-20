@@ -246,17 +246,17 @@ Antes de buscar en el catálogo o en las FAQ, el guardrail clasifica el mensaje 
 
 Un validador sin herramientas revisa el texto final, incluidas las FAQ directas y los pies de foto, con los datos pertinentes del turno. Una foto solo se adjunta si el cliente la solicitó, pertenece al producto pedido en los resultados frescos y el pie fue aprobado. Cuando falla la validación de entrada o salida, la respuesta es siempre: «Por ahora no pude atender tu consulta. ¿Me mandas de nuevo tu pregunta sobre el equipo que te interesa?», sin adjuntos ni detalles internos.
 
-## Catálogo diario de WhatsApp
+## Catálogo de artículos disponibles de WhatsApp
 
-Las consultas de inventario usan exclusivamente artículos con `status = available` cuyo `created_at` o `updated_at` pertenezca al día local en curso en `America/Mexico_City`. PostgreSQL realiza la conversión de los `TIMESTAMPTZ`; la fecha no depende de la zona horaria del proceso ni del servidor de base de datos. Los artículos reservados o vendidos y los catálogos de días anteriores nunca se usan como disponibles ni como fallback.
+Las consultas de inventario incluyen exclusivamente artículos con `status = available`, sin límite de antigüedad. Los artículos reservados, vendidos o marcados como no disponibles quedan fuera.
 
-Para los turnos comerciales aprobados, un clasificador distingue preguntas directas y seguimientos de inventario. Una intención de inventario omite la FAQ y fuerza una nueva llamada a `search_daily_articles`; los seguimientos vuelven a consultar PostgreSQL aunque el hilo contenga resultados anteriores. Si la intención de inventario es incierta, el asesor pide precisión sin buscar en el catálogo ni en las FAQ.
+Para los turnos comerciales aprobados, un clasificador distingue preguntas directas y seguimientos de inventario. Una intención de inventario omite la FAQ y fuerza una nueva llamada a `search_available_articles`; los seguimientos vuelven a consultar PostgreSQL aunque el hilo contenga resultados anteriores. Si la intención de inventario es incierta, el asesor pide precisión sin buscar en el catálogo ni en las FAQ.
 
-La herramienta acepta filtros opcionales por `type`, `brand` y `model`, siempre combinados con disponibilidad y día. Devuelve `date`, `timeZone`, `articles`, `total`, `page` y `pageSize`. La página inicial es la 1 con 20 artículos, el máximo por página es 100 y el agente informa el total para permitir navegar. Solo consulta páginas adicionales cuando el usuario pide más o solicita explícitamente todo.
+La herramienta acepta filtros opcionales por `type`, `brand` y `model`, siempre combinados con disponibilidad. Devuelve `date`, `timeZone`, `articles`, `total`, `page` y `pageSize`. La página inicial es la 1 con 20 artículos, el máximo por página es 100 y el agente informa el total para permitir navegar. Solo consulta páginas adicionales cuando el usuario pide más o solicita explícitamente todo.
 
-Sin coincidencias, el agente indica que no hay artículos disponibles creados o actualizados hoy que cumplan los filtros. Si falta un artículo concreto, explica que no figura en el catálogo disponible de hoy, no que sea inexistente. Un fallo de PostgreSQL produce `{ "status": "unavailable" }`; el agente informa que no pudo consultar el catálogo, sin detalles SQL ni datos históricos.
+Sin coincidencias, el agente indica que no hay artículos disponibles que cumplan los filtros. Si falta un artículo concreto, explica que no figura en el catálogo disponible, no que sea inexistente. Un fallo de PostgreSQL produce `{ "status": "unavailable" }`; el agente informa que no pudo consultar el catálogo, sin detalles SQL ni datos históricos.
 
-Este comportamiento no modifica el contrato de `/api/admin/articles` ni añade `activityDay` como parámetro HTTP, migraciones o variables de entorno.
+La selección numerada de WhatsApp vence al cambiar el día en `America/Mexico_City`. Al pedir el detalle o la foto por número, el agente vuelve a comprobar que el artículo sigue disponible.
 
 ## Base de conocimiento FAQ
 
@@ -278,7 +278,7 @@ Si un seguimiento no produce coincidencia directa y el hilo contiene metadata ad
 
 El modelo debe comparar versión y valor: puede afirmar que un valor sin cambios fue corroborado, pero no que se actualizó solo porque cambió `retrieved_at`. Si el registro fue eliminado o desactivado recibe `status: "unavailable"`, valor y versión nulos, y no debe presentar el valor anterior como vigente. Un error durante esta lectura interrumpe la generación en lugar de responder con información histórica como si estuviera corroborada.
 
-Una coincidencia directa no ejecuta revalidación ni llama al modelo conversacional; un seguimiento sin metadata previa tampoco consulta PostgreSQL por ID. Solo se revalida el último registro administrado del hilo, incluso cuando el seguimiento no es una objeción. La clasificación de intención sí ejecuta una llamada adicional al LLM antes de decidir la FAQ, y el catálogo diario utiliza function calling para las consultas de inventario.
+Una coincidencia directa no ejecuta revalidación ni llama al modelo conversacional; un seguimiento sin metadata previa tampoco consulta PostgreSQL por ID. Solo se revalida el último registro administrado del hilo, incluso cuando el seguimiento no es una objeción. La clasificación de intención sí ejecuta una llamada adicional al LLM antes de decidir la FAQ, y el catálogo utiliza function calling para las consultas de inventario.
 
 Las pruebas automáticas verifican la instrucción, el contexto histórico entregado al modelo y la integración de estos flujos. No garantizan todas las redacciones posibles de un modelo real ni requieren credenciales o acceso a OpenAI.
 
@@ -453,7 +453,7 @@ src/
 │   └── whatsapp-webhook.routes.ts       # GET de verificación y POST firmado
 └── services/
     ├── articles/                        # Administración, inferencia y persistencia
-    │   ├── catalog/                     # Catálogo diario y herramienta del agente
+    │   ├── catalog/                     # Catálogo de disponibles y herramienta del agente
     │   └── images/                      # Procesamiento, almacenamiento y eliminación
     ├── auth/                            # Sesión y rol administrativo
     ├── conversation/                    # Agente, guardrail y clasificación de mensajes

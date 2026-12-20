@@ -14,7 +14,7 @@ const searchDailyArticlesSchema = z.object({
     .describe('Set only when answering a specific question or photo request without listing options'),
 });
 
-export const dailyArticleCatalogToolName = 'search_daily_articles';
+export const dailyArticleCatalogToolName = 'search_available_articles';
 export const catalogHeadingArticleSchema = z.object({
   id: articleIdSchema,
   brand: z.string().optional(),
@@ -93,7 +93,7 @@ export function createDailyArticleCatalogTool(catalog: DailyArticleCatalogServic
     },
     {
       name: dailyArticleCatalogToolName,
-      description: 'Search only articles available that were created or updated today in America/Mexico_City. Always call this tool for each inventory turn, including follow-ups and pagination. Never answer inventory questions from prior tool results.',
+      description: 'Search articles whose current status is available. Always call this tool for each inventory turn, including follow-ups and pagination. Never answer inventory questions from prior tool results.',
       schema: searchDailyArticlesSchema,
       responseFormat: 'content_and_artifact',
     },

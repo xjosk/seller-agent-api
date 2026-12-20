@@ -165,7 +165,7 @@ describe('article list query contract', () => {
 describe('article base contracts', () => {
   it('defines the supported article types and statuses', () => {
     expect(articleTypeSchema.options).toEqual(['cell_phone', 'computer', 'smart_glasses']);
-    expect(articleStatusSchema.options).toEqual(['available', 'reserved', 'sold']);
+    expect(articleStatusSchema.options).toEqual(['available', 'reserved', 'sold', 'unavailable']);
     expect(articleTypeSchema.safeParse('tablet').success).toBe(false);
     expect(articleStatusSchema.safeParse('archived').success).toBe(false);
   });

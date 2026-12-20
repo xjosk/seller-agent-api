@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { storedArticleImagesSchema } from './article-image.model.js';
 
 export const articleTypeSchema = z.enum(['cell_phone', 'computer', 'smart_glasses']);
-export const articleStatusSchema = z.enum(['available', 'reserved', 'sold']);
+export const articleStatusSchema = z.enum(['available', 'reserved', 'sold', 'unavailable']);
 
 export const articleIdSchema = z.string()
   .regex(/^[1-9]\d*$/)

@@ -441,17 +441,17 @@ describe('WhatsAppConversationService', () => {
     const model = fakeModel()
       .respond(new AIMessage({
         content: '',
-        tool_calls: [{ name: 'search_daily_articles', args: {}, id: 'catalog-search' }],
+        tool_calls: [{ name: 'search_available_articles', args: {}, id: 'catalog-search' }],
       }))
       .respond(new AIMessage('Estos son los equipos.'))
       .respond(new AIMessage({
         content: '',
-        tool_calls: [{ name: 'search_daily_articles', args: {}, id: 'catalog-retry' }],
+        tool_calls: [{ name: 'search_available_articles', args: {}, id: 'catalog-retry' }],
       }))
       .respond(new AIMessage('Aquí están los equipos.'))
       .respond(new AIMessage({
         content: '',
-        tool_calls: [{ name: 'search_daily_articles', args: { page: 2 }, id: 'empty-page' }],
+        tool_calls: [{ name: 'search_available_articles', args: { page: 2 }, id: 'empty-page' }],
       }))
       .respond(new AIMessage('No encontré más equipos disponibles.'));
     const listed: readonly NonNullable<Awaited<ReturnType<ArticleRepository['findById']>>>[] = [
@@ -504,7 +504,7 @@ describe('WhatsAppConversationService', () => {
     await send('Intenta la búsqueda otra vez');
     expect(selections.save).toHaveBeenCalledExactlyOnceWith(incomingMessage.from_user_id, selection);
     await send('Más opciones');
-    expect(messages.sendTextReply.mock.lastCall?.[1]).toContain('No hay más artículos disponibles hoy.');
+    expect(messages.sendTextReply.mock.lastCall?.[1]).toContain('No hay más artículos disponibles.');
     expect(messages.sendTextReply.mock.lastCall?.[1]).toContain('lista anterior');
     expect(selections.save).toHaveBeenCalledTimes(1);
     const order = {
@@ -567,7 +567,7 @@ describe('WhatsAppConversationService', () => {
     const model = fakeModel()
       .respond(new AIMessage({
         content: '',
-        tool_calls: [{ name: 'search_daily_articles', args: { detailsOnly: true }, id: 'detail-search' }],
+        tool_calls: [{ name: 'search_available_articles', args: { detailsOnly: true }, id: 'detail-search' }],
       }))
       .respond(new AIMessage('El iPhone admite eSIM.'));
     const catalog = {
@@ -613,7 +613,7 @@ describe('WhatsAppConversationService', () => {
   it('serves the catalog, photos and FAQs through createApp without orders', async () => {
     const model = fakeModel()
       .respond(new AIMessage({
-        content: '', tool_calls: [{ name: 'search_daily_articles', args: {}, id: 'catalog-search' }],
+        content: '', tool_calls: [{ name: 'search_available_articles', args: {}, id: 'catalog-search' }],
       }))
       .respond(new AIMessage('Aquí tienes las opciones.'));
     const article: CellPhoneArticle = {
@@ -682,7 +682,7 @@ describe('WhatsAppConversationService', () => {
     const article: CellPhoneArticle = {
       id: '7', type: 'cell_phone', status: 'available', brand: 'Marca', model: 'Samsung',
       variant: 'Azul', description: 'Reacondicionado', priceMxn: '800.25', productLine: null, generation: null,
-      createdAt: '2026-12-16T12:00:00Z', updatedAt: '2026-12-17T01:00:00Z',
+      createdAt: '2026-12-01T12:00:00Z', updatedAt: '2026-12-02T01:00:00Z',
       storageGb: 128, ramGb: null, carrier: 'unlocked', simType: 'both',
       batteryPercentage: 0, screenSizeInches: null,
       images: [
@@ -752,7 +752,7 @@ describe('WhatsAppConversationService', () => {
     expect(messages.sendImageReply).toHaveBeenCalledTimes(2);
 
     await send('Detalle del 2');
-    cart.articles.findById.mockResolvedValue({ ...article, status: 'sold' });
+    cart.articles.findById.mockResolvedValue({ ...article, status: 'unavailable' });
     await send('Ver foto');
     expect(messages.sendTextReply.mock.lastCall?.[1]).toContain('ya no está disponible');
     expect(images.download).toHaveBeenCalledTimes(2);
@@ -979,7 +979,7 @@ describe('WhatsAppConversationService', () => {
     const model = fakeModel()
       .respond(new AIMessage({
         content: '',
-        tool_calls: [{ name: 'search_daily_articles', args: {}, id: 'photo-search' }],
+        tool_calls: [{ name: 'search_available_articles', args: {}, id: 'photo-search' }],
       }))
       .respond(new AIMessage(`${caption}\n[photo:${id}]`));
     const article = {

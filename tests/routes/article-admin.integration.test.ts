@@ -135,14 +135,17 @@ describePostgres('article administration PostgreSQL integration (requires TEST_D
     expect(outside.body).toMatchObject({ articles: [], total: 3, page: 9, pageSize: 2 });
 
     const updatedResponse = await request(app).patch(`/api/admin/articles/${cellPhone.id}`).send({
-      type: 'cell_phone', status: 'reserved', priceMxn: '24999.00', description: null, carrier: null,
+      type: 'cell_phone', status: 'unavailable', priceMxn: '24999.00', description: null, carrier: null,
     }).expect(200);
     const updated = updatedResponse.body as Article;
     expect(updated).toMatchObject({
       id: cellPhone.id, type: 'cell_phone', createdAt: cellPhone.createdAt,
-      status: 'reserved', priceMxn: '24999.00', description: null, carrier: null,
+      status: 'unavailable', priceMxn: '24999.00', description: null, carrier: null,
     });
     expect(updated.updatedAt).not.toBe(cellPhone.updatedAt);
+    const unavailable = await request(app).get('/api/admin/articles')
+      .query({ brand, status: 'unavailable' }).expect(200);
+    expect(unavailable.body).toMatchObject({ articles: [updated], total: 1 });
     await request(app).patch(`/api/admin/articles/${cellPhone.id}`)
       .send({ type: 'computer', status: 'sold' })
       .expect(409, { error: 'Article type cannot be changed' });

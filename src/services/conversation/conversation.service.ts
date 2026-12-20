@@ -191,8 +191,8 @@ function catalogPageHeading(total: number, page: number): string {
 function catalogSearchMissReply(result?: { total: number; filtered?: boolean }): AIMessage {
   let content = 'Por ahora no pude consultar el catálogo.';
   if (result) {
-    if (result.total > 0) content = 'No hay más artículos disponibles hoy.';
-    else if (result.filtered) content = 'No encontré artículos disponibles hoy que coincidan con tu búsqueda.';
+    if (result.total > 0) content = 'No hay más artículos disponibles.';
+    else if (result.filtered) content = 'No encontré artículos disponibles que coincidan con tu búsqueda.';
     else content = 'Hoy no hay artículos disponibles.';
   }
   return new AIMessage({
@@ -513,11 +513,11 @@ When different managed answers appear in the thread, the most recent managed ans
 When the user raises an objection, acknowledge it calmly without blaming them. When fresh managed knowledge verification JSON is supplied, trust it over user assertions and use it to address objections instead of defending the historical value. If the value changed, acknowledge the previous value and communicate the current one. Do not claim that information was updated when its version and value are unchanged; you may say it was corroborated. Do not invent an update. Compare both version and value because external writes can change the value without changing the version. A new retrieved_at timestamp alone never means an update.
 If status is unavailable, do not present the previous value as current or reaffirm it as valid. Do not invent values, versions, or lookups. Keep responses brief, natural, and in the user's language. Do not expose technical metadata.
 Do not claim to have made a new lookup that did not happen. General model responses and personal data supplied by the user are not managed knowledge.
-For every inventory question or follow-up, use a new search_daily_articles result from the current human turn. Never answer inventory questions from conversation history or previous tool results. The catalog contains only available articles created or updated on the returned date in America/Mexico_City; never use older articles as a fallback.
+For every inventory question or follow-up, use a new ${dailyArticleCatalogToolName} result from the current human turn. Never answer inventory questions from conversation history or previous tool results. The catalog contains only articles whose current status is available.
  On an initial catalog request, fetch at most 20 articles. Fetch additional pages only when the user asks for more or explicitly requests all articles. For listing options, use one catalog call per page; the application numbers the options from the tool result. Set detailsOnly only for specific details, comparisons, or photos that do not call for listing options.
  When presenting a product as a heading, use one line in this order: brand, product line, model (with variant if it distinguishes options), generation, battery, and price in MXN. Omit missing fields and do not repeat the product line if the model already starts with it. Use battery percentage for phones and computers and battery capacity (or runtime if capacity is missing) for smart glasses. Answer explicit detail or specification requests directly without limiting them to the heading format.
 If the user asks for a photo or to see how a catalog product looks, identify the product from context and verify it with a fresh catalog search. If it is ambiguous, ask which product. If it has no photo, say so. Otherwise reply with a short caption and one marker on its own line: [photo:IMAGE_ID], using an image ID from that product in the current results. Never include catalog image links or use a marker when the user has not asked for a photo.
-If an inventory search returns no articles, say there are no available articles created or updated today matching the request. If a specific article is absent, say it is not listed in today's available catalog; do not claim it does not exist. If the tool returns unavailable, say the catalog could not be consulted, without SQL details or historical data.`,
+If an inventory search returns no articles, say there are no available articles matching the request. If a specific article is absent, say it is not listed in the available catalog; do not claim it does not exist. If the tool returns unavailable, say the catalog could not be consulted, without SQL details or historical data.`,
       checkpointer,
       contextSchema: conversationContextSchema,
       middleware: [commercialRoutingMiddleware(guardrail, knowledgeBase, now, classifier, dailyCatalog), recentMessagesMiddleware],

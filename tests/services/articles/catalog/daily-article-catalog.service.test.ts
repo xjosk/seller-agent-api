@@ -5,7 +5,6 @@ import type {
   ArticleRepository,
 } from '../../../../src/services/articles/article-repository.js';
 import {
-  ARTICLE_CATALOG_TIME_ZONE,
   DailyArticleCatalogService,
 } from '../../../../src/services/articles/catalog/daily-article-catalog.service.js';
 
@@ -14,7 +13,7 @@ function repositoryWithList(list: ReturnType<typeof vi.fn>): ArticleRepository {
 }
 
 describe('DailyArticleCatalogService', () => {
-  it('queries only available articles with activity on the Mexico City date', async () => {
+  it('queries only available articles and returns the Mexico City selection date', async () => {
     const list = vi.fn().mockResolvedValue({ articles: [], total: 0, page: 2, pageSize: 20 });
     const service = new DailyArticleCatalogService(
       repositoryWithList(list),
@@ -42,11 +41,10 @@ describe('DailyArticleCatalogService', () => {
       brand: 'Apple',
       model: 'iPhone',
       status: 'available',
-      activityDay: { date: '2026-12-16', timeZone: ARTICLE_CATALOG_TIME_ZONE },
     });
   });
 
-  it('changes the activity date at local midnight independently of the process timezone', async () => {
+  it('changes the selection date at local midnight without changing the inventory query', async () => {
     const list = vi.fn((query: ArticleListQuery): Promise<ArticlePage> => Promise.resolve({
       articles: [], total: 0, page: query.page, pageSize: query.pageSize,
     }));
@@ -59,8 +57,9 @@ describe('DailyArticleCatalogService', () => {
 
     expect(beforeMidnight.date).toBe('2026-12-16');
     expect(atMidnight.date).toBe('2026-12-17');
-    expect(list.mock.calls.map(([query]) => query.activityDay?.date)).toEqual([
-      '2026-12-16', '2026-12-17',
+    expect(list.mock.calls).toEqual([
+      [{ page: 1, pageSize: 20, status: 'available' }],
+      [{ page: 1, pageSize: 20, status: 'available' }],
     ]);
   });
 });

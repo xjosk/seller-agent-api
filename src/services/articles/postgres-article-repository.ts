@@ -172,10 +172,6 @@ const filteredArticlesCte = `
       AND ($2::article_status IS NULL OR status = $2)
       AND ($3::TEXT IS NULL OR brand ILIKE '%' || $3 || '%')
       AND ($4::TEXT IS NULL OR model ILIKE '%' || $4 || '%')
-      AND ($5::DATE IS NULL OR (
-        (created_at AT TIME ZONE $6)::DATE = $5::DATE
-        OR (updated_at AT TIME ZONE $6)::DATE = $5::DATE
-      ))
   )
 `;
 
@@ -313,8 +309,6 @@ export class PostgresArticleRepository implements ArticleRepository {
       query.status ?? null,
       query.brand ?? null,
       query.model ?? null,
-      query.activityDay?.date ?? null,
-      query.activityDay?.timeZone ?? null,
     ];
     const [countRows, rows] = await Promise.all([
       queryRows<{ total: number }>(this.pool,
@@ -323,7 +317,7 @@ export class PostgresArticleRepository implements ArticleRepository {
         ${filteredArticlesCte}
         SELECT * FROM filtered_articles
         ORDER BY created_at DESC, id DESC
-        LIMIT $7 OFFSET $8
+        LIMIT $5 OFFSET $6
       `, [...filterValues, pageSize, (page - 1) * pageSize]),
     ]);
 

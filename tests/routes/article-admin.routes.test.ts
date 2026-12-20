@@ -84,6 +84,30 @@ beforeEach(() => {
 });
 
 describe('article administration reads', () => {
+  it('lists status options without querying inventory and accepts each value in PATCH', async () => {
+    const statuses = [
+      { value: 'available', label: 'Disponible' },
+      { value: 'reserved', label: 'Reservado' },
+      { value: 'sold', label: 'Vendido' },
+      { value: 'unavailable', label: 'No disponible' },
+    ];
+    await authorized(request(app).get('/api/admin/articles/statuses')).expect(200, { statuses });
+    expect(service.list).not.toHaveBeenCalled();
+    expect(service.findById).not.toHaveBeenCalled();
+    for (const { value } of statuses) {
+      await authorized(request(app).patch('/api/admin/articles/42'))
+        .send({ type: 'cell_phone', status: value }).expect(200);
+    }
+  });
+
+  it.each([
+    ['unauthenticated', 401],
+    ['forbidden', 403],
+  ])('denies access to status options when %s', async (status, code) => {
+    authenticate.mockResolvedValue({ status });
+    await request(app).get('/api/admin/articles/statuses').expect(code);
+  });
+
   it('lists with defaults and returns the complete page', async () => {
     await authorized(request(app).get('/api/admin/articles')).expect(200, page);
     expect(service.list).toHaveBeenCalledWith({ page: 1, pageSize: 20 });

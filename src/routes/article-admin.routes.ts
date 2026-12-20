@@ -6,9 +6,11 @@ import { articleInferenceInputSchema } from '../models/article-inference.model.j
 import {
   articleIdSchema,
   articleListQuerySchema,
+  articleStatusSchema,
   createArticleSchema,
   updateArticleSchema,
 } from '../models/article.model.js';
+import type { ArticleStatus } from '../models/article.model.js';
 import { toPublicArticle, toPublicArticlePage } from '../models/article-public.model.js';
 import type { AdminAuthService } from '../services/auth/admin-auth.service.js';
 import {
@@ -26,6 +28,13 @@ import { articleImageUpload } from './article-image-upload.js';
 import { InvalidArticleImageError } from '../services/articles/images/article-image-processor.js';
 import { ArticleImageStorageUnavailableError } from '../services/articles/images/article-image-storage.js';
 import { ArticleInferenceError, type ArticleInferenceService } from '../services/articles/article-inference.service.js';
+
+const articleStatusLabels: Record<ArticleStatus, string> = {
+  available: 'Disponible',
+  reserved: 'Reservado',
+  sold: 'Vendido',
+  unavailable: 'No disponible',
+};
 
 export function createArticleAdminRouter(
   administration: ArticleAdministrationService,
@@ -107,6 +116,12 @@ export function createArticleAdminRouter(
         next(error);
       },
     );
+  });
+
+  router.get('/statuses', (_request, response) => {
+    response.status(200).json({
+      statuses: articleStatusSchema.options.map((value) => ({ value, label: articleStatusLabels[value] })),
+    });
   });
 
   router.get('/:id', (request, response, next) => {

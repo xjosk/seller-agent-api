@@ -7,7 +7,7 @@ import type {
 
 export const ARTICLE_CATALOG_TIME_ZONE = 'America/Mexico_City';
 
-export type DailyArticleCatalogQuery = Omit<ArticleListQuery, 'status' | 'activityDay'>;
+export type DailyArticleCatalogQuery = Omit<ArticleListQuery, 'status'>;
 
 export interface DailyArticleCatalogPage extends ArticlePage {
   readonly date: string;
@@ -34,9 +34,7 @@ export class DailyArticleCatalogService {
   async findCurrentById(id: string, catalogDate: string): Promise<Article | null> {
     const article = await this.repository.findById(id);
     if (article?.status !== 'available' || articleCatalogDate(this.now()) !== catalogDate) return null;
-    const activeToday = articleCatalogDate(new Date(article.createdAt)) === catalogDate ||
-      articleCatalogDate(new Date(article.updatedAt)) === catalogDate;
-    return activeToday ? article : null;
+    return article;
   }
 
   async list(query: DailyArticleCatalogQuery): Promise<DailyArticleCatalogPage> {
@@ -44,7 +42,6 @@ export class DailyArticleCatalogService {
     const result = await this.repository.list({
       ...query,
       status: 'available',
-      activityDay: { date, timeZone: ARTICLE_CATALOG_TIME_ZONE },
     });
     return { ...result, date, timeZone: ARTICLE_CATALOG_TIME_ZONE };
   }

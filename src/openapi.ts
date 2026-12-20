@@ -12,6 +12,7 @@ import { articleInferenceInputSchema, articleInferenceSchema } from './models/ar
 import {
   articleIdSchema,
   articleListQuerySchema,
+  articleStatusSchema,
   cellPhoneArticleSchema,
   computerArticleSchema,
   createArticleSchema,
@@ -284,6 +285,20 @@ const articlePaths = {
         createArticleExamples,
       ),
       responses: { 201: articleResponse, ...articleErrors, 413: payloadTooLarge },
+    },
+  },
+  '/api/admin/articles/statuses': {
+    get: {
+      ...articles, summary: 'Listar los estados de los artículos',
+      responses: {
+        200: response('Opciones del selector, incluso si el inventario está vacío.', schema(z.object({
+          statuses: z.array(z.object({
+            value: articleStatusSchema,
+            label: z.string(),
+          })),
+        }))),
+        ...adminErrors,
+      },
     },
   },
   '/api/admin/articles/{id}': {

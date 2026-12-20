@@ -30,7 +30,7 @@
 ## Plan de implementación
 
 1. **Definir las estrategias.** Crear `src/services/articles/catalog/catalog-behavior.ts` con el contrato y sus dos implementaciones. Reutilizar la normalización de `src/services/articles/catalog/catalog-choice.ts`. El flujo en ejecución sigue igual en este paso.
-2. **Conectar la apertura al chat.** Pasar `catalogBehavior` desde `src/app.ts` a `src/services/whatsapp/whatsapp-conversation.service.ts`. Detectar el primer turno por el estado del hilo, independientemente de la configuración de FAQ. Reutilizar el catálogo diario y registrar la página automática en el contexto de `src/services/conversation/conversation.service.ts` para los seguimientos. Mantener la precedencia de pedidos y la validación del turno.
+2. **Conectar la apertura al chat.** Pasar `catalogBehavior` desde `src/app.ts` a `src/services/whatsapp/whatsapp-conversation.service.ts`. Detectar el primer turno por el estado del hilo, independientemente de la configuración de FAQ. Reutilizar el catálogo de artículos disponibles y registrar la página automática en el contexto de `src/services/conversation/conversation.service.ts` para los seguimientos. Mantener la precedencia de pedidos y la validación del turno.
 3. **Presentar la página en el formato configurado.** Conservar el listado actual para `text`. Para `photo`, reutilizar el envío de imágenes de WhatsApp y `formatArticleHeading` tanto en los pies como en las alternativas en texto. Guardar la selección numerada después de enviar la página completa. Si una página adicional está vacía o no se puede enviar completa, conservar la última selección.
 
 ## Criterios de aceptación
