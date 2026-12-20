@@ -6,6 +6,7 @@ import type { WhatsAppMessage } from '../../../src/models/whatsapp-webhook.model
 import { ConversationService, type ConversationReply } from '../../../src/services/conversation/conversation.service.js';
 import { guardrailReplies } from '../../../src/services/conversation/conversation-guardrail.service.js';
 import { DailyArticleCatalogService } from '../../../src/services/articles/catalog/daily-article-catalog.service.js';
+import { formatArticleHeading } from '../../../src/services/articles/article-heading.js';
 import type { ArticleRepository } from '../../../src/services/articles/article-repository.js';
 import type { CellPhoneArticle } from '../../../src/models/article.model.js';
 import type { OrderService } from '../../../src/services/orders/order.service.js';
@@ -76,6 +77,102 @@ function orderCloseDependencies() {
 }
 
 describe('WhatsAppConversationService', () => {
+  it.each([
+    ['saludo en texto', 'text', 'Hola'],
+    ['saludo en fotos', 'photo', 'Hola'],
+    ['comando en texto', 'text', '¡VÉR, CATÁLOGO!'],
+    ['comando en fotos', 'photo', 'Ver catálogo'],
+  ] as const)('opens without FAQs and preserves pagination: %s', async (_label, format, opening) => {
+    const phone: CellPhoneArticle = {
+      id: '42', type: 'cell_phone', status: 'available', brand: 'Marca', model: 'Uno',
+      variant: null, description: null, priceMxn: '100.00', productLine: null, generation: null,
+      createdAt: '2026-12-16T12:00:00Z', updatedAt: '2026-12-16T12:00:00Z',
+      storageGb: null, ramGb: null, carrier: null, simType: null,
+      batteryPercentage: null, screenSizeInches: null,
+      images: [
+        { id: '1', key: 'first.webp', url: 'https://example.com/first.webp', width: 100, height: 100 },
+        { id: '2', key: 'extra.webp', url: 'https://example.com/extra.webp', width: 100, height: 100 },
+      ],
+    };
+    const second = { ...phone, id: '43', model: 'Dos', images: [] };
+    const third = { ...phone, id: '44', model: 'Tres' };
+    const list = vi.fn<ArticleRepository['list']>().mockImplementation(({ page, pageSize }) => Promise.resolve({
+      articles: page === 1 ? [phone, second] : page === 2 ? [third] : [],
+      page, pageSize, total: 3,
+    }));
+    const findById = vi.fn<ArticleRepository['findById']>().mockResolvedValue(third);
+    const catalog = new DailyArticleCatalogService({ list, findById }, () => new Date('2026-12-16T18:00:00Z'));
+    const conversation = await ConversationService.create(
+      { apiKey: 'test-key', model: 'test-model', databaseUrl: 'postgresql://test/whatsapp' },
+      fakeModel(), undefined, undefined, catalog, undefined,
+      {
+        classifyInput: (text) => Promise.resolve(text === 'Hola' ? 'greeting' : 'article'),
+        validateOutput: vi.fn(),
+        validatePhoto: vi.fn(),
+      },
+    );
+    const { messages, images } = dependencies();
+    const selections = selectionDependencies();
+    const image = Buffer.from('webp');
+    images.download.mockResolvedValue(image);
+    const options = opening === 'Hola' || format === 'photo'
+      ? { showOnFirstGreet: opening === 'Hola', catalogFormat: format }
+      : undefined;
+    const service = new WhatsAppConversationService(conversation, messages, images, selections,
+      options, catalog);
+    const send = (body: string) => service.handleMessage({ ...incomingMessage, text: { body } });
+
+    if (opening !== 'Hola') {
+      await send('Hola');
+      expect(list).not.toHaveBeenCalled();
+      messages.sendTextReply.mockClear();
+    }
+    await send(opening);
+    await send('Hola');
+    expect(list).toHaveBeenCalledTimes(1);
+    expect(list).toHaveBeenCalledWith(expect.objectContaining({ page: 1, pageSize: 20, status: 'available' }));
+    if (format === 'photo') {
+      const openingMessage = { ...incomingMessage, text: { body: opening } };
+      expect(images.download.mock.calls).toEqual([['first.webp']]);
+      expect(messages.sendImageReply).toHaveBeenCalledWith(openingMessage, image, `1. ${formatArticleHeading(phone)}`);
+      expect(messages.sendTextReply).toHaveBeenCalledWith(openingMessage, `2. ${formatArticleHeading(second)}`);
+      messages.sendImageReply.mockRejectedValueOnce(new Error('image failed'));
+      messages.sendTextReply.mockImplementationOnce(() => Promise.resolve())
+        .mockRejectedValueOnce(new Error('fallback failed'));
+      await expect(send('Más opciones')).rejects.toThrow('fallback failed');
+      expect(selections.save).toHaveBeenCalledTimes(1);
+      messages.sendImageReply.mockRejectedValueOnce(new Error('image failed'));
+    } else {
+      expect(messages.sendImageReply).not.toHaveBeenCalled();
+      expect(messages.sendTextReply.mock.calls[0]?.[1]).toContain(`2. ${formatArticleHeading(second)}`);
+    }
+    await send('Más opciones');
+    const pageTwoText = messages.sendTextReply.mock.calls.map(([, text]) => text);
+    expect(pageTwoText.some((text) => text.includes(`1. ${formatArticleHeading(third)}`))).toBe(true);
+    await send('Muéstrame más opciones');
+    expect(list.mock.calls.map(([query]) => query.page)).toEqual(format === 'photo' ? [1, 2, 2, 3] : [1, 2, 3]);
+    expect(selections.save).toHaveBeenCalledTimes(2);
+    expect(selections.save.mock.lastCall?.[1].articleIds).toEqual([third.id]);
+    await send('Detalle del 1');
+    expect(findById).toHaveBeenLastCalledWith(third.id);
+    expect(messages.sendTextReply.mock.lastCall?.[1]).toContain('Marca Tres');
+    if (format === 'photo') {
+      expect(messages.sendTextReply.mock.lastCall?.[1]).not.toContain('Ver foto');
+      expect(selections.updateFollowUp.mock.lastCall?.[2]).toEqual({});
+      images.download.mockClear();
+      await send('Ver foto del 1');
+      expect(messages.sendTextReply.mock.lastCall?.[1]).toBe('Las fotos disponibles se muestran en el catálogo.');
+      selections.getCurrent.mockResolvedValue({
+        catalogDate: '2026-12-16', articleIds: [third.id], pendingStep: 'offer_photo', selectedArticleId: third.id,
+      });
+      await send('Sí');
+      expect(messages.sendTextReply.mock.lastCall?.[1]).toBe('Las fotos disponibles se muestran en el catálogo.');
+      expect(images.download).not.toHaveBeenCalled();
+    } else {
+      expect(messages.sendTextReply.mock.lastCall?.[1]).toContain('Ver foto');
+    }
+  });
+
   it('includes at most two distinct questions per FAQ only in the first greeting', async () => {
     const { messages, images } = dependencies();
     const conversation = await ConversationService.create(
@@ -194,7 +291,7 @@ describe('WhatsAppConversationService', () => {
     const orders = { confirm: vi.fn(), cancel: vi.fn(), addToPending: vi.fn(), getPending: vi.fn() };
     const articles = { findById: vi.fn() };
     const service = new WhatsAppConversationService(
-      conversation, messages, images, selections, new OrdersFeature(orders, articles, orderClose),
+      conversation, messages, images, selections, { orders: new OrdersFeature(orders, articles, orderClose) },
     );
     conversation.generateReply.mockResolvedValue('Otra consulta');
 
@@ -223,7 +320,7 @@ describe('WhatsAppConversationService', () => {
       getPending: vi.fn().mockResolvedValue({ id: '42' }),
     };
     const service = new WhatsAppConversationService(
-      conversation, messages, images, selections, new OrdersFeature(orders, { findById: vi.fn() }, orderClose),
+      conversation, messages, images, selections, { orders: new OrdersFeature(orders, { findById: vi.fn() }, orderClose) },
     );
     const message = { ...incomingMessage, text: { body } };
 
@@ -292,7 +389,7 @@ describe('WhatsAppConversationService', () => {
       articles: { findById: vi.fn<ArticleRepository['findById']>() },
     };
     const orders = new OrdersFeature(cart.orders, cart.articles, orderCloseDependencies());
-    const service = new WhatsAppConversationService(conversation, messages, images, selections, orders);
+    const service = new WhatsAppConversationService(conversation, messages, images, selections, { orders });
     const send = (body: string) => service.handleMessage({ ...incomingMessage, text: { body } });
 
     messages.sendTextReply.mockRejectedValueOnce(new Error('WhatsApp unavailable'));
@@ -507,7 +604,7 @@ describe('WhatsAppConversationService', () => {
       { ...cart.articles, list: vi.fn() }, () => new Date('2026-12-17T05:59:59Z'),
     );
     const orders = new OrdersFeature(cart.orders, cart.articles, orderCloseDependencies());
-    const createService = () => new WhatsAppConversationService(conversation, messages, images, selections, orders, catalog);
+    const createService = () => new WhatsAppConversationService(conversation, messages, images, selections, { orders }, catalog);
     let service = createService();
     const send = (body: string) => service.handleMessage({ ...incomingMessage, text: { body } });
 
@@ -573,7 +670,7 @@ describe('WhatsAppConversationService', () => {
       articles: { findById: vi.fn<ArticleRepository['findById']>() },
     };
     const orders = new OrdersFeature(cart.orders, cart.articles, orderCloseDependencies());
-    const service = new WhatsAppConversationService(conversation, messages, images, undefined, orders);
+    const service = new WhatsAppConversationService(conversation, messages, images, undefined, { orders });
     const send = (body: string) => service.handleMessage({ ...incomingMessage, text: { body } });
 
     await send('Muéstrame el listado actual');

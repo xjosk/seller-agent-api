@@ -14,9 +14,9 @@ import { createFaqAdminRouter } from './routes/faq-admin.routes.js';
 import { createArticleAdminRouter } from './routes/article-admin.routes.js';
 import type { AdminAuthService } from './services/auth/admin-auth.service.js';
 import type { ArticleAdministrationService } from './services/articles/article-administration.service.js';
+import type { CatalogFeatureOptions } from './services/articles/catalog/catalog-feature.js';
 import type { ArticleInferenceService } from './services/articles/article-inference.service.js';
 import type { FaqAdministrationService } from './services/faq/faq-administration.service.js';
-import type { OrdersFeature } from './services/orders/orders-feature.js';
 import {
   WhatsAppConversationService,
   type WhatsAppConversationDependencies,
@@ -27,7 +27,7 @@ export interface CreateAppOptions {
   readonly whatsApp: WhatsAppWebhookConfig;
   readonly onWhatsAppMessage?: WhatsAppMessageHandler;
   readonly whatsAppConversation?: WhatsAppConversationDependencies;
-  readonly orders?: OrdersFeature;
+  readonly catalog?: CatalogFeatureOptions;
   readonly auth?: Auth;
   readonly cors?: {
     readonly allowedOrigins: readonly string[];
@@ -54,10 +54,10 @@ function errorStatus(error: unknown): number {
 
 function conversationHandler(
   dependencies: WhatsAppConversationDependencies,
-  orders: OrdersFeature | undefined,
+  catalogOptions: CatalogFeatureOptions | undefined,
 ): WhatsAppMessageHandler {
   const { conversation, messages, images, selections, catalog, faqs } = dependencies;
-  const service = new WhatsAppConversationService(conversation, messages, images, selections, orders, catalog, faqs);
+  const service = new WhatsAppConversationService(conversation, messages, images, selections, catalogOptions, catalog, faqs);
   return async (message) => {
     console.info(JSON.stringify({
       event: 'whatsapp.message.received',
@@ -82,7 +82,9 @@ function conversationHandler(
 export function createApp(options: CreateAppOptions): Express {
   const app = express();
   const messageHandler = options.onWhatsAppMessage
-    ?? (options.whatsAppConversation ? conversationHandler(options.whatsAppConversation, options.orders) : () => undefined);
+    ?? (options.whatsAppConversation
+      ? conversationHandler(options.whatsAppConversation, options.catalog)
+      : () => undefined);
   const webhookService = new WhatsAppWebhookService(messageHandler);
   const configuredOrigins = options.cors?.allowedOrigins
     ?? (process.env['CORS_ALLOWED_ORIGINS'] ?? '').split(',');

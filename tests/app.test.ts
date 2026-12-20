@@ -4,6 +4,8 @@ import { createApp } from '../src/app.js';
 import type { Auth } from '../src/auth.js';
 import type { AdminAuthService } from '../src/services/auth/admin-auth.service.js';
 import type { ArticleAdministrationService } from '../src/services/articles/article-administration.service.js';
+import type { CatalogFeatureOptions } from '../src/services/articles/catalog/catalog-feature.js';
+import { postWhatsAppMessage } from './helpers/webhook-test.helper.js';
 
 function authHandler(handle: (request: Request) => Promise<Response>) {
   const handler = vi.fn(handle);
@@ -11,6 +13,39 @@ function authHandler(handle: (request: Request) => Promise<Response>) {
 }
 
 const whatsApp = { verifyToken: 'verify-token', appSecret: 'app-secret' };
+
+describe('WhatsApp catalog behavior', () => {
+  it.each<{ catalog?: CatalogFeatureOptions; body: string; context?: object }>([
+    { catalog: { showOnFirstGreet: true }, body: 'Hola', context: { openCatalog: 'greeting' } },
+    { body: 'Hola' },
+    { body: '¡VÉR, CATÁLOGO!', context: { openCatalog: 'request' } },
+    { catalog: { catalogFormat: 'photo' }, body: 'Ver catálogo', context: { openCatalog: 'request', catalogFormat: 'photo' } },
+    { body: 'Ver catálogo de iPhone' },
+  ])('passes the configured opening for "$body" to the conversation', async ({ catalog, body, context }) => {
+    const generateFallbackReplyWithMedia = vi.fn().mockResolvedValue({ text: 'Respuesta' });
+    const app = createApp({
+      whatsApp,
+      ...(catalog ? { catalog } : {}),
+      whatsAppConversation: {
+        conversation: {
+          generateFallbackReplyWithMedia,
+          tryKnowledgeReply: vi.fn().mockResolvedValue(null),
+          hasActiveThread: vi.fn().mockResolvedValue(false),
+          ensureThread: vi.fn(),
+          deleteThread: vi.fn(),
+        },
+        messages: { sendTextReply: vi.fn(), sendImageReply: vi.fn() },
+        images: { download: vi.fn() },
+      },
+    });
+    await postWhatsAppMessage(app, whatsApp.appSecret, {
+      from: '16505551234', id: 'wamid.catalog', timestamp: '1749416383', type: 'text', text: { body },
+    }).expect(200);
+    expect(generateFallbackReplyWithMedia).toHaveBeenCalledWith(
+      'whatsapp:16505551234', body, ...(context ? [context] : []),
+    );
+  });
+});
 
 afterEach(() => {
   vi.unstubAllEnvs();

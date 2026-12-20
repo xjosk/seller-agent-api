@@ -119,8 +119,12 @@ const messageService = new WhatsAppMessageService({
 //   orderCloseRepository,
 // );
 const app = createApp({
-  auth,
-  //orders,
+  auth: auth,
+  catalog: {
+    showOnFirstGreet: true,
+    catalogFormat: 'photo',
+    // orders: orders,
+  },
   whatsApp: {
     verifyToken: requiredEnvironmentVariable('WHATSAPP_VERIFY_TOKEN'),
     appSecret: requiredEnvironmentVariable('WHATSAPP_APP_SECRET'),

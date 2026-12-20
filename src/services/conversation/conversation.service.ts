@@ -47,12 +47,20 @@ export interface ConversationReply {
   readonly catalogSelection?: WhatsAppCatalogSelection;
   readonly catalogSearchMiss?: true;
   readonly catalogDetailRequested?: true;
+  readonly catalogPhotos?: {
+    readonly header: string;
+    readonly entries: readonly { readonly caption: string; readonly imageKey?: string }[];
+    readonly followUp: string;
+  };
 }
 
 const catalogContextSchema = z.object({
   numberedCatalog: z.enum(['current', 'missing']).optional(),
   catalogDetailRequested: z.boolean().optional(),
   catalogListFollowUp: z.string().optional(),
+  openCatalog: z.enum(['request', 'greeting']).optional(),
+  catalogPageSelection: z.object({ catalogDate: z.string(), articleIds: z.array(z.string()) }).optional(),
+  catalogFormat: z.enum(['photo', 'text']).optional(),
 });
 type CatalogContext = z.infer<typeof catalogContextSchema>;
 const conversationContextSchema = catalogContextSchema.extend({
@@ -174,6 +182,56 @@ function conversationContext(messages: readonly BaseMessage[]): BaseMessage[] {
 
 const photoMarker = /\[photo:([^\]\r\n]*)\]/gi;
 const catalogDetailNumberReply = 'Para ver el detalle, dime un solo número válido de la lista.';
+const defaultCatalogFollowUp = 'Para ver el detalle de un artículo, dime su número.';
+
+function catalogPageHeading(total: number, page: number): string {
+  return `Resultados disponibles: ${String(total)}. Página ${String(page)}.`;
+}
+
+async function generalCatalogReply(
+  catalog: DailyArticleCatalogService,
+  page: number,
+  followUp = defaultCatalogFollowUp,
+  photo = false,
+): Promise<AIMessage> {
+  const result = await catalog.list({ page, pageSize: 20 }).catch(() => null);
+  if (!result?.articles.length) {
+    return new AIMessage({
+      content: result ? 'No encontré artículos disponibles hoy que coincidan con tu búsqueda.'
+        : 'Por ahora no pude consultar el catálogo.',
+      response_metadata: { catalog_search_miss: true },
+    });
+  }
+  const header = catalogPageHeading(result.total, result.page);
+  const entries = result.articles.map((article, index) => ({
+    caption: `${String(index + 1)}. ${formatArticleHeading(article)}`,
+    ...(photo && article.images[0] ? { imageKey: article.images[0].key } : {}),
+  }));
+  return new AIMessage({
+    content: [header, ...entries.map(({ caption }) => caption), followUp].join('\n'),
+    response_metadata: {
+      guardrail_approved: true,
+      general_catalog_page: result.page,
+      ...(photo ? { catalog_photos: { header, entries, followUp } satisfies ConversationReply['catalogPhotos'] } : {}),
+      catalog_selection: {
+        catalogDate: result.date,
+        articleIds: result.articles.map(({ id }) => id),
+      } satisfies WhatsAppCatalogSelection,
+    },
+  });
+}
+
+function nextGeneralCatalogPage(messages: readonly BaseMessage[], current: WhatsAppCatalogSelection): number | undefined {
+  const list = messages.findLast((message) => {
+    if (message.type !== 'ai') return false;
+    const selection = message.response_metadata['catalog_selection'] as WhatsAppCatalogSelection | undefined;
+    return selection?.catalogDate === current.catalogDate &&
+      selection.articleIds.length === current.articleIds.length &&
+      selection.articleIds.every((id, index) => id === current.articleIds[index]);
+  });
+  const page = list?.response_metadata['general_catalog_page'];
+  return typeof page === 'number' ? page + 1 : undefined;
+}
 
 async function reviewReply(
   guardrail: ConversationGuardrail,
@@ -182,7 +240,8 @@ async function reviewReply(
   managedKnowledge?: ManagedKnowledgeMetadata,
   requireCatalog = false,
   numberedCatalog = false,
-  catalogListFollowUp = 'Para ver el detalle de un artículo, dime su número.',
+  catalogListFollowUp = defaultCatalogFollowUp,
+  photoCatalog = false,
 ): Promise<AIMessage> {
   if (response.tool_calls?.length) {
     response.content = '';
@@ -231,6 +290,7 @@ async function reviewReply(
   delete metadata['catalog_selection'];
   delete metadata['catalog_search_miss'];
   delete metadata['catalog_detail_requested'];
+  delete metadata['catalog_photos'];
   let candidate = draftText;
   if (missedSearch) {
     metadata['catalog_search_miss'] = true;
@@ -244,14 +304,23 @@ async function reviewReply(
       (message) => AIMessage.isInstance(message) && message.tool_calls?.length &&
         message.response_metadata['catalog_detail_requested'] === true,
     );
-    const lines = catalog.articles.map((article, index) =>
-      `${String(index + 1)}. ${formatArticleHeading(article)}`);
-    candidate = [
-      `Resultados disponibles: ${String(catalog.total)}. Página ${String(catalog.page)}.`,
-      ...lines,
-      catalogListFollowUp,
-      ...(detailRequested ? [catalogDetailNumberReply] : []),
-    ].join('\n');
+    const header = catalogPageHeading(catalog.total, catalog.page);
+    const followUp = detailRequested ? `${catalogListFollowUp}\n${catalogDetailNumberReply}` : catalogListFollowUp;
+    const images = photoCatalog && numberedCatalog
+      ? catalogImageReferencesSchema.safeParse(catalogResults.at(-1)?.artifact).data ?? []
+      : [];
+    const imageKeys = new Map(images.map(({ id, key }) => [id, key]));
+    const entries = catalog.articles.map((article, index) => {
+      const imageKey = imageKeys.get(article.images?.[0]?.id ?? '');
+      return {
+        caption: `${String(index + 1)}. ${formatArticleHeading(article)}`,
+        ...(imageKey ? { imageKey } : {}),
+      };
+    });
+    candidate = [header, ...entries.map(({ caption }) => caption), followUp].join('\n');
+    if (photoCatalog && numberedCatalog) {
+      metadata['catalog_photos'] = { header, entries, followUp } satisfies ConversationReply['catalogPhotos'];
+    }
     metadata['catalog_selection'] = {
       catalogDate: catalog.date,
       articleIds: catalog.articles.map(({ id }) => id),
@@ -299,17 +368,20 @@ function commercialRoutingMiddleware(
   knowledgeBase: KnowledgeBase,
   now: () => Date,
   inventoryClassifier?: InventoryIntentClassifier,
+  dailyCatalog?: DailyArticleCatalogService,
 ) {
   return createMiddleware({
     name: 'CommercialRoutingMiddleware',
     contextSchema: conversationContextSchema,
     wrapModelCall: async (originalRequest, handler) => {
       const request = { ...originalRequest, messages: conversationContext(originalRequest.messages) };
-      const { numberedCatalog, catalogDetailRequested, catalogListFollowUp, knowledgeAnswer } = request.runtime.context;
+      const { numberedCatalog, catalogDetailRequested, catalogListFollowUp, knowledgeAnswer,
+        openCatalog, catalogPageSelection, catalogFormat } = request.runtime.context;
 
       const lastHumanMessage = request.messages.at(-1);
       if (lastHumanMessage?.type !== 'human') {
-        return reviewReply(guardrail, await handler(request), request.messages, undefined, false, !!numberedCatalog, catalogListFollowUp);
+        return reviewReply(guardrail, await handler(request), request.messages, undefined, false, !!numberedCatalog,
+          catalogListFollowUp, catalogFormat === 'photo');
       }
       if (knowledgeAnswer) return directAnswerMessage(knowledgeAnswer, request.messages, now);
 
@@ -323,6 +395,16 @@ function commercialRoutingMiddleware(
         decision = await guardrail.classifyInput(text, references);
       } catch {
         return fixedGuardrailMessage('unavailable');
+      }
+      if (dailyCatalog) {
+        if ((openCatalog === 'greeting' && decision === 'greeting') ||
+          (openCatalog === 'request' && (decision === 'article' || decision === 'clarify'))) {
+          return generalCatalogReply(dailyCatalog, 1, catalogListFollowUp, catalogFormat === 'photo');
+        }
+        if (catalogPageSelection && (decision === 'article' || decision === 'clarify')) {
+          const page = nextGeneralCatalogPage(request.messages, catalogPageSelection);
+          if (page !== undefined) return generalCatalogReply(dailyCatalog, page, catalogListFollowUp, catalogFormat === 'photo');
+        }
       }
       switch (decision) {
         case 'article':
@@ -439,7 +521,7 @@ If the user asks for a photo or to see how a catalog product looks, identify the
 If an inventory search returns no articles, say there are no available articles created or updated today matching the request. If a specific article is absent, say it is not listed in today's available catalog; do not claim it does not exist. If the tool returns unavailable, say the catalog could not be consulted, without SQL details or historical data.`,
       checkpointer,
       contextSchema: conversationContextSchema,
-      middleware: [commercialRoutingMiddleware(guardrail, knowledgeBase, now, classifier), recentMessagesMiddleware],
+      middleware: [commercialRoutingMiddleware(guardrail, knowledgeBase, now, classifier, dailyCatalog), recentMessagesMiddleware],
     });
 
     return new ConversationService(agent, knowledgeBase, classifyQuestion, checkpointer);
@@ -501,7 +583,10 @@ If an inventory search returns no articles, say there are no available articles 
       if (typeof imageKey === 'string') return { text: textReply, imageKey };
       const catalogSelection = lastMessage.response_metadata['catalog_selection'] as
         WhatsAppCatalogSelection | undefined;
-      if (catalogSelection) return { text: textReply, catalogSelection };
+      if (catalogSelection) {
+        const catalogPhotos = lastMessage.response_metadata['catalog_photos'] as ConversationReply['catalogPhotos'];
+        return { text: textReply, catalogSelection, ...(catalogPhotos ? { catalogPhotos } : {}) };
+      }
       return { text: textReply };
     }
     const guardrailDecision = lastMessage.response_metadata['guardrail_fixed'] as

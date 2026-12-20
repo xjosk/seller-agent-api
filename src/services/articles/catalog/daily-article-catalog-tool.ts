@@ -32,7 +32,9 @@ const catalogResultSchema = z.discriminatedUnion('status', [
   z.object({
     status: z.literal('ok'),
     date: z.iso.date(),
-    articles: z.array(catalogHeadingArticleSchema),
+    articles: z.array(catalogHeadingArticleSchema.extend({
+      images: z.array(z.object({ id: z.string() })).optional(),
+    })),
     total: z.number(),
     page: z.number(),
     detailsOnly: z.boolean().optional(),

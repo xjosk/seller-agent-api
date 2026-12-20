@@ -50,7 +50,7 @@ describe.skipIf(!databaseUrl)('WhatsApp order close with PostgreSQL', () => {
       const appSecret = 'test-app-secret';
       const createTestApp = () => createApp({
         whatsApp: { verifyToken: 'test-verify-token', appSecret },
-        orders: new OrdersFeature(orders, articles, orderClose),
+        catalog: { orders: new OrdersFeature(orders, articles, orderClose) },
         whatsAppConversation: {
           conversation, messages, selections,
           images: { download: vi.fn().mockResolvedValue(Buffer.from('webp')) },
