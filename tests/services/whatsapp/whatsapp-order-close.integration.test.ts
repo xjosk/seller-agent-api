@@ -67,7 +67,8 @@ describe.skipIf(!databaseUrl)('WhatsApp order close with PostgreSQL', () => {
       });
       let app = createTestApp();
       const event = (body: string): WhatsAppMessage => ({
-        from_user_id: sender, id: randomUUID(), type: 'text', timestamp: '1749416383', text: { body },
+        from_user_id: sender, id: randomUUID(), type: 'text',
+        timestamp: String(Math.floor(Date.now() / 1000)), text: { body },
       });
       const post = (message: WhatsAppMessage, status = 200) => postWhatsAppMessage(app, appSecret, message).expect(status);
       const send = (body: string) => post(event(body));

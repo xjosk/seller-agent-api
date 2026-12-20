@@ -48,7 +48,7 @@ it('reads configured greetings directly from the administration service for a Wh
   });
 
   await postWhatsAppMessage(app, whatsApp.appSecret, {
-    from: '16505551234', id: 'wamid.greeting', timestamp: '1749416383',
+    from: '16505551234', id: 'wamid.greeting', timestamp: String(Math.floor(Date.now() / 1000)),
     type: 'text', text: { body: '¿Tienen iPhone 15?' },
   }).expect(200);
 
@@ -85,7 +85,8 @@ describe('WhatsApp catalog behavior', () => {
       },
     });
     await postWhatsAppMessage(app, whatsApp.appSecret, {
-      from: '16505551234', id: 'wamid.catalog', timestamp: '1749416383', type: 'text', text: { body },
+      from: '16505551234', id: 'wamid.catalog', timestamp: String(Math.floor(Date.now() / 1000)),
+      type: 'text', text: { body },
     }).expect(200);
     expect(generateFallbackReplyWithMedia).toHaveBeenCalledWith(
       'whatsapp:16505551234', body, ...(context ? [context] : []),

@@ -1,3 +1,5 @@
+export const webhookReferenceTimeMs = Date.UTC(2026, 11, 20);
+
 export const textMessageWebhook = {
   object: 'whatsapp_business_account',
   entry: [
@@ -23,7 +25,7 @@ export const textMessageWebhook = {
                 from: '16505551234',
                 from_user_id: 'US.13491208655302741918',
                 id: 'wamid.text-message',
-                timestamp: '1749416383',
+                timestamp: String(webhookReferenceTimeMs / 1000),
                 type: 'text',
                 text: { body: 'Does it come in another color?' },
               },

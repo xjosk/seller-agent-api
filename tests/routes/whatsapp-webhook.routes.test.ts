@@ -1,9 +1,13 @@
 import request from 'supertest';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Express } from 'express';
 import { createApp } from '../../src/app.js';
 import type { WhatsAppMessageHandler } from '../../src/models/whatsapp-webhook.model.js';
-import { deliveredStatusWebhook, textMessageWebhook } from '../fixtures/whatsapp-webhook.fixture.js';
+import {
+  deliveredStatusWebhook,
+  textMessageWebhook,
+  webhookReferenceTimeMs,
+} from '../fixtures/whatsapp-webhook.fixture.js';
 import { signPayload } from '../helpers/webhook-test.helper.js';
 
 const verifyToken = 'test-verify-token';
@@ -58,6 +62,14 @@ describe('GET /webhooks/whatsapp', () => {
 });
 
 describe('POST /webhooks/whatsapp', () => {
+  beforeEach(() => {
+    vi.spyOn(Date, 'now').mockReturnValue(webhookReferenceTimeMs);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
   it('receives a signed message', async () => {
     const rawBody = JSON.stringify(textMessageWebhook);
 
@@ -72,6 +84,20 @@ describe('POST /webhooks/whatsapp', () => {
       });
 
     expect(messageHandler).toHaveBeenCalledTimes(1);
+  });
+
+  it('acknowledges a signed delivery with only expired messages', async () => {
+    vi.mocked(Date.now).mockReturnValue(webhookReferenceTimeMs + 121_000);
+    const rawBody = JSON.stringify(textMessageWebhook);
+
+    await request(app)
+      .post('/webhooks/whatsapp')
+      .set('Content-Type', 'application/json')
+      .set('X-Hub-Signature-256', signPayload(rawBody, appSecret))
+      .send(rawBody)
+      .expect(200, { status: 'received', messagesProcessed: 0 });
+
+    expect(messageHandler).not.toHaveBeenCalled();
   });
 
   it('rejects a missing signature', async () => {

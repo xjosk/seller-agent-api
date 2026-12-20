@@ -26,7 +26,7 @@ const incomingMessage: WhatsAppMessage = {
   from: '16505551234',
   from_user_id: 'US.13491208655302741918',
   id: 'wamid.text-message',
-  timestamp: '1749416383',
+  timestamp: String(Math.floor(Date.now() / 1000)),
   type: 'text',
   text: { body: 'Hola' },
 };
