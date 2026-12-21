@@ -13,6 +13,11 @@ interface ReservationTurn {
   readonly deleteThread: () => Promise<void>;
 }
 
+interface ReservationReply {
+  readonly text: string;
+  readonly confirmed?: true;
+}
+
 function decisionFor(text: string): ReservationDecision {
   const answer = normalizeText(text).replace(/^[¡¿]+|[.!?]+$/g, '').trim();
   if (answer === 'si' || answer === 'confirmar') return 'confirm';
@@ -31,7 +36,7 @@ async function resolveSelection(turn: ReservationTurn, numbers: readonly number[
 export class WhatsAppReservationService {
   constructor(private readonly repository: Pick<PostgresWhatsAppReservationRepository, 'advance' | 'cleanup'>) {}
 
-  async handleTurn(turn: ReservationTurn): Promise<string | null> {
+  async handleTurn(turn: ReservationTurn): Promise<ReservationReply | null> {
     const decision = decisionFor(turn.text);
     const numbers = reservationNumbers(turn.text);
     let outcome = await this.repository.advance(
@@ -47,17 +52,20 @@ export class WhatsAppReservationService {
 
     switch (outcome.kind) {
       case 'confirmed':
-        return `Recibimos tu solicitud de reserva con folio ${outcome.order.folio} para ${outcome.order.article_names.join(', ')}. Está pendiente de confirmación por un administrador.`;
+        return {
+          confirmed: true,
+          text: `Recibimos tu solicitud de reserva con folio ${outcome.order.folio} para ${outcome.order.article_names.join(', ')}. Está pendiente de confirmación por un administrador.`,
+        };
       case 'pending':
-        return `Quieres reservar: ${outcome.names.join(', ')}.\nResponde «Sí» o «Confirmar» para solicitar la reserva, o «No» o «Cancelar» para descartarla.`;
+        return { text: `Quieres reservar: ${outcome.names.join(', ')}.\nResponde «Sí» o «Confirmar» para solicitar la reserva, o «No» o «Cancelar» para descartarla.` };
       case 'cancelled':
-        return 'Cancelé tu solicitud de reserva. Puedes volver a abrir el catálogo para iniciar otra.';
+        return { text: 'Cancelé tu solicitud de reserva. Puedes volver a abrir el catálogo para iniciar otra.' };
       case 'unavailable':
-        return 'Uno o más artículos ya no están disponibles. Vuelve a abrir el catálogo e inicia una nueva solicitud de reserva.';
+        return { text: 'Uno o más artículos ya no están disponibles. Vuelve a abrir el catálogo e inicia una nueva solicitud de reserva.' };
       case 'reopen':
-        return reopenCatalogReply;
+        return { text: reopenCatalogReply };
       case 'unassigned':
-        return 'Uno o más números no son válidos. Corrige la lista usando los números asignados en el catálogo.';
+        return { text: 'Uno o más números no son válidos. Corrige la lista usando los números asignados en el catálogo.' };
       case 'resolve_selection':
         throw new Error('Missing resolved reservation selection');
     }

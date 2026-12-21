@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
 import { createApp } from '../../../src/app.js';
 import type { WhatsAppMessage } from '../../../src/models/whatsapp-webhook.model.js';
+import { PostgresAgentMessageRepository } from '../../../src/services/agent-messages/postgres-agent-message-repository.js';
 import { createPostgresPool, migratePostgres, queryRows } from '../../../src/services/database/postgres-database.js';
 import { PostgresWhatsAppReservationRepository } from '../../../src/services/reservations/postgres-whatsapp-reservation-repository.js';
 import { WhatsAppReservationService } from '../../../src/services/reservations/whatsapp-reservation.service.js';
@@ -18,15 +19,18 @@ describe.skipIf(!databaseUrl)('WhatsApp reservations with PostgreSQL', () => {
     const otherSender = randomUUID();
     const senders = [sender, otherSender];
     const articleIds: string[] = [];
+    const messageIds: string[] = [];
     let now = new Date('2026-12-17T05:59:59Z');
     const day = '2026-12-16';
     const nextDay = '2026-12-17';
     const selections = new PostgresWhatsAppCatalogSelectionRepository(pool, () => now);
+    const agentMessages = new PostgresAgentMessageRepository(pool);
+    const listMessages = vi.spyOn(agentMessages, 'list');
     const reference = vi.fn().mockResolvedValue(true);
     const deleteThread = vi.fn().mockResolvedValue(undefined);
     const tryKnowledgeReply = vi.fn().mockResolvedValue('Respuesta FAQ');
     const hasActiveThread = vi.fn().mockResolvedValue(true);
-    const messages = { sendTextReply: vi.fn(), sendImageReply: vi.fn() };
+    const messages = { sendTextReply: vi.fn<(message: WhatsAppMessage, text: string) => Promise<void>>(), sendImageReply: vi.fn() };
     const appSecret = 'test-app-secret';
     const createTestApp = () => createApp({
       whatsApp: { verifyToken: 'test-verify-token', appSecret },
@@ -36,7 +40,7 @@ describe.skipIf(!databaseUrl)('WhatsApp reservations with PostgreSQL', () => {
           generateFallbackReplyWithMedia: vi.fn(),
           ensureThread: vi.fn(), openWelcomeCatalog: vi.fn(),
         },
-        messages, selections, images: { download: vi.fn() },
+        messages, selections, agentMessages, images: { download: vi.fn() },
         reservations: new WhatsAppReservationService(new PostgresWhatsAppReservationRepository(pool)),
       },
     });
@@ -48,7 +52,8 @@ describe.skipIf(!databaseUrl)('WhatsApp reservations with PostgreSQL', () => {
     const post = (message: WhatsAppMessage, status = 200) =>
       postWhatsAppMessage(app, appSecret, message).expect(status);
     const send = (body: string, from?: string) => post(event(body, from));
-    const lastReply = () => messages.sendTextReply.mock.lastCall?.[1] as string | undefined;
+    const lastReply = () => messages.sendTextReply.mock.lastCall?.[1];
+    const sentTexts = () => messages.sendTextReply.mock.calls.map(([, text]) => text);
     const orders = () => queryRows<{ folio: string; article_ids: string[]; status: string }>(pool, `
       SELECT folio, article_ids, status FROM whatsapp_reservation_orders
       WHERE whatsapp_sender_id = ANY($1::text[]) ORDER BY folio
@@ -56,6 +61,12 @@ describe.skipIf(!databaseUrl)('WhatsApp reservations with PostgreSQL', () => {
 
     try {
       await migratePostgres(pool);
+      const reserved = await agentMessages.createBatch([
+        { showWhen: 'reserved', position: 2, text: 'Recibirás instrucciones.' },
+        { showWhen: 'reserved', position: 1, text: 'Gracias por tu solicitud.' },
+        { showWhen: 'reserved', position: 1, text: 'La revisaremos pronto.' },
+      ]);
+      messageIds.push(...reserved.map(({ id }) => id));
       const articles = await queryRows<{ id: string }>(pool, `
         INSERT INTO cell_phone_articles (type, brand, model, price_mxn)
         VALUES ('cell_phone', 'Marca', 'Uno', 100), ('cell_phone', 'Marca', 'Dos', 100)
@@ -74,6 +85,8 @@ describe.skipIf(!databaseUrl)('WhatsApp reservations with PostgreSQL', () => {
         SELECT 1 FROM whatsapp_senders WHERE whatsapp_sender_id = ANY($1::text[])
       `, [senders])).toEqual([]);
       expect(lastReply()).toMatch(/Ver catálogo.*\n.*Reserva con ‘Quiero reservar’ o ‘Reservar’ 1,2,3,4/);
+      for (const { text } of reserved) expect(sentTexts()).not.toContain(text);
+      listMessages.mockClear();
       await send('Sí');
       expect(await orders()).toEqual([]);
       await send('Reservar 1');
@@ -111,6 +124,7 @@ describe.skipIf(!databaseUrl)('WhatsApp reservations with PostgreSQL', () => {
         expect(lastReply()).toContain('Marca Dos, Marca Uno');
       }
       expect(tryKnowledgeReply).not.toHaveBeenCalled();
+      expect(listMessages).not.toHaveBeenCalled();
 
       const confirmation = event('Sí');
       deleteThread.mockRejectedValueOnce(new Error('Interrupted cleanup'));
@@ -120,11 +134,18 @@ describe.skipIf(!databaseUrl)('WhatsApp reservations with PostgreSQL', () => {
       ]).expect(500);
       const [order] = await orders();
       expect(order).toMatchObject({ article_ids: [second, first], status: 'pending_admin_confirmation' });
+      expect(listMessages).not.toHaveBeenCalled();
       app = createTestApp();
+      messages.sendTextReply.mockClear();
+      listMessages.mockResolvedValueOnce([]);
       await post(confirmation);
-      expect(lastReply()).toBe(`Recibimos tu solicitud de reserva con folio ${order?.folio ?? ''} para Marca Dos, Marca Uno. Está pendiente de confirmación por un administrador.`);
+      const summary = `Recibimos tu solicitud de reserva con folio ${order?.folio ?? ''} para Marca Dos, Marca Uno. Está pendiente de confirmación por un administrador.`;
+      expect(sentTexts()).toEqual([summary]);
       expect(deleteThread).toHaveBeenLastCalledWith(`whatsapp:${sender}`);
+      messages.sendTextReply.mockClear();
+      listMessages.mockRejectedValueOnce(new Error('No se pudo leer la configuración'));
       await post(confirmation);
+      expect(sentTexts()).toEqual([summary]);
       expect(await orders()).toHaveLength(1);
       await postWhatsAppMessage(app, appSecret, event('¿Hacen envíos?'), [
         { user_id: sender, wa_id: '525598765432', profile: { name: 'Nombre de consulta' } },
@@ -136,8 +157,14 @@ describe.skipIf(!databaseUrl)('WhatsApp reservations with PostgreSQL', () => {
         await selections.save(from, { catalogDate: nextDay, articleIds });
         await send('Reservar 1,2', from);
       }
+      messages.sendTextReply.mockClear();
       await send('Confirmar', otherSender);
-      expect(await orders()).toHaveLength(2);
+      const confirmed = await orders();
+      expect(confirmed).toHaveLength(2);
+      expect(sentTexts()).toEqual([
+        `Recibimos tu solicitud de reserva con folio ${confirmed[1]?.folio ?? ''} para Marca Uno, Marca Dos. Está pendiente de confirmación por un administrador.`,
+        ...reserved.toSorted((a, b) => a.position - b.position || a.id.localeCompare(b.id)).map(({ text }) => text),
+      ]);
       expect(await queryRows(pool, `
         SELECT sender.display_name, sender.phone_number, sender.meta_user_id
         FROM whatsapp_reservation_orders AS reservation
@@ -152,6 +179,7 @@ describe.skipIf(!databaseUrl)('WhatsApp reservations with PostgreSQL', () => {
         .toEqual([{ status: 'available' }, { status: 'available' }]);
 
       await pool.query(`UPDATE cell_phone_articles SET status = 'unavailable' WHERE id = $1`, [second]);
+      listMessages.mockClear();
       await send('¿Hacen envíos?');
       expect(lastReply()).toContain('ya no están disponibles');
       await expect(selections.getCurrent(sender)).resolves.toBeNull();
@@ -162,8 +190,10 @@ describe.skipIf(!databaseUrl)('WhatsApp reservations with PostgreSQL', () => {
       expect(lastReply()).toContain('ya no están disponibles');
       await expect(selections.getCurrent(sender)).resolves.toBeNull();
       expect(await orders()).toHaveLength(2);
+      expect(listMessages).not.toHaveBeenCalled();
     } finally {
       try {
+        await pool.query('DELETE FROM agent_messages WHERE id = ANY($1::uuid[])', [messageIds]);
         for (const table of [
           'whatsapp_reservation_confirmations', 'whatsapp_reservation_orders', 'whatsapp_senders',
           'whatsapp_catalog_pages', 'whatsapp_catalog_numbering',

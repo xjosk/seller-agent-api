@@ -1,3 +1,4 @@
+import type { AgentMessage } from '../../models/agent-message.model.js';
 import type { WhatsAppContact, WhatsAppMessage } from '../../models/whatsapp-webhook.model.js';
 import type { Article } from '../../models/article.model.js';
 import type { AgentMessageAdministrationService } from '../agent-messages/agent-message-administration.service.js';
@@ -146,8 +147,13 @@ export class WhatsAppConversationService {
           currentCatalog: () => this.currentCatalog(senderId, threadId),
           deleteThread: () => this.conversation.deleteThread(threadId),
         });
-        if (reservationReply !== null && reservationReply !== undefined) {
-          await this.sendLongReply(message, reservationReply);
+        if (reservationReply) {
+          await this.sendLongReply(message, reservationReply.text);
+          if (reservationReply.confirmed) {
+            for (const text of await this.configuredTexts('reserved')) {
+              await this.sendLongReply(message, text);
+            }
+          }
           return;
         }
         if (text?.trim() && !await this.conversation.hasActiveThread(threadId)) {
@@ -197,12 +203,14 @@ export class WhatsAppConversationService {
     return current;
   }
 
-  private async sendGreetings(message: WhatsAppMessage): Promise<void> {
+  private async configuredTexts(showWhen: AgentMessage['showWhen']): Promise<string[]> {
     const records = await this.agentMessages?.list().catch(() => []) ?? [];
-    // WhatsApp only handles greeting records, even if the administration service gains other events.
-    // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
-    const greetings = records.filter(({ showWhen }) => showWhen === 'greeting');
-    for (const { text } of greetings.length ? greetings : [{ text: guardrailReplies.greeting }]) {
+    return records.filter((record) => record.showWhen === showWhen).map(({ text }) => text);
+  }
+
+  private async sendGreetings(message: WhatsAppMessage): Promise<void> {
+    const greetings = await this.configuredTexts('greeting');
+    for (const text of greetings.length ? greetings : [guardrailReplies.greeting]) {
       await this.sendLongReply(message, text);
     }
   }

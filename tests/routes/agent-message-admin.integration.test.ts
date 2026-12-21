@@ -57,7 +57,10 @@ describePostgres('agent message administration with PostgreSQL (requires TEST_DA
     try {
       await request(app).get(path).set('Authorization', 'Bearer admin').expect(200, {
         messages: [],
-        showWhen: [{ value: 'greeting', label: 'Saludando' }],
+        showWhen: [
+          { value: 'greeting', label: 'Saludando' },
+          { value: 'reserved', label: 'Solicitud de reserva recibida' },
+        ],
       });
     } finally {
       list.mockRestore();
@@ -78,12 +81,13 @@ describePostgres('agent message administration with PostgreSQL (requires TEST_DA
   it('creates, lists, updates and deletes messages while preserving batch and list ordering', async () => {
     const client = request(app);
     const admin = { Authorization: 'Bearer admin' };
-    const first = (await client.post(path).set(admin).send(greeting).expect(201)).body as AgentMessage;
+    const reserved = { ...greeting, showWhen: 'reserved' };
+    const first = (await client.post(path).set(admin).send(reserved).expect(201)).body as AgentMessage;
     expect(agentMessageSchema.safeParse(first).success).toBe(true);
-    expect(first).toMatchObject(greeting);
+    expect(first).toMatchObject(reserved);
     const batch = [
       { ...greeting, text: `${fixture} Bienvenido`, position: 8 },
-      { ...greeting, text: `${fixture} Buenos días` },
+      { ...reserved, text: `${fixture} Solicitud recibida` },
     ];
     const created = (await client.post(path).set(admin).send(batch).expect(201)).body as AgentMessage[];
     expect(created).toMatchObject(batch);
@@ -91,12 +95,17 @@ describePostgres('agent message administration with PostgreSQL (requires TEST_DA
     const [second, third] = createdIds;
     await client.get(`${path}/${first.id}`).set(admin).expect(200, first);
 
-    const singleUpdate = await client.patch(`${path}/${first.id}`).set(admin).send({ position: 0 }).expect(200);
+    await client.patch(`${path}/${first.id}`).set(admin).send({ showWhen: 'greeting' }).expect(200);
+    const singleUpdate = await client.patch(`${path}/${first.id}`).set(admin)
+      .send({ position: 0, showWhen: 'reserved' }).expect(200);
     const { updatedAt, ...updatedFirst } = agentMessageSchema.parse(singleUpdate.body as unknown);
     const { updatedAt: originalUpdatedAt, ...originalFirst } = first;
     expect(updatedAt >= originalUpdatedAt).toBe(true);
     expect(updatedFirst).toEqual({ ...originalFirst, position: 0 });
-    const updates = [{ id: third, position: 2 }, { id: second, position: 2 }];
+    const updates = [
+      { id: third, position: 2 },
+      { id: second, position: 2, showWhen: 'reserved' },
+    ];
     const updated = await client.patch(path).set(admin).send(updates).expect(200);
     expect(updated.body).toMatchObject(updates);
     const listed = (await client.get(path).set(admin).expect(200)).body as { messages: AgentMessage[] };
