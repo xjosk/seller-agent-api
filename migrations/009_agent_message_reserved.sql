@@ -1,1 +1,1 @@
-ALTER TYPE agent_message_show_when ADD VALUE 'reserved';
+-- Payment notices come exclusively from the reservation flow.

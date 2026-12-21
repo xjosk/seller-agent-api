@@ -7,10 +7,13 @@ import type { AdminAuthService } from '../services/auth/admin-auth.service.js';
 import type { ReservationAdministrationService } from '../services/reservations/reservation-administration.service.js';
 
 const reservationStatusLabels: Record<ReservationStatus, string> = {
-  pending_admin_confirmation: 'Pendiente de confirmación',
+  pending: 'Pendiente',
+  waitlisted: 'En lista de espera',
+  awaiting_payment: 'Pendiente de pago',
+  payment_review: 'Pago en revisión',
   confirmed: 'Confirmada',
+  expired: 'Vencida',
   cancelled: 'Cancelada',
-  unavailable: 'No disponible',
 };
 
 export function createReservationAdminRouter(

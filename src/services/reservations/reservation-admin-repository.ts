@@ -9,5 +9,5 @@ export type ReservationTransition =
 export interface ReservationAdminRepository {
   list(query: ReservationListQuery): Promise<ReservationPage>;
   findByFolio(folio: string): Promise<Reservation | undefined>;
-  changeStatus(folio: string, status: ReservationTargetStatus): Promise<ReservationTransition>;
+  changeStatus(folio: string, status: ReservationTargetStatus, actor: string): Promise<ReservationTransition>;
 }

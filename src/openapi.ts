@@ -495,14 +495,14 @@ const reservationPaths = {
   '/api/admin/reservations/{folio}/status': {
     patch: {
       ...reservationAdmin,
-      summary: 'Confirmar o cancelar una reserva pendiente',
+      summary: 'Cancelar una reserva sin pago en revisión',
       parameters: [reservationFolio],
-      requestBody: body(schema(reservationStatusPatchSchema, 'input'), 'Estado solicitado.'),
+      requestBody: body(schema(reservationStatusPatchSchema, 'input'), 'Para cancelar, usa cancelled. Registrar una venta requiere revisión de pago.'),
       responses: {
         200: response('Reserva resultante, incluso al repetir una transición ya aplicada.', schema(reservationSchema)),
         400: error('Folio, JSON o estado solicitado inválido.'),
         404: missingResource,
-        409: response('Transición no viable. Una confirmación sin inventario deja la reserva como unavailable.', schema(
+        409: response('Transición no viable. La respuesta indica el estado actual.', schema(
           z.object({ error: z.string(), currentStatus: reservationStatusSchema }),
         )),
         413: payloadTooLarge,

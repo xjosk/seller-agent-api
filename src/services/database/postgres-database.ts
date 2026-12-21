@@ -37,6 +37,17 @@ export async function queryRows<T extends QueryResultRow>(
   return result.rows;
 }
 
+export async function retryTransaction<T>(pool: PostgresPool, operation: (client: PoolClient) => Promise<T>): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await withTransaction(pool, operation);
+    } catch (error) {
+      const code = error instanceof Error && 'code' in error ? error.code : undefined;
+      if (attempt === 3 || (code !== '40001' && code !== '40P01')) throw error;
+    }
+  }
+}
+
 export async function migratePostgres(
   pool: PostgresPool,
   migrationsDirectory = join(process.cwd(), 'migrations'),

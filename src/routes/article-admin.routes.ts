@@ -27,6 +27,7 @@ import { articleImageUpload } from './article-image-upload.js';
 import { InvalidArticleImageError } from '../services/articles/images/article-image-processor.js';
 import { ArticleImageStorageUnavailableError } from '../services/articles/images/article-image-storage.js';
 import { ArticleInferenceError, type ArticleInferenceService } from '../services/articles/article-inference.service.js';
+import { ArticleReservationConflictError } from '../services/articles/postgres-article-repository.js';
 
 const articleStatusLabels: Record<ArticleStatus, string> = {
   available: 'Disponible',
@@ -280,6 +281,10 @@ export function createArticleAdminRouter(
     }
     if (error instanceof ArticleIdConflictError) {
       response.status(409).json({ error: 'Article ID conflict' });
+      return;
+    }
+    if (error instanceof ArticleReservationConflictError) {
+      response.status(409).json({ error: error.message });
       return;
     }
     response.status(500).json({ error: 'Internal server error' });

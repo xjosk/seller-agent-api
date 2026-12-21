@@ -1,4 +1,3 @@
-import type { AgentMessage } from '../../models/agent-message.model.js';
 import type { WhatsAppContact, WhatsAppMessage } from '../../models/whatsapp-webhook.model.js';
 import type { Article } from '../../models/article.model.js';
 import type { AgentMessageAdministrationService } from '../agent-messages/agent-message-administration.service.js';
@@ -32,7 +31,7 @@ export interface WhatsAppConversationDependencies {
   readonly conversation: Pick<ConversationService,
     'tryKnowledgeReply' | 'generateFallbackReplyWithMedia' | 'openWelcomeCatalog' |
     'deleteThread' | 'hasActiveThread' | 'ensureThread'> &
-    Partial<Pick<ConversationService, 'hasCatalogReference'>>;
+    Partial<Pick<ConversationService, 'hasCatalogReference' | 'allowsManagedText'>>;
   readonly messages: Pick<WhatsAppMessageService, 'sendTextReply' | 'sendImageReply'>;
   readonly images: Pick<S3ArticleImageStorage, 'download'>;
   readonly selections?: SelectionRepository;
@@ -148,12 +147,8 @@ export class WhatsAppConversationService {
           deleteThread: () => this.conversation.deleteThread(threadId),
         });
         if (reservationReply) {
-          await this.sendLongReply(message, reservationReply.text);
-          if (reservationReply.confirmed) {
-            for (const text of await this.configuredTexts('reserved')) {
-              await this.sendLongReply(message, text);
-            }
-          }
+          const sent = await reservationReply.deliverPayment?.((text) => this.messages.sendTextReply(message, text));
+          if (!sent) await this.sendLongReply(message, reservationReply.text);
           return;
         }
         if (text?.trim() && !await this.conversation.hasActiveThread(threadId)) {
@@ -203,13 +198,12 @@ export class WhatsAppConversationService {
     return current;
   }
 
-  private async configuredTexts(showWhen: AgentMessage['showWhen']): Promise<string[]> {
-    const records = await this.agentMessages?.list().catch(() => []) ?? [];
-    return records.filter((record) => record.showWhen === showWhen).map(({ text }) => text);
-  }
-
   private async sendGreetings(message: WhatsAppMessage): Promise<void> {
-    const greetings = await this.configuredTexts('greeting');
+    const records = await this.agentMessages?.list().catch(() => []) ?? [];
+    const greetings: string[] = [];
+    for (const { text } of records) {
+      if (await this.conversation.allowsManagedText?.(text) !== false) greetings.push(text);
+    }
     for (const text of greetings.length ? greetings : [guardrailReplies.greeting]) {
       await this.sendLongReply(message, text);
     }

@@ -1,8 +1,10 @@
 import type {
   Reservation, ReservationListQuery, ReservationPage, ReservationStatus, ReservationTargetStatus,
 } from '../../models/reservation-admin.model.js';
-import { queryRows, withTransaction, type PostgresPool } from '../database/postgres-database.js';
+import { randomUUID } from 'node:crypto';
+import { queryRows, type PostgresPool } from '../database/postgres-database.js';
 import type { ReservationAdminRepository, ReservationTransition } from './reservation-admin-repository.js';
+import { PostgresWhatsAppReservationRepository } from './postgres-whatsapp-reservation-repository.js';
 
 interface ReservationRow {
   folio: string;
@@ -34,7 +36,11 @@ function toReservation(row: ReservationRow): Reservation {
 }
 
 export class PostgresReservationAdminRepository implements ReservationAdminRepository {
-  constructor(private readonly pool: PostgresPool) {}
+  private readonly reservations: PostgresWhatsAppReservationRepository;
+
+  constructor(private readonly pool: PostgresPool) {
+    this.reservations = new PostgresWhatsAppReservationRepository(pool);
+  }
 
   async list({ page, pageSize, status }: ReservationListQuery): Promise<ReservationPage> {
     const offset = (BigInt(page) - 1n) * BigInt(pageSize);
@@ -67,54 +73,16 @@ export class PostgresReservationAdminRepository implements ReservationAdminRepos
     return row && toReservation(row);
   }
 
-  changeStatus(folio: string, status: ReservationTargetStatus): Promise<ReservationTransition> {
-    return withTransaction(this.pool, async (client) => {
-      if (status === 'confirmed') {
-        // Serialize confirmations before taking order locks: each successful one can update any pending order.
-        await client.query("SELECT pg_advisory_xact_lock(hashtext('whatsapp_reservation_admin_confirmation'))");
-      }
-      const [row] = await queryRows<ReservationRow>(client, `
-        ${ordersWithContact} WHERE orders.folio = $1 FOR UPDATE OF orders
-      `, [folio]);
-      if (!row) return { kind: 'not_found' };
-
-      const reservation = toReservation(row);
-      if (reservation.status === status) return { kind: 'unchanged', reservation };
-      if (reservation.status !== 'pending_admin_confirmation') return { kind: 'conflict', reservation };
-
-      let nextStatus: ReservationStatus = status;
-      if (status === 'confirmed') {
-        const articles = await queryRows<{ id: string; status: string }>(client, `
-          SELECT id::text, status FROM articles
-          WHERE id::text = ANY($1::text[])
-          ORDER BY articles.id FOR UPDATE
-        `, [reservation.articleIds]);
-        const available = new Set(articles.filter((article) => article.status === 'available').map(({ id }) => id));
-        if (!reservation.articleIds.every((id) => available.has(id))) {
-          nextStatus = 'unavailable';
-        } else {
-          await client.query("UPDATE articles SET status = 'reserved' WHERE id::text = ANY($1::text[])", [
-            reservation.articleIds,
-          ]);
-        }
-      }
-
-      await client.query('UPDATE whatsapp_reservation_orders SET status = $2 WHERE folio = $1', [folio, nextStatus]);
-      if (nextStatus === 'confirmed') {
-        await client.query(`
-          UPDATE whatsapp_reservation_orders AS orders SET status = 'unavailable'
-          WHERE orders.status = 'pending_admin_confirmation' AND EXISTS (
-            SELECT 1 FROM unnest(orders.article_ids) AS selected(article_id)
-            WHERE NOT EXISTS (
-              SELECT 1 FROM articles WHERE id::text = selected.article_id AND status = 'available'
-            )
-          )
-        `);
-      }
-      return {
-        kind: nextStatus === 'unavailable' ? 'conflict' : 'changed',
-        reservation: { ...reservation, status: nextStatus },
-      };
-    });
+  async changeStatus(folio: string, status: ReservationTargetStatus, actor: string): Promise<ReservationTransition> {
+    // Recording a sale requires the payment review flow.
+    const reservation = await this.findByFolio(folio);
+    if (!reservation) return { kind: 'not_found' };
+    if (status === 'confirmed') {
+      return { kind: reservation.status === status ? 'unchanged' : 'conflict', reservation };
+    }
+    const kind = await this.reservations.resolve(folio, status, actor, randomUUID());
+    if (kind === 'not_found') return { kind };
+    const current = await this.findByFolio(folio);
+    return current ? { kind, reservation: current } : { kind: 'not_found' };
   }
 }

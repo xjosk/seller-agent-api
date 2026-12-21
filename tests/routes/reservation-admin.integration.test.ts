@@ -13,7 +13,7 @@ import {
 
 const databaseUrl = process.env['TEST_DATABASE_URL'];
 const endpoint = '/api/admin/reservations';
-const pending = 'pending_admin_confirmation';
+const pending = 'pending';
 const actor = 'integration-admin@example.com';
 const timestamp = '2026-12-20T12:00:00.000Z';
 
@@ -84,12 +84,12 @@ describe.skipIf(!databaseUrl)('reservation administration with PostgreSQL', () =
     await migrate('003_article_inheritance.sql');
     await migrate('006_whatsapp_reservations.sql');
     await migrate('007_whatsapp_sender_profiles.sql');
+    await migrate('008_whatsapp_reservation_admin_statuses.sql');
     await pool.query(`
       INSERT INTO whatsapp_senders (whatsapp_sender_id, display_name, phone_number, meta_user_id)
       VALUES ('without-contact', NULL, NULL, NULL), ('with-contact', 'Cliente', '525598765432', 'internal')
     `);
     legacyFolio = await order([await article()], undefined, 'with-contact');
-    await migrate('008_whatsapp_reservation_admin_statuses.sql');
     const authentication = { authenticate: () => Promise.resolve(auth) } as unknown as AdminAuthService;
     app = createApp({
       whatsApp: { verifyToken: 'test', appSecret: 'test' },
@@ -143,10 +143,13 @@ describe.skipIf(!databaseUrl)('reservation administration with PostgreSQL', () =
     auth = { status: 'authenticated', actor };
     const catalog = await request(app).get(`${endpoint}/statuses`).expect(200);
     expect(catalog.body).toEqual({ statuses: [
-      { value: pending, label: 'Pendiente de confirmación' },
+      { value: pending, label: 'Pendiente' },
+      { value: 'waitlisted', label: 'En lista de espera' },
+      { value: 'awaiting_payment', label: 'Pendiente de pago' },
+      { value: 'payment_review', label: 'Pago en revisión' },
       { value: 'confirmed', label: 'Confirmada' },
+      { value: 'expired', label: 'Vencida' },
       { value: 'cancelled', label: 'Cancelada' },
-      { value: 'unavailable', label: 'No disponible' },
     ] });
     await request(app).get(endpoint).query({ pageSize: 101 }).expect(400);
     await request(app).get(`${endpoint}/9223372036854775808`).expect(400);
@@ -159,46 +162,15 @@ describe.skipIf(!databaseUrl)('reservation administration with PostgreSQL', () =
     await request(app).delete(`${endpoint}/${legacyFolio}`).expect(404);
   });
 
-  it('reserves articles and invalidates all affected pending orders only on a successful confirmation', async () => {
+  it('rejects sale confirmation without payment review and does not modify inventory or other orders', async () => {
     const selected = await article();
-    const free = await article();
-    const sold = await article('sold');
     const target = await order([selected]);
-    const overlapping = await order([selected, free]);
-    const previouslySold = await order([sold]);
-    const unaffected = await order([free]);
-    const resolved = await order([selected], 'cancelled');
-    await patch(target, 'confirmed').expect(200);
-    expect(await inventory([selected, free, sold])).toEqual(['reserved', 'available', 'sold']);
-    expect((await detail(target)).status).toBe('confirmed');
-    expect((await detail(overlapping)).status).toBe('unavailable');
-    expect((await detail(previouslySold)).status).toBe('unavailable');
-    expect((await detail(unaffected)).status).toBe(pending);
-    expect((await detail(resolved)).status).toBe('cancelled');
-
-    const later = await order([sold]);
-    await patch(target, 'confirmed').expect(200);
-    expect((await detail(later)).status).toBe(pending);
-    expect(audit.mock.calls.map(([event]) => event)).toEqual([
-      { actor, folio: target, action: 'change_status', timestamp, requestedStatus: 'confirmed',
-        currentStatus: 'confirmed', result: 'changed' },
-      { actor, folio: target, action: 'change_status', timestamp, requestedStatus: 'confirmed',
-        currentStatus: 'confirmed', result: 'unchanged' },
-    ]);
-  });
-
-  it.each(['deleted', 'sold'])('persists only the requested order when an article is %s', async (state) => {
-    const available = await article();
-    const missing = await article(state === 'sold' ? 'sold' : 'available');
-    const target = await order([available, missing]);
-    const other = await order([missing]);
-    if (state === 'deleted') await pool.query('DELETE FROM articles WHERE id = $1', [missing]);
-    const conflict = await patch(target, 'confirmed').expect(409);
-    expect(conflict.body).toMatchObject({ currentStatus: 'unavailable' });
-    expect((await detail(target)).status).toBe('unavailable');
-    expect((await detail(other)).status).toBe(pending);
-    expect(await inventory([available])).toEqual(['available']);
-    expect(audit).toHaveBeenCalledWith(expect.objectContaining({ result: 'conflict', currentStatus: 'unavailable' }));
+    const overlapping = await order([selected]);
+    await patch(target, 'confirmed').expect(409);
+    expect(await inventory([selected])).toEqual(['available']);
+    expect((await detail(target)).status).toBe(pending);
+    expect((await detail(overlapping)).status).toBe(pending);
+    expect(audit).toHaveBeenCalledWith(expect.objectContaining({ result: 'conflict', currentStatus: pending }));
   });
 
   it('cancels without inventory changes and rejects transitions between final states', async () => {
@@ -213,32 +185,22 @@ describe.skipIf(!databaseUrl)('reservation administration with PostgreSQL', () =
     expect(await inventory([id])).toEqual(['available']);
   });
 
-  it('confirms only one of two concurrent orders with a shared article', async () => {
-    const id = await article();
-    const first = await order([id]);
-    const second = await order([id]);
-    const responses = await Promise.all([patch(first, 'confirmed'), patch(second, 'confirmed')]);
-    expect(responses.map(({ status }) => status).sort()).toEqual([200, 409]);
-    expect([(await detail(first)).status, (await detail(second)).status].sort()).toEqual(['confirmed', 'unavailable']);
-    expect(await inventory([id])).toEqual(['reserved']);
-  });
-
-  it('rolls back inventory and order changes when the global review fails', async () => {
+  it('rolls back cancellation if its audit transition fails', async () => {
     const id = await article();
     const target = await order([id]);
     const other = await order([id]);
     await pool.query(`
-      ALTER TABLE whatsapp_reservation_orders ADD CONSTRAINT force_review_failure
-      CHECK (status <> 'unavailable') NOT VALID
+      ALTER TABLE whatsapp_reservation_transitions ADD CONSTRAINT force_review_failure
+      CHECK (to_status <> 'cancelled') NOT VALID
     `);
     try {
-      await patch(target, 'confirmed').expect(500);
+      await patch(target, 'cancelled').expect(500);
       expect(await inventory([id])).toEqual(['available']);
       expect((await detail(target)).status).toBe(pending);
       expect((await detail(other)).status).toBe(pending);
       expect(audit).toHaveBeenCalledWith(expect.objectContaining({ result: 'failed' }));
     } finally {
-      await pool.query('ALTER TABLE whatsapp_reservation_orders DROP CONSTRAINT force_review_failure');
+      await pool.query('ALTER TABLE whatsapp_reservation_transitions DROP CONSTRAINT force_review_failure');
     }
   });
 });

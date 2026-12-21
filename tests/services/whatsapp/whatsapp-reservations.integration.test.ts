@@ -19,7 +19,6 @@ describe.skipIf(!databaseUrl)('WhatsApp reservations with PostgreSQL', () => {
     const otherSender = randomUUID();
     const senders = [sender, otherSender];
     const articleIds: string[] = [];
-    const messageIds: string[] = [];
     let now = new Date('2026-12-17T05:59:59Z');
     const day = '2026-12-16';
     const nextDay = '2026-12-17';
@@ -41,7 +40,7 @@ describe.skipIf(!databaseUrl)('WhatsApp reservations with PostgreSQL', () => {
           ensureThread: vi.fn(), openWelcomeCatalog: vi.fn(),
         },
         messages, selections, agentMessages, images: { download: vi.fn() },
-        reservations: new WhatsAppReservationService(new PostgresWhatsAppReservationRepository(pool)),
+        reservations: new WhatsAppReservationService(new PostgresWhatsAppReservationRepository(pool), 'Datos bancarios de prueba.'),
       },
     });
     let app = createTestApp();
@@ -61,12 +60,6 @@ describe.skipIf(!databaseUrl)('WhatsApp reservations with PostgreSQL', () => {
 
     try {
       await migratePostgres(pool);
-      const reserved = await agentMessages.createBatch([
-        { showWhen: 'reserved', position: 2, text: 'Recibirás instrucciones.' },
-        { showWhen: 'reserved', position: 1, text: 'Gracias por tu solicitud.' },
-        { showWhen: 'reserved', position: 1, text: 'La revisaremos pronto.' },
-      ]);
-      messageIds.push(...reserved.map(({ id }) => id));
       const articles = await queryRows<{ id: string }>(pool, `
         INSERT INTO cell_phone_articles (type, brand, model, price_mxn)
         VALUES ('cell_phone', 'Marca', 'Uno', 100), ('cell_phone', 'Marca', 'Dos', 100)
@@ -85,7 +78,6 @@ describe.skipIf(!databaseUrl)('WhatsApp reservations with PostgreSQL', () => {
         SELECT 1 FROM whatsapp_senders WHERE whatsapp_sender_id = ANY($1::text[])
       `, [senders])).toEqual([]);
       expect(lastReply()).toMatch(/Ver catálogo.*\n.*Reserva con ‘Quiero reservar’ o ‘Reservar’ 1,2,3,4/);
-      for (const { text } of reserved) expect(sentTexts()).not.toContain(text);
       listMessages.mockClear();
       await send('Sí');
       expect(await orders()).toEqual([]);
@@ -103,7 +95,7 @@ describe.skipIf(!databaseUrl)('WhatsApp reservations with PostgreSQL', () => {
 
       for (const request of ['Reservar 1', 'Reservar uno', 'Reservar el primero']) {
         await send(request);
-        expect(lastReply()).toContain('Quieres reservar: Marca Uno.');
+        expect(lastReply()).toContain('Dispositivos seleccionados: Marca Uno.');
         await send('No');
         expect(lastReply()).toContain('Cancelé');
         await expect(selections.getCurrent(sender)).resolves.toBeNull();
@@ -133,19 +125,20 @@ describe.skipIf(!databaseUrl)('WhatsApp reservations with PostgreSQL', () => {
         { user_id: sender, wa_id: '525512345678', profile: { name: 'Cliente de WhatsApp' } },
       ]).expect(500);
       const [order] = await orders();
-      expect(order).toMatchObject({ article_ids: [second, first], status: 'pending_admin_confirmation' });
+      expect(order).toMatchObject({ article_ids: [second, first], status: 'awaiting_payment' });
       expect(listMessages).not.toHaveBeenCalled();
       app = createTestApp();
       messages.sendTextReply.mockClear();
       listMessages.mockResolvedValueOnce([]);
       await post(confirmation);
-      const summary = `Recibimos tu solicitud de reserva con folio ${order?.folio ?? ''} para Marca Dos, Marca Uno. Está pendiente de confirmación por un administrador.`;
-      expect(sentTexts()).toEqual([summary]);
+      expect(sentTexts()).toEqual([expect.stringContaining(`Apartado ${order?.folio ?? ''}: Marca Dos, Marca Uno.`)]);
+      expect(lastReply()).toContain('Total: $200.00 MXN.');
+      expect(lastReply()).toContain('Datos bancarios de prueba.');
       expect(deleteThread).toHaveBeenLastCalledWith(`whatsapp:${sender}`);
       messages.sendTextReply.mockClear();
       listMessages.mockRejectedValueOnce(new Error('No se pudo leer la configuración'));
       await post(confirmation);
-      expect(sentTexts()).toEqual([summary]);
+      expect(sentTexts()).toEqual([expect.stringContaining('Si no recibiste una autorización vigente, no transfieras dinero.')]);
       expect(await orders()).toHaveLength(1);
       await postWhatsAppMessage(app, appSecret, event('¿Hacen envíos?'), [
         { user_id: sender, wa_id: '525598765432', profile: { name: 'Nombre de consulta' } },
@@ -161,10 +154,8 @@ describe.skipIf(!databaseUrl)('WhatsApp reservations with PostgreSQL', () => {
       await send('Confirmar', otherSender);
       const confirmed = await orders();
       expect(confirmed).toHaveLength(2);
-      expect(sentTexts()).toEqual([
-        `Recibimos tu solicitud de reserva con folio ${confirmed[1]?.folio ?? ''} para Marca Uno, Marca Dos. Está pendiente de confirmación por un administrador.`,
-        ...reserved.toSorted((a, b) => a.position - b.position || a.id.localeCompare(b.id)).map(({ text }) => text),
-      ]);
+      expect(confirmed[1]?.status).toBe('waitlisted');
+      expect(sentTexts()).toEqual([expect.stringContaining(`Tu solicitud ${confirmed[1]?.folio ?? ''} está en lista de espera. No transfieras dinero.`)]);
       expect(await queryRows(pool, `
         SELECT sender.display_name, sender.phone_number, sender.meta_user_id
         FROM whatsapp_reservation_orders AS reservation
@@ -178,13 +169,13 @@ describe.skipIf(!databaseUrl)('WhatsApp reservations with PostgreSQL', () => {
       expect(await queryRows(pool, 'SELECT status FROM articles WHERE id = ANY($1::bigint[])', [articleIds]))
         .toEqual([{ status: 'available' }, { status: 'available' }]);
 
-      await pool.query(`UPDATE cell_phone_articles SET status = 'unavailable' WHERE id = $1`, [second]);
       listMessages.mockClear();
-      await send('¿Hacen envíos?');
-      expect(lastReply()).toContain('ya no están disponibles');
+      await send('No');
+      expect(lastReply()).toContain('Cancelé');
       await expect(selections.getCurrent(sender)).resolves.toBeNull();
       expect(await orders()).toHaveLength(2);
 
+      await pool.query(`DELETE FROM cell_phone_articles WHERE id = $1`, [second]);
       await selections.save(sender, { catalogDate: nextDay, articleIds: [first] });
       await send('Reservar 1,2');
       expect(lastReply()).toContain('ya no están disponibles');
@@ -193,7 +184,14 @@ describe.skipIf(!databaseUrl)('WhatsApp reservations with PostgreSQL', () => {
       expect(listMessages).not.toHaveBeenCalled();
     } finally {
       try {
-        await pool.query('DELETE FROM agent_messages WHERE id = ANY($1::uuid[])', [messageIds]);
+        for (const table of [
+          'whatsapp_reservation_outbox', 'whatsapp_reservation_transitions',
+          'whatsapp_reservation_promotion_turns', 'whatsapp_reservation_items',
+        ]) {
+          await pool.query(`DELETE FROM ${table} WHERE folio IN (
+            SELECT folio FROM whatsapp_reservation_orders WHERE whatsapp_sender_id = ANY($1::text[])
+          )`, [senders]);
+        }
         for (const table of [
           'whatsapp_reservation_confirmations', 'whatsapp_reservation_orders', 'whatsapp_senders',
           'whatsapp_catalog_pages', 'whatsapp_catalog_numbering',

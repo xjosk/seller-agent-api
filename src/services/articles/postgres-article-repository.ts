@@ -16,6 +16,21 @@ import {
   type ArticleRepository,
 } from './article-repository.js';
 import { queryRows, withTransaction, type PostgresPool } from '../database/postgres-database.js';
+import { retryTransaction } from '../database/postgres-database.js';
+import { effectiveCommitment } from '../reservations/postgres-whatsapp-reservation-repository.js';
+
+export class ArticleReservationConflictError extends Error {}
+
+async function checkReservationCommitment(client: PoolClient, id: string): Promise<void> {
+  const [commitment] = await queryRows(client, `
+    SELECT 1 FROM whatsapp_reservation_items AS items
+    JOIN whatsapp_reservation_orders AS orders USING (folio)
+    WHERE items.article_id = $1
+      AND (orders.status = 'confirmed' OR ${effectiveCommitment('statement_timestamp()')})
+    LIMIT 1
+  `, [id]);
+  if (commitment) throw new ArticleReservationConflictError('El artículo está apartado o vendido por una reserva');
+}
 import type { PoolClient } from 'pg';
 
 interface BaseArticleRow {
@@ -134,7 +149,13 @@ export function mapArticleRow(row: ArticleRow): Article {
   }
 }
 
-const filteredArticlesCte = `
+const uncommitted = (id: string) => `NOT EXISTS (
+  SELECT 1 FROM whatsapp_reservation_items AS items
+  JOIN whatsapp_reservation_orders AS orders USING (folio)
+  WHERE items.article_id = ${id} AND ${effectiveCommitment('statement_timestamp()')}
+)`;
+
+const filteredArticlesCte = (catalogOnly: boolean) => `
   WITH all_articles AS (
     SELECT id, type, brand, product_line, generation, model, variant, description,
       price_mxn, status, images, created_at, updated_at,
@@ -171,6 +192,7 @@ const filteredArticlesCte = `
       AND ($2::article_status IS NULL OR status = $2)
       AND ($3::TEXT IS NULL OR brand ILIKE '%' || $3 || '%')
       AND ($4::TEXT IS NULL OR model ILIKE '%' || $4 || '%')
+      ${catalogOnly ? `AND status = 'available' AND ${uncommitted('all_articles.id')}` : ''}
   )
 `;
 
@@ -280,11 +302,12 @@ export class PostgresArticleRepository implements ArticleRepository {
     }
   }
 
-  async findById(id: string): Promise<Article | null> {
+  async findById(id: string, catalogOnly = false): Promise<Article | null> {
+    const filter = (table: string) => catalogOnly ? `AND status = 'available' AND ${uncommitted(`${table}.id`)}` : '';
     const [cellPhones, computers, smartGlasses] = await Promise.all([
-      queryRows<CellPhoneArticleRow>(this.pool, 'SELECT * FROM cell_phone_articles WHERE id = $1', [id]),
-      queryRows<ComputerArticleRow>(this.pool, 'SELECT * FROM computer_articles WHERE id = $1', [id]),
-      queryRows<SmartGlassesArticleRow>(this.pool, 'SELECT * FROM smart_glasses_articles WHERE id = $1', [id]),
+      queryRows<CellPhoneArticleRow>(this.pool, `SELECT * FROM cell_phone_articles WHERE id = $1 ${filter('cell_phone_articles')}`, [id]),
+      queryRows<ComputerArticleRow>(this.pool, `SELECT * FROM computer_articles WHERE id = $1 ${filter('computer_articles')}`, [id]),
+      queryRows<SmartGlassesArticleRow>(this.pool, `SELECT * FROM smart_glasses_articles WHERE id = $1 ${filter('smart_glasses_articles')}`, [id]),
     ]);
     const rows: ArticleRow[] = [...cellPhones, ...computers, ...smartGlasses];
     if (rows.length > 1) throw new ArticleIdConflictError(id);
@@ -292,7 +315,7 @@ export class PostgresArticleRepository implements ArticleRepository {
     return row ? mapArticleRow(row) : null;
   }
 
-  async list(query: ArticleListQuery): Promise<ArticlePage> {
+  async list(query: ArticleListQuery, catalogOnly = false): Promise<ArticlePage> {
     const page = Math.max(1, Math.trunc(query.page));
     const pageSize = Number.isFinite(query.pageSize)
       ? Math.min(100, Math.max(1, Math.trunc(query.pageSize)))
@@ -305,9 +328,9 @@ export class PostgresArticleRepository implements ArticleRepository {
     ];
     const [countRows, rows] = await Promise.all([
       queryRows<{ total: number }>(this.pool,
-        `${filteredArticlesCte} SELECT COUNT(*)::INT AS total FROM filtered_articles`, filterValues),
+        `${filteredArticlesCte(catalogOnly)} SELECT COUNT(*)::INT AS total FROM filtered_articles`, filterValues),
       queryRows<ArticleRow>(this.pool, `
-        ${filteredArticlesCte}
+        ${filteredArticlesCte(catalogOnly)}
         SELECT * FROM filtered_articles
         ORDER BY created_at DESC, id DESC
         LIMIT $5 OFFSET $6
@@ -322,13 +345,19 @@ export class PostgresArticleRepository implements ArticleRepository {
     };
   }
 
-  async update(article: Article): Promise<Article | null> {
-    const current = await this.findById(article.id);
-    if (!current || current.type !== article.type) return null;
+  update(article: Article): Promise<Article | null> {
+    return retryTransaction(this.pool, async (client) => {
+      const current = await findLockedArticle(client, article.id, 'UPDATE');
+      if (!current || current.type !== article.type) return null;
+      if (current.status !== article.status) await checkReservationCommitment(client, article.id);
+      return this.updateLocked(client, article);
+    });
+  }
 
+  private async updateLocked(client: PoolClient, article: Article): Promise<Article | null> {
     switch (article.type) {
       case 'cell_phone': {
-        const rows = await queryRows<CellPhoneArticleRow>(this.pool, `
+        const rows = await queryRows<CellPhoneArticleRow>(client, `
           UPDATE cell_phone_articles SET
             brand = $2, product_line = $3, generation = $4, model = $5, variant = $6,
             description = $7, price_mxn = $8, status = $9, storage_gb = $10, ram_gb = $11,
@@ -344,7 +373,7 @@ export class PostgresArticleRepository implements ArticleRepository {
         return row ? mapArticleRow(row) : null;
       }
       case 'computer': {
-        const rows = await queryRows<ComputerArticleRow>(this.pool, `
+        const rows = await queryRows<ComputerArticleRow>(client, `
           UPDATE computer_articles SET
             brand = $2, product_line = $3, generation = $4, model = $5, variant = $6,
             description = $7, price_mxn = $8, status = $9, ram_gb = $10, storage_gb = $11,
@@ -361,7 +390,7 @@ export class PostgresArticleRepository implements ArticleRepository {
         return row ? mapArticleRow(row) : null;
       }
       case 'smart_glasses': {
-        const rows = await queryRows<SmartGlassesArticleRow>(this.pool, `
+        const rows = await queryRows<SmartGlassesArticleRow>(client, `
           UPDATE smart_glasses_articles SET
             brand = $2, product_line = $3, generation = $4, model = $5, variant = $6,
             description = $7, price_mxn = $8, status = $9, connectivity = $10,
@@ -385,9 +414,10 @@ export class PostgresArticleRepository implements ArticleRepository {
   }
 
   async deleteWithImages(id: string): Promise<readonly string[] | null> {
-    return withTransaction(this.pool, async (client) => {
+    return retryTransaction(this.pool, async (client) => {
       const row = await findLockedArticle(client, id, 'UPDATE');
       if (!row) return null;
+      await checkReservationCommitment(client, id);
       const article = mapArticleRow(row);
       const result = await client.query(`DELETE FROM ${articleTables[article.type]} WHERE id = $1`, [id]);
       if (result.rowCount !== 1) throw new Error('PostgreSQL did not delete the article');

@@ -31,7 +31,7 @@ export class ReservationAdministrationService {
   async changeStatus(actor: string, folio: string, requestedStatus: ReservationTargetStatus) {
     let transition: ReservationTransition | undefined;
     try {
-      transition = await this.repository.changeStatus(folio, requestedStatus);
+      transition = await this.repository.changeStatus(folio, requestedStatus, actor);
       return transition;
     } finally {
       this.audit({

@@ -25,6 +25,9 @@ WHATSAPP_APP_SECRET=el-app-secret-de-tu-aplicacion-de-meta
 WHATSAPP_ACCESS_TOKEN=el-token-de-acceso-de-la-consola-de-meta
 WHATSAPP_PHONE_NUMBER_ID=el-phone-number-id-de-tu-numero-de-pruebas
 WHATSAPP_GRAPH_API_VERSION=v25.0
+WHATSAPP_RESERVATION_TTL_MINUTES=15
+WHATSAPP_RESERVATION_TEMPLATE_NAME=
+WHATSAPP_RESERVATION_TEMPLATE_LANGUAGE=es_MX
 OPENAI_API_KEY=tu-clave-de-openai
 OPENAI_MODEL=el-modelo-de-openai
 OPENAI_EMBEDDING_MODEL=el-modelo-de-embeddings-de-openai
@@ -248,7 +251,7 @@ Un validador sin herramientas revisa el texto final, incluidas las FAQ directas 
 
 ## Catálogo de artículos disponibles de WhatsApp
 
-Las consultas de inventario incluyen exclusivamente artículos con `status = available`, sin límite de antigüedad. Los artículos reservados, vendidos o marcados como no disponibles quedan fuera.
+Las consultas de inventario incluyen exclusivamente artículos con `status = available` sin un apartado vigente ni un pago en revisión, sin límite de antigüedad.
 
 Para los turnos comerciales aprobados, un clasificador distingue preguntas directas y seguimientos de inventario. Una intención de inventario omite la FAQ y fuerza una nueva llamada a `search_available_articles`; los seguimientos vuelven a consultar PostgreSQL aunque el hilo contenga resultados anteriores. Si la intención de inventario es incierta, el asesor pide precisión sin buscar en el catálogo ni en las FAQ.
 
@@ -258,20 +261,30 @@ Sin coincidencias, el agente indica que no hay artículos disponibles que cumpla
 
 La selección numerada de WhatsApp vence al cambiar el día en `America/Mexico_City`. Al pedir el detalle o la foto por número, el agente vuelve a comprobar que el artículo sigue disponible.
 
+## Apartados de WhatsApp
+
+Para probar este flujo, apunta `DATABASE_URL` a una **base PostgreSQL nueva y vacía** con pgvector disponible y ejecuta `pnpm migrate` antes de `pnpm dev`. Las migraciones del prototipo inicializan el nuevo esquema; no actualizan bases donde ya se aplicaron las migraciones anteriores de reservas.
+
+El cliente selecciona números del catálogo y recibe un resumen de los dispositivos exactos. Solo «Sí» o «Confirmar» solicita el apartado. Si alguno de los dispositivos no puede apartarse, la solicitud entra en lista de espera sin comprometer inventario. Para volver a intentar una solicitud en espera con un turno activo, el cliente escribe `Confirmar folio <folio>`; para cancelarla, escribe `Cancelar folio <folio>`.
+
+`WHATSAPP_RESERVATION_TTL_MINUTES` define el plazo en minutos enteros (15 por defecto). Al vencer, los dispositivos vuelven al catálogo si siguen vendibles, aunque la tarea periódica todavía no haya marcado la orden como `expired`.
+
+**La autorización de transferencias y las promociones con aviso permanecen deshabilitadas hasta integrar el reporte y la conciliación de la SPEC 13.** Configurar las variables de la plantilla no activa el pago por sí solo. Cuando esté integrado el flujo, configura `WHATSAPP_RESERVATION_TEMPLATE_NAME` con el nombre exacto de una plantilla de Meta ya aprobada y `WHATSAPP_RESERVATION_TEMPLATE_LANGUAGE` con su idioma (`es_MX` por defecto). La plantilla recibe, en orden, folio, dispositivos, importe en MXN, hora límite de Ciudad de México e instrucciones bancarias. Debe indicar que el cliente reporte el comprobante y el folio en el chat antes de la hora límite. Sin un turno de confirmación ni una plantilla configurada para un destinatario válido, la lista de espera no inicia el plazo. Si no se conoce el resultado de un envío, el aviso queda en `uncertain` y no se reenvía automáticamente.
+
 ## Gestión administrativa de reservas
 
-Las reservas de WhatsApp se crean como `pending_admin_confirmation`. Las rutas administrativas requieren una sesión con rol `admin` (`401` sin sesión válida, `403` sin el rol).
+El catálogo de estados incluye `pending`, `waitlisted`, `awaiting_payment`, `payment_review`, `confirmed`, `expired` y `cancelled`. Las rutas administrativas requieren una sesión con rol `admin` (`401` sin sesión válida, `403` sin el rol).
 
 | Método | Ruta | Respuesta |
 |---|---|---|
 | `GET` | `/api/admin/reservations` | `reservations`, `total`, `page` y `pageSize`. Acepta `status` opcional, `page` (1 por defecto) y `pageSize` (20 por defecto, máximo 100). Ordena por fecha y folio descendentes. |
 | `GET` | `/api/admin/reservations/statuses` | `statuses`, con `value` y `label` de cada estado. |
 | `GET` | `/api/admin/reservations/:folio` | Reserva por folio o `404`. |
-| `PATCH` | `/api/admin/reservations/:folio/status` | Acepta solo `{"status":"confirmed"}` o `{"status":"cancelled"}`. Devuelve la reserva, `400` por entrada inválida, `404` si no existe o `409` con `currentStatus` si la transición no es viable. |
+| `PATCH` | `/api/admin/reservations/:folio/status` | Cancela con `{"status":"cancelled"}`. La acción anterior `{"status":"confirmed"}` devuelve `409` salvo si la orden ya está confirmada. Devuelve `400` por entrada inválida, `404` si no existe o `409` con `currentStatus` si la transición no es viable. |
 
 Cada reserva incluye `folio` como texto, `createdAt`, `status`, los `articleIds` y `articleNames` históricos, y `displayName` y `phoneNumber` (`null` si faltan). El listado devuelve el total del filtro aunque la página esté vacía.
 
-Confirmar aparta todos los artículos de la reserva y marca como `unavailable` las demás reservas pendientes con algún artículo ausente o no disponible. Si no se puede confirmar, solo la reserva solicitada pasa a `unavailable` y se devuelve `409`. Cancelar pasa a `cancelled` sin cambios de inventario. Repetir una confirmación o cancelación ya aplicada devuelve la reserva sin repetir sus efectos. Los intentos de cambio se auditan y no envían notificaciones.
+Cancelar una orden pendiente, en espera o con apartado vigente libera su compromiso sin cambiar el estado del dispositivo. Los cambios de estado y las bajas administrativas de inventario devuelven `409` si el dispositivo tiene un apartado vigente o una venta registrada. Los intentos de cambio de estado se auditan; registrar la venta requiere revisión de pago.
 
 ## Base de conocimiento FAQ
 
@@ -514,7 +527,7 @@ Las pruebas reales del repositorio se habilitan con `TEST_DATABASE_URL`, que deb
 
 Las pruebas de integración de imágenes requieren además un bucket MinIO desechable configurado con descarga pública y un usuario con permisos de lectura, escritura y borrado sobre ese bucket. Se configuran con `TEST_S3_ENDPOINT`, `TEST_S3_BUCKET`, `TEST_S3_ACCESS_KEY_ID`, `TEST_S3_SECRET_ACCESS_KEY`, `TEST_S3_PUBLIC_BASE_URL` y, opcionalmente, `TEST_S3_REGION` (por omisión `us-east-1`). Las pruebas verifican la metadata en PostgreSQL, el contenido físico de los objetos en MinIO, la descarga pública, el rechazo de escrituras anónimas y los reintentos de borrado.
 
-La confirmación de una reserva deduplica la orden por remitente e ID de mensaje; un webhook repetido puede volver a enviar el folio. Los demás turnos no se deduplican. Los estados `sent`, `delivered`, `read`, etc. se reconocen con HTTP 200 sin ejecutar lógica conversacional.
+La confirmación deduplica la orden por remitente e ID de mensaje. Un webhook repetido conserva el folio y el plazo, y no vuelve a enviar una autorización ya despachada. Los estados `sent`, `delivered`, `read`, etc. se reconocen con HTTP 200 sin ejecutar lógica conversacional.
 
 ## Borrar conversaciones
 

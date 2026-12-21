@@ -23,6 +23,7 @@ import { PostgresArticleRepository } from './services/articles/postgres-article-
 import { PostgresReservationAdminRepository } from './services/reservations/postgres-reservation-admin-repository.js';
 import { PostgresWhatsAppReservationRepository } from './services/reservations/postgres-whatsapp-reservation-repository.js';
 import { ReservationAdministrationService } from './services/reservations/reservation-administration.service.js';
+import { processReservationJobs, type ReservationPaymentConfiguration } from './services/reservations/whatsapp-reservation-jobs.js';
 import { WhatsAppReservationService } from './services/reservations/whatsapp-reservation.service.js';
 import { PostgresWhatsAppCatalogSelectionRepository } from './services/whatsapp/postgres-whatsapp-catalog-selection-repository.js';
 import { WhatsAppMessageService } from './services/whatsapp/whatsapp-message.service.js';
@@ -67,7 +68,10 @@ const articleImageDeletions = new ArticleImageDeletionService(
   },
 );
 articleImageDeletions.start();
-const dailyArticleCatalog = new DailyArticleCatalogService(articleRepository);
+const dailyArticleCatalog = new DailyArticleCatalogService({
+  findById: (id) => articleRepository.findById(id, true),
+  list: (query) => articleRepository.list(query, true),
+});
 const auth = createAuth(postgresPool);
 const adminAuthService = new AdminAuthService(auth);
 const knowledgeBase = await SemanticFaqKnowledgeBase.create(
@@ -114,6 +118,38 @@ const messageService = new WhatsAppMessageService({
   phoneNumberId: requiredEnvironmentVariable('WHATSAPP_PHONE_NUMBER_ID'),
   graphApiVersion: process.env['WHATSAPP_GRAPH_API_VERSION'] ?? 'v25.0',
 });
+const reservationRepository = new PostgresWhatsAppReservationRepository(
+  postgresPool, Number(process.env['WHATSAPP_RESERVATION_TTL_MINUTES'] ?? '15'),
+);
+
+function startReservationFlow(paymentReporting?: Pick<ReservationPaymentConfiguration, 'bankInstructions'>): WhatsAppReservationService {
+  const templateName = process.env['WHATSAPP_RESERVATION_TEMPLATE_NAME']?.trim();
+  const payments: ReservationPaymentConfiguration | undefined = paymentReporting && {
+    ...paymentReporting,
+    ...(templateName ? {
+      template: {
+        name: templateName,
+        language: process.env['WHATSAPP_RESERVATION_TEMPLATE_LANGUAGE']?.trim() || 'es_MX',
+      },
+    } : {}),
+  };
+  const run = async () => {
+    try {
+      await processReservationJobs(reservationRepository, messageService, (folio) => {
+        console.error(JSON.stringify({ event: 'reservation.notice.uncertain', folio }));
+      }, payments);
+    } catch (error) {
+      console.error('Reservation maintenance failed', error);
+    } finally {
+      setTimeout(() => { void run(); }, 30_000).unref();
+    }
+  };
+  void run();
+  return new WhatsAppReservationService(reservationRepository, payments?.bankInstructions);
+}
+
+// SPEC 13 supplies payment configuration when its report and reconciliation handlers are wired.
+const reservations = startReservationFlow();
 const agentMessageAdministrationService = new AgentMessageAdministrationService(
   new PostgresAgentMessageRepository(postgresPool),
 );
@@ -142,7 +178,7 @@ const app = createApp({
     catalog: dailyArticleCatalog,
     faqs: faqRepository,
     agentMessages: agentMessageAdministrationService,
-    reservations: new WhatsAppReservationService(new PostgresWhatsAppReservationRepository(postgresPool)),
+    reservations,
   },
   faqAdmin: {
     administration: faqAdministrationService,

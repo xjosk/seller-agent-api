@@ -1,7 +1,8 @@
 import { normalizeText, reopenCatalogReply, reservationNumbers } from '../articles/catalog/catalog-choice.js';
 import type { WhatsAppCatalogSelection } from '../whatsapp/postgres-whatsapp-catalog-selection-repository.js';
 import type {
-  PostgresWhatsAppReservationRepository, ReservationDecision, ReservationSelection, ReservationSenderProfile,
+  PostgresWhatsAppReservationRepository, ReservationDecision, ReservationOutcome, ReservationSelection, ReservationSenderProfile,
+  PaymentNotice,
 } from './postgres-whatsapp-reservation-repository.js';
 
 interface ReservationTurn {
@@ -15,7 +16,14 @@ interface ReservationTurn {
 
 interface ReservationReply {
   readonly text: string;
-  readonly confirmed?: true;
+  readonly deliverPayment?: (send: (text: string) => Promise<void>) => Promise<boolean>;
+}
+
+export function paymentNoticeParameters(notice: PaymentNotice): readonly [string, string, string, string] {
+  return [notice.folio, notice.article_names.join(', '), notice.amount_mxn,
+    new Intl.DateTimeFormat('es-MX', {
+      dateStyle: 'short', timeStyle: 'medium', timeZone: 'America/Mexico_City',
+    }).format(notice.expires_at)];
 }
 
 function decisionFor(text: string): ReservationDecision {
@@ -34,14 +42,32 @@ async function resolveSelection(turn: ReservationTurn, numbers: readonly number[
 }
 
 export class WhatsAppReservationService {
-  constructor(private readonly repository: Pick<PostgresWhatsAppReservationRepository, 'advance' | 'cleanup'>) {}
+  constructor(
+    private readonly repository: Pick<PostgresWhatsAppReservationRepository,
+      'advance' | 'cleanup' | 'resolve' | 'dispatchPaymentNotice' | 'checkWaitlistedOrder'>,
+    private readonly bankInstructions?: string,
+  ) {}
 
   async handleTurn(turn: ReservationTurn): Promise<ReservationReply | null> {
+    const command = normalizeText(turn.text).trim().match(/^(cancelar|confirmar) folio ([1-9]\d{0,18})$/);
+    const folio = command?.[2];
+    if (folio && BigInt(folio) <= 9223372036854775807n) {
+      const action = command[1];
+      if (action === 'cancelar') {
+        const result = await this.repository.resolve(folio, 'cancelled', turn.senderId, turn.messageId, turn.senderId);
+        return { text: result === 'changed' || result === 'unchanged'
+          ? `Cancelé la solicitud ${folio}. No transfieras dinero para ese folio.`
+          : 'No encontré una solicitud cancelable con ese folio.' };
+      }
+      const outcome = await this.repository.checkWaitlistedOrder(folio, turn, !!this.bankInstructions);
+      return outcome ? this.reply(outcome, turn) : { text: 'No encontré una solicitud con ese folio.' };
+    }
     const decision = decisionFor(turn.text);
     const numbers = reservationNumbers(turn.text);
     let outcome = await this.repository.advance(
       turn.senderId, turn.messageId, decision, numbers === null ? null : undefined,
       decision === 'confirm' ? turn.profile : undefined,
+      !!this.bankInstructions,
     );
     if (outcome?.kind === 'resolve_selection' && numbers !== null) {
       const selection = await resolveSelection(turn, numbers);
@@ -49,17 +75,45 @@ export class WhatsAppReservationService {
     }
     if (!outcome) return null;
     if ('cleanup' in outcome && outcome.cleanup) await this.repository.cleanup(turn.senderId, turn.deleteThread);
+    return this.reply(outcome, turn);
+  }
 
+  private reply(outcome: ReservationOutcome, turn: ReservationTurn): ReservationReply {
     switch (outcome.kind) {
-      case 'confirmed':
+      case 'confirmed': {
+        if (outcome.code === 'INSUFFICIENT_STOCK') {
+          const retry = this.bankInstructions
+            ? ` Para volver a solicitar un plazo para pagar, responde «Confirmar folio ${outcome.order.folio}».`
+            : '';
+          return { text: `Tu solicitud ${outcome.order.folio} está en lista de espera. No transfieras dinero.${retry}` };
+        }
+        if (outcome.order.status === 'expired') {
+          return { text: `El apartado ${outcome.order.folio} venció. Solicita un nuevo apartado antes de transferir. Si ya transferiste, contacta al vendedor.` };
+        }
+        const bankInstructions = this.bankInstructions;
+        if (outcome.order.status !== 'awaiting_payment' || !bankInstructions) {
+          return { text: `La solicitud ${outcome.order.folio} no autoriza una transferencia. No transfieras dinero.` };
+        }
         return {
-          confirmed: true,
-          text: `Recibimos tu solicitud de reserva con folio ${outcome.order.folio} para ${outcome.order.article_names.join(', ')}. Está pendiente de confirmación por un administrador.`,
+          text: `Consulta el aviso del apartado ${outcome.order.folio}. Si no recibiste una autorización vigente, no transfieras dinero.`,
+          deliverPayment: (send) => this.repository.dispatchPaymentNotice(
+            outcome.order.folio, 'turn', async (notice) => {
+              const [folio, articles, amount, deadline] = paymentNoticeParameters(notice);
+              await send(`Apartado ${folio}: ${articles}.\nTotal: $${amount} MXN.\n`
+                + `Paga antes de ${deadline} (hora de Ciudad de México).\n`
+                + `${bankInstructions}\nEnvía el comprobante en este chat junto con tu folio antes del vencimiento.`);
+            }, turn,
+          ),
         };
+      }
       case 'pending':
-        return { text: `Quieres reservar: ${outcome.names.join(', ')}.\nResponde «Sí» o «Confirmar» para solicitar la reserva, o «No» o «Cancelar» para descartarla.` };
+        return { text: `Dispositivos seleccionados: ${outcome.names.join(', ')}.\n`
+          + 'Responde «Sí» o «Confirmar» para solicitar un apartado con plazo para pagar, '
+          + 'o «No» o «Cancelar» para descartarlo. No transfieras hasta recibir una autorización con folio e importe.' };
       case 'cancelled':
         return { text: 'Cancelé tu solicitud de reserva. Puedes volver a abrir el catálogo para iniciar otra.' };
+      case 'payments_disabled':
+        return { text: 'Por ahora no podemos habilitar un plazo para pagar desde este chat. No transfieras dinero.' };
       case 'unavailable':
         return { text: 'Uno o más artículos ya no están disponibles. Vuelve a abrir el catálogo e inicia una nueva solicitud de reserva.' };
       case 'reopen':

@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { articleListQuerySchema } from './article.model.js';
 
 export const reservationStatusSchema = z.enum([
-  'pending_admin_confirmation', 'confirmed', 'cancelled', 'unavailable',
+  'pending', 'waitlisted', 'awaiting_payment', 'payment_review', 'confirmed', 'expired', 'cancelled',
 ]);
 export const reservationStatusPatchSchema = z.object({
   status: z.enum(['confirmed', 'cancelled']),
