@@ -1,6 +1,10 @@
 import type { PoolClient } from 'pg';
 import { formatArticleHeading } from '../articles/article-heading.js';
 import { queryRows, retryTransaction, withTransaction, type PostgresPool } from '../database/postgres-database.js';
+import type {
+  EvidenceMediaType, PaymentReportIdentity, ReportOutcome, WhatsAppPaymentReports,
+} from '../whatsapp/whatsapp-payment-report.service.js';
+import { isWhatsAppDestination } from '../whatsapp/whatsapp-message.service.js';
 
 type CleanupReason = 'confirmed' | 'cancelled' | 'unavailable';
 export type ReservationDecision = 'confirm' | 'cancel' | null;
@@ -10,6 +14,8 @@ export interface ReservationSenderProfile {
   readonly displayName: string | null;
   readonly phoneNumber: string | null;
   readonly metaUserId: string | null;
+  readonly deliveryDestination?: string | null;
+  readonly receivedAt?: Date | null;
 }
 
 interface ReservationOrder {
@@ -25,15 +31,15 @@ export interface PaymentNotice {
   article_names: string[];
   expires_at: Date;
   amount_mxn: string;
-  phone_number: string | null;
+  channel: 'chat' | 'template';
+  destination: string;
+  bank_instructions: string;
+  introduction: string | null;
+  template_name: string | null;
+  template_language: string | null;
+  template_destination: string | null;
+  chat_open: boolean;
 }
-
-interface NoticeTurn {
-  readonly senderId: string;
-  readonly messageId: string;
-}
-
-type NoticeChannel = { type: 'turn'; messageId: string } | { type: 'template' };
 
 interface Confirmation {
   readonly article_ids: string[];
@@ -47,11 +53,10 @@ export type ReservationOutcome =
     readonly kind: 'confirmed';
     readonly order: ReservationOrder;
     readonly cleanup: boolean;
-    readonly code?: 'INSUFFICIENT_STOCK';
   }
   | { readonly kind: 'cancelled' | 'unavailable'; readonly cleanup: true }
   | { readonly kind: 'pending'; readonly names: readonly string[] }
-  | { readonly kind: 'reopen' | 'unassigned' | 'resolve_selection' | 'payments_disabled' };
+  | { readonly kind: 'reopen' | 'unassigned' | 'resolve_selection' };
 
 interface SelectedArticle {
   id: string;
@@ -110,7 +115,7 @@ async function acquisitionAvailability(client: PoolClient, ids: readonly string[
 }
 
 async function saveItems(
-  client: PoolClient, folio: string, articles: readonly SelectedArticle[], channel?: NoticeChannel,
+  client: PoolClient, folio: string, articles: readonly SelectedArticle[],
 ) {
   await client.query(`
     INSERT INTO whatsapp_reservation_items
@@ -123,13 +128,6 @@ async function saveItems(
   `, [folio, JSON.stringify(articles.map((article) => ({
     ...article, name: formatArticleHeading({ ...article, productLine: article.product_line }),
   })))]);
-  if (channel) {
-    await client.query(`
-      INSERT INTO whatsapp_reservation_outbox (folio, event_type, amount_mxn, channel, turn_message_id)
-      SELECT $1, 'payment_authorized', sum(unit_price_mxn), $2, $3
-      FROM whatsapp_reservation_items WHERE folio = $1
-    `, [folio, channel.type, channel.type === 'turn' ? channel.messageId : null]);
-  }
 }
 
 async function findOrder(client: PoolClient, senderId: string, messageId: string | null) {
@@ -141,21 +139,305 @@ async function findOrder(client: PoolClient, senderId: string, messageId: string
 }
 
 function acquisitionOutcome(order: ReservationOrder, cleanup: boolean): ReservationOutcome {
-  return {
-    kind: 'confirmed', order, cleanup,
-    ...(order.status === 'waitlisted' ? { code: 'INSUFFICIENT_STOCK' } : {}),
-  };
+  return { kind: 'confirmed', order, cleanup };
 }
 
-export class PostgresWhatsAppReservationRepository {
-  constructor(private readonly pool: PostgresPool, private readonly ttlMinutes = 15) {
+export type PaymentDecision =
+  | { action: 'confirm'; paymentId: string; bankTransactionId: string; amount: string; currency: string }
+  | { action: 'reject' | 'reconcile'; paymentId: string; reason: string }
+  | { action: 'cancel'; reason: string };
+
+export type PaymentDecisionResult =
+  'ok' | 'not_found' | 'INVALID_TRANSITION' | 'PAYMENT_ALREADY_USED' | 'RESERVATION_EXPIRED';
+
+export interface ReservationApprovalConfiguration {
+  loadMessages(): Promise<{ bankInstructions: string; introduction?: string }>;
+  template?: { name: string; language: string };
+  issue?: 'RECEIVING_ACCOUNT_UNAVAILABLE' | 'EVIDENCE_STORAGE_UNAVAILABLE';
+}
+
+export type ReservationApprovalResult = 'ok' | 'not_found' | 'INVALID_TRANSITION'
+  | 'INSUFFICIENT_STOCK' | 'ACTIVE_LIMIT_REACHED' | 'PAYMENTS_DISABLED'
+  | 'BANK_INSTRUCTIONS_UNAVAILABLE' | 'NOTICE_UNAVAILABLE' | NonNullable<ReservationApprovalConfiguration['issue']>;
+
+async function lockOrder(client: PoolClient, folio: string, senderId?: string) {
+  const [selection] = await queryRows<{ article_ids: string[] }>(client, `
+    SELECT article_ids FROM whatsapp_reservation_orders
+    WHERE folio = $1 AND ($2::text IS NULL OR whatsapp_sender_id = $2)
+  `, [folio, senderId ?? null]);
+  if (!selection) return;
+  const articles = await selectedArticles(client, selection.article_ids, true);
+  const [order] = await queryRows<{ status: string }>(client, `
+    SELECT status FROM whatsapp_reservation_orders WHERE folio = $1 FOR UPDATE
+  `, [folio]);
+  if (!order) return;
+  const [clock] = await queryRows<{ now: string; expired: boolean }>(client, `
+    WITH time AS MATERIALIZED (SELECT clock_timestamp() AS now)
+    SELECT now::text, COALESCE(expires_at <= now, false) AS expired
+    FROM whatsapp_reservation_orders CROSS JOIN time WHERE folio = $1
+  `, [folio]);
+  if (!clock) throw new Error('Missing reservation clock');
+  return { ...order, ...clock, articles, articleIds: selection.article_ids };
+}
+
+export class PostgresWhatsAppReservationRepository implements WhatsAppPaymentReports {
+  constructor(
+    private readonly pool: PostgresPool, private readonly ttlMinutes = 15,
+    private readonly activeLimit = Number.MAX_SAFE_INTEGER,
+  ) {
     if (!Number.isSafeInteger(ttlMinutes) || ttlMinutes < 1 || ttlMinutes > 2147483647) {
       throw new Error('Reservation TTL must be a positive integer number of minutes');
     }
+    if (!Number.isSafeInteger(activeLimit) || activeLimit < 1) throw new Error('Invalid active reservation limit');
   }
 
-  async availability(ids: readonly string[]): Promise<readonly string[]> {
-    const rows = await queryRows<{ id: string }>(this.pool, `
+  private async belowActiveLimit(client: PoolClient, senderId: string, now: string): Promise<boolean> {
+    const [count] = await queryRows<{ allowed: boolean }>(client, `
+      SELECT count(*) < $3::bigint AS allowed FROM whatsapp_reservation_orders AS orders
+      WHERE whatsapp_sender_id = $1 AND ${effectiveCommitment('$2::timestamptz')}
+    `, [senderId, now, this.activeLimit]);
+    return count?.allowed === true;
+  }
+
+  async approve(
+    folio: string, actor: string, requestId: string, configuration?: ReservationApprovalConfiguration,
+  ): Promise<ReservationApprovalResult> {
+    const operationId = `admin:${requestId}`;
+    const settings = configuration?.issue ? undefined : await configuration?.loadMessages().catch(() => undefined);
+    const bankInstructions = settings?.bankInstructions.trim();
+    return retryTransaction(this.pool, async (client) => {
+      const [candidate] = await queryRows<{
+        whatsapp_sender_id: string; delivery_destination: string | null; delivery_phone_number: string | null;
+      }>(client, `
+        SELECT whatsapp_sender_id, delivery_destination, delivery_phone_number
+        FROM whatsapp_reservation_orders
+        WHERE folio = $1
+      `, [folio]);
+      if (!candidate) return 'not_found';
+      await client.query('SELECT 1 FROM whatsapp_senders WHERE whatsapp_sender_id = $1 FOR UPDATE',
+        [candidate.whatsapp_sender_id]);
+      const order = await lockOrder(client, folio);
+      if (!order) return 'not_found';
+      const [previous] = await queryRows<{ actor: string }>(client, `
+        SELECT actor FROM whatsapp_reservation_transitions
+        WHERE folio = $1 AND operation_id = $2 AND to_status = 'awaiting_payment'
+      `, [folio, operationId]);
+      if (previous) return previous.actor === actor ? 'ok' : 'INVALID_TRANSITION';
+      if (order.status !== 'pending') return 'INVALID_TRANSITION';
+      if (!configuration) return 'PAYMENTS_DISABLED';
+      if (configuration.issue) return configuration.issue;
+
+      if (!bankInstructions) return 'BANK_INSTRUCTIONS_UNAVAILABLE';
+      const { now, acquired } = await acquisitionAvailability(client, order.articleIds, order.articles);
+      const [window] = await queryRows<{ open: boolean }>(client, `
+        SELECT confirmation_received_at > $2::timestamptz - interval '24 hours' AS open
+        FROM whatsapp_reservation_orders WHERE folio = $1
+      `, [folio, now]);
+      const chatDestination = isWhatsAppDestination(candidate.delivery_destination) ? candidate.delivery_destination : null;
+      const templateDestination = isWhatsAppDestination(candidate.delivery_phone_number)
+        ? candidate.delivery_phone_number : chatDestination;
+      const template = templateDestination ? configuration.template : undefined;
+      const chat = window?.open && chatDestination;
+      const destination = chat || (template ? templateDestination : null);
+      if (!destination) return 'NOTICE_UNAVAILABLE';
+      if (!acquired) return 'INSUFFICIENT_STOCK';
+      if (!await this.belowActiveLimit(client, candidate.whatsapp_sender_id, now)) return 'ACTIVE_LIMIT_REACHED';
+
+      await client.query(`
+        UPDATE whatsapp_reservation_orders SET status = 'awaiting_payment', article_names = $2,
+          expires_at = $3::timestamptz + make_interval(mins => $4::integer) WHERE folio = $1
+      `, [folio, selectedNames(order.articles, order.articleIds), now, this.ttlMinutes]);
+      await saveItems(client, folio, order.articles);
+      await client.query(`
+        INSERT INTO whatsapp_reservation_outbox
+          (folio, event_type, amount_mxn, channel, destination, bank_instructions,
+           introduction, template_name, template_language, template_destination)
+        SELECT $1, 'payment_authorized', sum(unit_price_mxn), $2, $3, $4, $5, $6, $7, $8
+        FROM whatsapp_reservation_items WHERE folio = $1
+      `, [folio, chat ? 'chat' : 'template', destination, bankInstructions,
+        settings?.introduction?.trim() || null, template?.name ?? null, template?.language ?? null,
+        template ? templateDestination : null]);
+      await client.query(`
+        INSERT INTO whatsapp_reservation_transitions
+          (folio, operation_id, actor, occurred_at, reason, from_status, to_status)
+        VALUES ($1, $2, $3, $4, 'approved', 'pending', 'awaiting_payment')
+      `, [folio, operationId, actor, now]);
+      return 'ok';
+    });
+  }
+
+  async lookup({ senderId, folio, messageId }: PaymentReportIdentity) {
+    const [row] = await queryRows<{ outcome: ReportOutcome | null }>(this.pool, `
+      SELECT payment.report_outcome AS outcome
+      FROM whatsapp_reservation_orders AS orders
+      LEFT JOIN whatsapp_reservation_payments AS payment ON payment.folio = orders.folio AND payment.message_id = $3
+      WHERE orders.folio = $1 AND orders.whatsapp_sender_id = $2
+    `, [folio, senderId, messageId]);
+    return row ? (row.outcome ? { outcome: row.outcome } : {}) : undefined;
+  }
+
+  async referencesEvidence(key: string) {
+    return (await queryRows(this.pool, `
+      SELECT 1 FROM whatsapp_reservation_payments WHERE evidence_key = $1
+    `, [key])).length > 0;
+  }
+
+  async record(identity: PaymentReportIdentity, evidenceKey: string, mediaType: EvidenceMediaType) {
+    const { folio, senderId, messageId } = identity;
+    return retryTransaction(this.pool, async (client) => {
+      const order = await lockOrder(client, folio, senderId);
+      if (!order) return;
+      const review = order.status === 'awaiting_payment' && !order.expired;
+      const outcome: ReportOutcome = review ? 'payment_review' : 'reconciliation_required';
+      const status = review ? 'reported' : 'reconciliation_required';
+      const inserted = await client.query(`
+        INSERT INTO whatsapp_reservation_payments
+          (folio, message_id, evidence_key, evidence_media_type, reported_at, report_outcome, status)
+        VALUES ($1, $2, $3, $4, $5, $6, $7)
+        ON CONFLICT (message_id) DO NOTHING
+      `, [folio, messageId, evidenceKey, mediaType, order.now, outcome, status]);
+      if (!inserted.rowCount) {
+        const [existing] = await queryRows<{ outcome: ReportOutcome; evidenceKey: string }>(client, `
+          SELECT report_outcome AS outcome, evidence_key AS "evidenceKey"
+          FROM whatsapp_reservation_payments WHERE message_id = $1 AND folio = $2
+        `, [messageId, folio]);
+        return existing;
+      }
+      if (review) {
+        await client.query(`
+          UPDATE whatsapp_reservation_orders SET status = 'payment_review', payment_reported_at = $2 WHERE folio = $1
+        `, [folio, order.now]);
+        await client.query(`
+          INSERT INTO whatsapp_reservation_transitions
+            (folio, operation_id, actor, occurred_at, reason, from_status, to_status)
+          VALUES ($1, $2, $3, $4, 'payment_reported', 'awaiting_payment', 'payment_review')
+        `, [folio, `report:${messageId}`, senderId, order.now]);
+      }
+      await client.query(`
+        INSERT INTO whatsapp_reservation_payment_operations
+          (operation_id, folio, payment_id, actor, occurred_at, reason, action, to_status)
+        SELECT 'report:' || message_id, folio, id, $2, reported_at, report_outcome, 'report', status
+        FROM whatsapp_reservation_payments WHERE message_id = $1
+      `, [messageId, senderId]);
+      return { outcome, evidenceKey };
+    });
+  }
+
+  async decidePayment(
+    folio: string, actor: string, requestId: string, decision: PaymentDecision, receivingAccountId?: string,
+  ): Promise<PaymentDecisionResult> {
+    const operationId = `admin:${requestId}`;
+    try {
+      return await retryTransaction(this.pool, async (client) => {
+        const order = await lockOrder(client, folio);
+        if (!order) return 'not_found';
+        const [previous] = await queryRows<{ matches: boolean }>(client, `
+          SELECT operations.folio = $2 AND operations.actor = $3 AND action = $4 AND payment_id = $5
+            AND CASE WHEN $4 = 'confirm' THEN payment.amount = $6::numeric AND payment.currency = $7
+              AND payment.bank_transaction_id = $8 AND payment.receiving_account_id = $9
+              ELSE operations.reason = $10 END AS matches
+          FROM whatsapp_reservation_payment_operations AS operations
+          JOIN whatsapp_reservation_payments AS payment ON payment.id = operations.payment_id
+          WHERE operation_id = $1
+        `, [operationId, folio, actor, decision.action, 'paymentId' in decision ? decision.paymentId : null,
+          decision.action === 'confirm' ? decision.amount : null, decision.action === 'confirm' ? decision.currency : null,
+          decision.action === 'confirm' ? decision.bankTransactionId : null, receivingAccountId ?? null,
+          decision.action === 'confirm' ? null : decision.reason]);
+        if (previous) return previous.matches ? 'ok' : 'INVALID_TRANSITION';
+        let closesOrder = decision.action === 'confirm' || decision.action === 'cancel';
+        if (decision.action === 'cancel') {
+          const [cancelled] = await queryRows<{ actor: string }>(client, `
+            SELECT actor FROM whatsapp_reservation_transitions
+            WHERE folio = $1 AND operation_id = $2 AND to_status = 'cancelled'
+          `, [folio, operationId]);
+          if (cancelled) return cancelled.actor === actor ? 'ok' : 'INVALID_TRANSITION';
+          if (order.status === 'expired' || (order.status === 'awaiting_payment' && order.expired)) {
+            return 'RESERVATION_EXPIRED';
+          }
+          if (!['pending', 'awaiting_payment'].includes(order.status)) return 'INVALID_TRANSITION';
+        } else {
+          const [payment] = await queryRows<{ status: string }>(client, `
+            SELECT status FROM whatsapp_reservation_payments WHERE folio = $1 AND id = $2 FOR UPDATE
+          `, [folio, decision.paymentId]);
+          if (!payment) return 'not_found';
+          if (decision.action === 'confirm' &&
+              (order.status === 'expired' || (order.status === 'awaiting_payment' && order.expired))) {
+            return 'RESERVATION_EXPIRED';
+          }
+          const isOpen = ['reported', 'reconciliation_required'].includes(payment.status);
+          if (!isOpen || (decision.action === 'reconcile' && payment.status !== 'reconciliation_required')) {
+            return 'INVALID_TRANSITION';
+          }
+          if (decision.action === 'confirm') {
+            if (!receivingAccountId || decision.currency !== 'MXN' || order.status !== 'payment_review'
+                || payment.status !== 'reported'
+                || order.articles.length !== order.articleIds.length
+                || order.articles.some(({ status }) => status !== 'available')) return 'INVALID_TRANSITION';
+            const [matches] = await queryRows<{ valid: boolean }>(client, `
+              SELECT count(*) = cardinality($2::bigint[]) AND sum(unit_price_mxn) = $3::numeric AS valid
+              FROM whatsapp_reservation_items AS items
+              WHERE folio = $1 AND article_id = ANY($2::bigint[])
+                AND num_nonnulls(cell_phone_id, computer_id, smart_glasses_id) = 1
+                AND NOT EXISTS (
+                  SELECT 1 FROM whatsapp_reservation_items AS other
+                  JOIN whatsapp_reservation_orders AS orders USING (folio)
+                  WHERE other.folio <> items.folio AND other.article_id = items.article_id
+                    AND ${effectiveCommitment('$4::timestamptz')}
+                )
+            `, [folio, order.articleIds, decision.amount, order.now]);
+            if (!matches?.valid) return 'INVALID_TRANSITION';
+            await client.query(`
+              UPDATE whatsapp_reservation_payments SET status = 'verified', receiving_account_id = $2,
+                bank_transaction_id = $3, amount = $4, currency = $5, verified_at = $6, reviewed_at = $6,
+                resolved_at = $6, resolution_actor = $7, resolution_reason = 'bank_verified' WHERE id = $1
+            `, [decision.paymentId, receivingAccountId, decision.bankTransactionId, decision.amount,
+              decision.currency, order.now, actor]);
+            await client.query(`UPDATE articles SET status = 'sold' WHERE id = ANY($1::bigint[])`, [order.articleIds]);
+            await client.query(`
+              UPDATE whatsapp_reservation_orders SET status = 'confirmed', confirmed_at = $2 WHERE folio = $1
+            `, [folio, order.now]);
+          } else {
+            closesOrder = decision.action === 'reject' && payment.status === 'reported' && order.status === 'payment_review';
+            await client.query(`
+              UPDATE whatsapp_reservation_payments SET status = 'rejected', reviewed_at = $2,
+                resolved_at = $2, resolution_actor = $3, resolution_reason = $4 WHERE id = $1
+            `, [decision.paymentId, order.now, actor, decision.reason]);
+          }
+          await client.query(`
+            INSERT INTO whatsapp_reservation_payment_operations
+              (operation_id, folio, payment_id, actor, occurred_at, reason, action, from_status, to_status)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+          `, [operationId, folio, decision.paymentId, actor, order.now,
+            decision.action === 'confirm' ? 'bank_verified' : decision.reason, decision.action,
+            payment.status, decision.action === 'confirm' ? 'verified' : 'rejected']);
+        }
+        if (closesOrder) {
+          if (decision.action !== 'confirm') {
+            await client.query(`
+              UPDATE whatsapp_reservation_orders SET status = 'cancelled', cancelled_at = $2,
+                cancellation_reason = $3 WHERE folio = $1
+            `, [folio, order.now, decision.reason]);
+          }
+          await client.query(`
+            INSERT INTO whatsapp_reservation_transitions
+              (folio, operation_id, actor, occurred_at, reason, from_status, to_status)
+            VALUES ($1, $2, $3, $4, $5, $6, $7)
+          `, [folio, operationId, actor, order.now, decision.action === 'confirm' ? 'bank_verified' : decision.reason,
+            order.status, decision.action === 'confirm' ? 'confirmed' : 'cancelled']);
+        }
+        return 'ok';
+      });
+    } catch (error) {
+      if (error instanceof Error && 'constraint' in error &&
+          error.constraint === 'whatsapp_reservation_payments_bank_identity_key') return 'PAYMENT_ALREADY_USED';
+      if (error instanceof Error && 'constraint' in error &&
+          error.constraint === 'whatsapp_reservation_payment_operations_pkey') return 'INVALID_TRANSITION';
+      throw error;
+    }
+  }
+
+  async availability(ids: readonly string[], database: PostgresPool | PoolClient = this.pool): Promise<readonly string[]> {
+    const rows = await queryRows<{ id: string }>(database, `
       SELECT id::text FROM articles WHERE id = ANY($1::bigint[]) AND status = 'available'
         AND NOT EXISTS (
           SELECT 1 FROM whatsapp_reservation_items AS items
@@ -167,28 +449,24 @@ export class PostgresWhatsAppReservationRepository {
     return rows.map(({ id }) => id);
   }
 
-  private async acquire(
+  private async createRequest(
     client: PoolClient, senderId: string, messageId: string, ids: readonly string[], historicalNames: readonly string[],
-    notifyInTurn: boolean,
+    profile?: ReservationSenderProfile,
   ): Promise<ReservationOrder> {
-    const articles = await selectedArticles(client, ids, true);
-    const { now, acquired } = await acquisitionAvailability(client, ids, articles);
-    const status = acquired ? 'awaiting_payment' : 'waitlisted';
     const [inserted] = await queryRows<{ folio: string }>(client, `
       INSERT INTO whatsapp_reservation_orders
-        (whatsapp_sender_id, confirmation_message_id, article_ids, article_names, status, expires_at)
-      VALUES ($1, $2, $3, $4, $5, CASE WHEN $5 = 'awaiting_payment'
-        THEN $6::timestamptz + make_interval(mins => $7::integer) END)
+        (whatsapp_sender_id, confirmation_message_id, article_ids, article_names,
+         delivery_destination, delivery_phone_number, confirmation_received_at)
+      VALUES ($1, $2, $3, $4, $5, $6,
+        CASE WHEN $7::timestamptz IS NOT NULL THEN LEAST($7, clock_timestamp()) END)
       RETURNING folio::text
-    `, [senderId, messageId, ids, selectedNames(articles, ids) ?? historicalNames, status, now, this.ttlMinutes]);
+    `, [senderId, messageId, ids, historicalNames, profile?.deliveryDestination?.trim() || null,
+      profile?.phoneNumber?.trim() || null, profile?.receivedAt ?? null]);
     if (!inserted) throw new Error('PostgreSQL did not return the reservation folio');
-    if (acquired) {
-      await saveItems(client, inserted.folio, articles, notifyInTurn ? { type: 'turn', messageId } : undefined);
-    }
     await client.query(`
       INSERT INTO whatsapp_reservation_transitions (folio, operation_id, actor, occurred_at, reason, from_status, to_status)
-      VALUES ($1, $2, $3, $4, $5, 'pending', $6)
-    `, [inserted.folio, messageId, senderId, now, acquired ? 'acquired' : 'INSUFFICIENT_STOCK', status]);
+      VALUES ($1, $2, $3, clock_timestamp(), 'requested', NULL, 'pending')
+    `, [inserted.folio, messageId, senderId]);
     const order = await findOrder(client, senderId, messageId);
     if (!order) throw new Error('Missing persisted reservation result');
     return order;
@@ -200,7 +478,6 @@ export class PostgresWhatsAppReservationRepository {
     decision: ReservationDecision,
     selection: ReservationSelection | undefined,
     profile?: ReservationSenderProfile,
-    paymentAuthorization?: boolean,
   ): Promise<ReservationOutcome | null> {
     const createSender = selection != null && typeof selection !== 'string';
     const outcome = await this.withSender<ReservationOutcome | null>(senderId, createSender, async (client) => {
@@ -223,7 +500,9 @@ export class PostgresWhatsAppReservationRepository {
         if (typeof selection === 'string') return { kind: selection };
 
         const ids = [...new Set(selection)];
-        const names = selectedNames(await selectedArticles(client, ids, false), ids);
+        const available = await this.availability(ids, client);
+        const names = available.length === ids.length
+          ? selectedNames(await selectedArticles(client, ids, false), ids) : null;
         await client.query(`
           INSERT INTO whatsapp_reservation_confirmations (whatsapp_sender_id, article_ids, cleanup_reason, article_names)
           VALUES ($1, $2, $3, $4)
@@ -241,9 +520,7 @@ export class PostgresWhatsAppReservationRepository {
         return { kind, cleanup: true };
       }
       if (decision !== 'confirm') return { kind: 'pending', names };
-      if (paymentAuthorization === false) return { kind: 'payments_disabled' };
-
-      const order = await this.acquire(client, senderId, messageId, pending.article_ids, names, !!paymentAuthorization);
+      const order = await this.createRequest(client, senderId, messageId, pending.article_ids, names, profile);
       if (profile) {
         await client.query(`
           UPDATE whatsapp_senders
@@ -292,98 +569,46 @@ export class PostgresWhatsAppReservationRepository {
     return expired;
   }
 
-  async *promoteWaitlist(): AsyncGenerator<string> {
-    const rows = await queryRows<{ folio: string }>(this.pool, `
-      SELECT orders.folio::text FROM whatsapp_reservation_orders AS orders
-      JOIN whatsapp_senders AS senders USING (whatsapp_sender_id)
-      WHERE orders.status = 'waitlisted' AND NULLIF(btrim(senders.phone_number), '') IS NOT NULL
-      ORDER BY orders.created_at, orders.folio
-    `);
-    for (const { folio } of rows) {
-      if (await this.promote(folio)) yield folio;
-    }
-  }
-
-  async checkWaitlistedOrder(folio: string, turn: NoticeTurn, paymentReportingEnabled: boolean): Promise<ReservationOutcome | null> {
-    if (paymentReportingEnabled) await this.promote(folio, turn);
+  async checkOrder(folio: string, senderId: string): Promise<ReservationOutcome | null> {
     const [order] = await queryRows<ReservationOrder>(this.pool, `
       SELECT ${orderResult} FROM whatsapp_reservation_orders WHERE folio = $1 AND whatsapp_sender_id = $2
-    `, [folio, turn.senderId]);
+    `, [folio, senderId]);
     return order ? acquisitionOutcome(order, false) : null;
   }
 
-  private async promote(folio: string, turn?: NoticeTurn): Promise<boolean> {
-    return retryTransaction(this.pool, async (client) => {
-      const [candidate] = await queryRows<{ article_ids: string[] }>(client, `
-        SELECT article_ids FROM whatsapp_reservation_orders
-        WHERE folio = $1 AND ($2::text IS NULL OR whatsapp_sender_id = $2)
-      `, [folio, turn?.senderId ?? null]);
-      if (!candidate) return false;
-      const articles = await selectedArticles(client, candidate.article_ids, true);
-      const [order] = await queryRows<{ status: string; phone_number: string | null }>(client, `
-        SELECT orders.status, senders.phone_number FROM whatsapp_reservation_orders AS orders
-        JOIN whatsapp_senders AS senders USING (whatsapp_sender_id)
-        WHERE orders.folio = $1 FOR UPDATE OF orders
-      `, [folio]);
-      if (order?.status !== 'waitlisted' || (!turn && !order.phone_number?.trim())) return false;
-      const { now, acquired } = await acquisitionAvailability(client, candidate.article_ids, articles);
-      if (turn) {
-        const operation = await client.query(`
-          INSERT INTO whatsapp_reservation_promotion_turns (folio, message_id, acquired)
-          VALUES ($1, $2, $3) ON CONFLICT DO NOTHING
-        `, [folio, turn.messageId, acquired]);
-        if (!operation.rowCount) return false;
-      }
-      if (!acquired) return false;
-      await client.query(`
-        UPDATE whatsapp_reservation_orders SET status = 'awaiting_payment', article_names = $2,
-          expires_at = $3::timestamptz + make_interval(mins => $4::integer) WHERE folio = $1
-      `, [folio, selectedNames(articles, candidate.article_ids), now, this.ttlMinutes]);
-      await saveItems(client, folio, articles, turn ? { type: 'turn', messageId: turn.messageId } : { type: 'template' });
-      await client.query(`
-        INSERT INTO whatsapp_reservation_transitions
-          (folio, operation_id, actor, occurred_at, reason, from_status, to_status)
-        VALUES ($1, $2, $3, $4, 'promoted', 'waitlisted', 'awaiting_payment')
-      `, [folio, turn?.messageId ?? `promote:${folio}`, turn?.senderId ?? 'system', now]);
-      return true;
-    });
-  }
-
-  async pendingTemplateNotices(limit = 50): Promise<readonly { folio: string }[]> {
+  async pendingNotices(limit = 50): Promise<readonly { folio: string }[]> {
     return queryRows<{ folio: string }>(this.pool, `
       SELECT folio::text FROM whatsapp_reservation_outbox
-      WHERE delivery_state = 'pending' AND channel = 'template'
-      ORDER BY whatsapp_reservation_outbox.folio LIMIT $1
+      WHERE delivery_state = 'pending'
+      ORDER BY created_at, whatsapp_reservation_outbox.folio LIMIT $1
     `, [limit]);
   }
 
   async dispatchPaymentNotice(
-    folio: string, channel: 'turn' | 'template', send: (notice: PaymentNotice) => Promise<void>,
-    turn?: NoticeTurn,
+    folio: string, send: (notice: PaymentNotice) => Promise<'sent' | 'failed'>,
   ): Promise<boolean> {
     // Persist an uncertain result before performing any external side effect. A crash cannot trigger a blind resend.
     const claimed = await this.pool.query(`
       UPDATE whatsapp_reservation_outbox AS outbox SET delivery_state = 'uncertain'
-      FROM whatsapp_reservation_orders AS orders
-      WHERE outbox.folio = $1 AND outbox.folio = orders.folio AND outbox.channel = $2
-        AND ($2 = 'template' OR (orders.whatsapp_sender_id = $3 AND outbox.turn_message_id = $4))
-        AND outbox.delivery_state = 'pending'
-    `, [folio, channel, turn?.senderId ?? null, turn?.messageId ?? null]);
+      WHERE outbox.folio = $1 AND outbox.delivery_state = 'pending'
+    `, [folio]);
     if (claimed.rowCount !== 1) return false;
     return withTransaction(this.pool, async (client) => {
       await client.query('SELECT 1 FROM whatsapp_reservation_orders WHERE folio = $1 FOR UPDATE', [folio]);
       const [notice] = await queryRows<PaymentNotice>(client, `
-        SELECT orders.folio::text, orders.article_names, orders.expires_at, outbox.amount_mxn::text, senders.phone_number
+        SELECT orders.folio::text, orders.article_names, orders.expires_at, outbox.amount_mxn::text,
+          outbox.channel, outbox.destination, outbox.bank_instructions, outbox.introduction,
+          outbox.template_name, outbox.template_language, outbox.template_destination,
+          COALESCE(orders.confirmation_received_at > clock_timestamp() - interval '24 hours', false) AS chat_open
         FROM whatsapp_reservation_orders AS orders
         JOIN whatsapp_reservation_outbox AS outbox USING (folio)
-        JOIN whatsapp_senders AS senders USING (whatsapp_sender_id)
         WHERE orders.folio = $1 AND orders.status = 'awaiting_payment' AND orders.expires_at > clock_timestamp()
       `, [folio]);
-      if (notice) await send(notice);
+      const state = notice ? await send(notice) : 'skipped';
       await client.query(`
         UPDATE whatsapp_reservation_outbox SET delivery_state = $2 WHERE folio = $1
-      `, [folio, notice ? 'sent' : 'skipped']);
-      return !!notice;
+      `, [folio, state]);
+      return state === 'sent';
     });
   }
 
@@ -391,15 +616,7 @@ export class PostgresWhatsAppReservationRepository {
     folio: string, target: 'expired' | 'cancelled', actor: string, operationId: string, senderId?: string,
   ): Promise<'changed' | 'unchanged' | 'conflict' | 'not_found'> {
     return retryTransaction(this.pool, async (client) => {
-      const [selection] = await queryRows<{ article_ids: string[] }>(client, `
-        SELECT article_ids FROM whatsapp_reservation_orders
-        WHERE folio = $1 AND ($2::text IS NULL OR whatsapp_sender_id = $2)
-      `, [folio, senderId ?? null]);
-      if (!selection) return 'not_found';
-      await selectedArticles(client, selection.article_ids, true);
-      const [order] = await queryRows<{ status: string }>(client, `
-        SELECT status FROM whatsapp_reservation_orders WHERE folio = $1 FOR UPDATE
-      `, [folio]);
+      const order = await lockOrder(client, folio, senderId);
       if (!order) return 'not_found';
       if (order.status === target) return 'unchanged';
       const reason = target === 'expired' ? 'ttl_elapsed' : 'requested';
@@ -413,7 +630,7 @@ export class PostgresWhatsAppReservationRepository {
           WHERE folio = $1 AND (
             ($2 = 'expired' AND status = 'awaiting_payment' AND expires_at <= now)
             OR ($2 = 'cancelled' AND (
-              status IN ('pending', 'waitlisted') OR (status = 'awaiting_payment' AND expires_at > now)
+              status = 'pending' OR (status = 'awaiting_payment' AND expires_at > now)
             ))
           ) RETURNING folio, now
         )

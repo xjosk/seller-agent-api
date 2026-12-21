@@ -26,6 +26,10 @@ WHATSAPP_ACCESS_TOKEN=el-token-de-acceso-de-la-consola-de-meta
 WHATSAPP_PHONE_NUMBER_ID=el-phone-number-id-de-tu-numero-de-pruebas
 WHATSAPP_GRAPH_API_VERSION=v25.0
 WHATSAPP_RESERVATION_TTL_MINUTES=15
+WHATSAPP_RESERVATION_PAYMENTS_ENABLED=false
+WHATSAPP_RESERVATION_RECEIVING_ACCOUNT_ID=
+WHATSAPP_RESERVATION_EVIDENCE_BUCKET=
+WHATSAPP_RESERVATION_ACTIVE_LIMIT=
 WHATSAPP_RESERVATION_TEMPLATE_NAME=
 WHATSAPP_RESERVATION_TEMPLATE_LANGUAGE=es_MX
 OPENAI_API_KEY=tu-clave-de-openai
@@ -265,26 +269,45 @@ La selección numerada de WhatsApp vence al cambiar el día en `America/Mexico_C
 
 Para probar este flujo, apunta `DATABASE_URL` a una **base PostgreSQL nueva y vacía** con pgvector disponible y ejecuta `pnpm migrate` antes de `pnpm dev`. Las migraciones del prototipo inicializan el nuevo esquema; no actualizan bases donde ya se aplicaron las migraciones anteriores de reservas.
 
-El cliente selecciona números del catálogo y recibe un resumen de los dispositivos exactos. Solo «Sí» o «Confirmar» solicita el apartado. Si alguno de los dispositivos no puede apartarse, la solicitud entra en lista de espera sin comprometer inventario. Para volver a intentar una solicitud en espera con un turno activo, el cliente escribe `Confirmar folio <folio>`; para cancelarla, escribe `Cancelar folio <folio>`.
+El cliente selecciona números del catálogo y revisa los dispositivos exactos. Solo «Sí» o «Confirmar» crea un folio **Pendiente de aprobación**. El inventario sigue disponible y pueden existir otras solicitudes por los mismos artículos. `Confirmar folio <folio>` solo consulta un folio propio; `Cancelar folio <folio>` cancela una solicitud pendiente o un apartado vigente sin pago en revisión.
 
-`WHATSAPP_RESERVATION_TTL_MINUTES` define el plazo en minutos enteros (15 por defecto). Al vencer, los dispositivos vuelven al catálogo si siguen vendibles, aunque la tarea periódica todavía no haya marcado la orden como `expired`.
+Un administrador aprueba desde el panel. La aprobación comprueba el pedido completo, congela el importe en MXN y encola el aviso al chat original en una sola transacción. Si falta un artículo o una vía de aviso, la solicitud sigue pendiente. `WHATSAPP_RESERVATION_TTL_MINUTES` define el plazo para recibir el comprobante (15 minutos por defecto, desde la aprobación). Un reporte a tiempo mantiene el apartado en revisión. Si no llega a tiempo, los artículos vendibles reaparecen al vencer aunque la tarea periódica todavía no haya cerrado el folio.
 
-**La autorización de transferencias y las promociones con aviso permanecen deshabilitadas hasta integrar el reporte y la conciliación de la SPEC 13.** Configurar las variables de la plantilla no activa el pago por sí solo. Cuando esté integrado el flujo, configura `WHATSAPP_RESERVATION_TEMPLATE_NAME` con el nombre exacto de una plantilla de Meta ya aprobada y `WHATSAPP_RESERVATION_TEMPLATE_LANGUAGE` con su idioma (`es_MX` por defecto). La plantilla recibe, en orden, folio, dispositivos, importe en MXN, hora límite de Ciudad de México e instrucciones bancarias. Debe indicar que el cliente reporte el comprobante y el folio en el chat antes de la hora límite. Sin un turno de confirmación ni una plantilla configurada para un destinatario válido, la lista de espera no inicia el plazo. Si no se conoce el resultado de un envío, el aviso queda en `uncertain` y no se reenvía automáticamente.
+Para probar una instalación nueva, arranca PostgreSQL y MinIO con `docker-compose.dev.yaml`. El servicio `minio-init` provisiona ambos buckets en la misma instancia y la API aplica las migraciones al arrancar. Si ejecutas la API fuera de Docker, aplica las migraciones con `pnpm migrate` sobre una base vacía y configura `S3_ENDPOINT` para acceder a esa instancia. Arranca con `WHATSAPP_RESERVATION_PAYMENTS_ENABLED=false` y configura:
+
+| Variable | Uso |
+|---|---|
+| `WHATSAPP_RESERVATION_RECEIVING_ACCOUNT_ID` | Alias interno estable de la cuenta receptora; no es la CLABE ni una credencial. La API lo registra al confirmar y valida el valor si un cliente antiguo lo envía. |
+| `WHATSAPP_RESERVATION_EVIDENCE_BUCKET` | Bucket privado de S3/MinIO en la misma instancia que el catálogo, separado de `S3_BUCKET`. En Compose, `minio-init` deniega el acceso anónimo y concede lectura, escritura y borrado a las credenciales `S3_*` de la API. |
+| `WHATSAPP_RESERVATION_ACTIVE_LIMIT` | Máximo por remitente al aprobar (1 por defecto), contando apartados vigentes y pagos en revisión. Las solicitudes pendientes no cuentan. |
+| `WHATSAPP_RESERVATION_TEMPLATE_NAME` y `WHATSAPP_RESERVATION_TEMPLATE_LANGUAGE` | Plantilla aprobada por Meta para avisar fuera de la ventana de atención del chat. El idioma por defecto es `es_MX`. |
+| `RESERVATION_REVIEW_SLA_HOURS` | Horas para alertar de una revisión demorada en el panel. Define la meta operativa del negocio al compilarlo con `--dart-define`; el valor por defecto es 24. La alerta no libera el apartado. |
+
+La plantilla recibe, en orden, folio, dispositivos, importe en MXN, hora límite de Ciudad de México e instrucciones bancarias. Su texto fijo debe pedir una imagen JPEG/PNG o un PDF de hasta 5 MiB con `Folio <folio>` en el pie. Comprueba que el nombre, idioma y parámetros estén aprobados para el número emisor y el destino (teléfono o identificador de Meta). Si no hay plantilla configurada, solo se aprueba cuando el chat original permite el aviso. El panel distingue aviso pendiente, enviado a Meta, fallido, omitido por vencimiento o resultado incierto. El sistema comprueba la vigencia antes de enviar y no reenvía automáticamente un resultado incierto.
+
+En **Mensajes personalizados**, configura **Instrucciones bancarias del apartado** (`reservation_bank_instructions`). Sin instrucciones no se aprueba. **Aviso de apartado aprobado** (`reservation_waitlist_promotion`) permite añadir una introducción al aviso por chat; la API agrega folio, artículos, importe, vencimiento e instrucciones. Fuera de la ventana del chat se usa el texto fijo de la plantilla aprobada.
+
+`WHATSAPP_RESERVATION_PAYMENTS_ENABLED=false` impide nuevas autorizaciones. Conserva la cuenta y el bucket configurados para recibir comprobantes de apartados ya autorizados y resolver los reportes y conciliaciones registrados. Para verificar el recorrido real, usa un número de prueba y datos bancarios ficticios: recibe el webhook, aprueba, comprueba el aviso, envía un archivo de prueba con el folio y descárgalo desde el panel. No hace falta transferir dinero.
 
 ## Gestión administrativa de reservas
 
-El catálogo de estados incluye `pending`, `waitlisted`, `awaiting_payment`, `payment_review`, `confirmed`, `expired` y `cancelled`. Las rutas administrativas requieren una sesión con rol `admin` (`401` sin sesión válida, `403` sin el rol).
+El catálogo de estados incluye `pending`, `awaiting_payment`, `payment_review`, `confirmed`, `expired` y `cancelled`. Las rutas administrativas requieren una sesión con rol `admin` (`401` sin sesión válida, `403` sin el rol).
 
 | Método | Ruta | Respuesta |
 |---|---|---|
-| `GET` | `/api/admin/reservations` | `reservations`, `total`, `page` y `pageSize`. Acepta `status` opcional, `page` (1 por defecto) y `pageSize` (20 por defecto, máximo 100). Ordena por fecha y folio descendentes. |
+| `GET` | `/api/admin/reservations` | Lista paginada. Filtra por `status` o por `queue=reconciliation`. Ordena por fecha y folio descendentes. |
 | `GET` | `/api/admin/reservations/statuses` | `statuses`, con `value` y `label` de cada estado. |
-| `GET` | `/api/admin/reservations/:folio` | Reserva por folio o `404`. |
-| `PATCH` | `/api/admin/reservations/:folio/status` | Cancela con `{"status":"cancelled"}`. La acción anterior `{"status":"confirmed"}` devuelve `409` salvo si la orden ya está confirmada. Devuelve `400` por entrada inválida, `404` si no existe o `409` con `currentStatus` si la transición no es viable. |
+| `GET` | `/api/admin/reservations/:folio` | Reserva, reportes e historial por folio o `404`. |
+| `GET` | `/api/admin/reservations/:folio/payments/:paymentId/evidence` | Descarga administrativa privada del comprobante. |
+| `POST` | `/api/admin/reservations/:folio/approve` | Aprueba con `operationId`; devuelve `409` si no hay inventario, se excede el límite o no se puede autorizar el pago. |
+| `POST` | `/api/admin/reservations/:folio/confirm` | Registra la venta con `operationId`, `paymentId`, `bankTransactionId`, `amount` decimal como texto y `currency: "MXN"`. La API usa la cuenta configurada. |
+| `POST` | `/api/admin/reservations/:folio/reject` | Rechaza el reporte con `operationId`, `paymentId` y `reason`. Si es el principal en revisión, cierra el folio y libera el apartado en la misma operación. |
+| `POST` | `/api/admin/reservations/:folio/reconcile` | Cierra un reporte en conciliación sin abono válido con `operationId`, `paymentId` y `reason`. |
+| `POST` | `/api/admin/reservations/:folio/cancel` | Rechaza una solicitud pendiente o cancela un apartado vigente sin pago en revisión, con `operationId` y `reason`. |
 
-Cada reserva incluye `folio` como texto, `createdAt`, `status`, los `articleIds` y `articleNames` históricos, y `displayName` y `phoneNumber` (`null` si faltan). El listado devuelve el total del filtro aunque la página esté vacía.
+Cada reserva incluye `folio` como texto, `createdAt`, `status`, `senderId`, los `articleIds` y `articleNames` históricos, y `displayName` y `phoneNumber` (`null` si faltan). Después de aprobar, incluye el importe congelado, `expiresAt` y `noticeStatus`. El listado devuelve el total del filtro aunque la página esté vacía.
 
-Cancelar una orden pendiente, en espera o con apartado vigente libera su compromiso sin cambiar el estado del dispositivo. Los cambios de estado y las bajas administrativas de inventario devuelven `409` si el dispositivo tiene un apartado vigente o una venta registrada. Los intentos de cambio de estado se auditan; registrar la venta requiere revisión de pago.
+El reporte válido recibido antes del vencimiento conserva el apartado en `payment_review`. Los reportes tardíos o adicionales van a conciliación sin tomar inventario. El administrador verifica el importe exacto y el movimiento acreditado en la cuenta receptora antes de confirmar. El mismo movimiento no se puede usar en otra venta. La API devuelve `INVALID_TRANSITION`, `PAYMENT_ALREADY_USED` o `RESERVATION_EXPIRED` en los conflictos y requiere un UUID de operación que el cliente debe reutilizar al reintentar. La auditoría guarda las transiciones aplicadas. Esta entrega no registra ni ejecuta devoluciones.
 
 ## Base de conocimiento FAQ
 
@@ -526,6 +549,8 @@ Los hilos permanecen aislados por `thread_id`. Varias instancias pueden comparti
 Las pruebas reales del repositorio se habilitan con `TEST_DATABASE_URL`, que debe apuntar a una base PostgreSQL desechable con pgvector; sin esa variable se omiten únicamente esos casos de integración.
 
 Las pruebas de integración de imágenes requieren además un bucket MinIO desechable configurado con descarga pública y un usuario con permisos de lectura, escritura y borrado sobre ese bucket. Se configuran con `TEST_S3_ENDPOINT`, `TEST_S3_BUCKET`, `TEST_S3_ACCESS_KEY_ID`, `TEST_S3_SECRET_ACCESS_KEY`, `TEST_S3_PUBLIC_BASE_URL` y, opcionalmente, `TEST_S3_REGION` (por omisión `us-east-1`). Las pruebas verifican la metadata en PostgreSQL, el contenido físico de los objetos en MinIO, la descarga pública, el rechazo de escrituras anónimas y los reintentos de borrado.
+
+Para probar los comprobantes, configura también `TEST_RESERVATION_EVIDENCE_BUCKET` con un bucket privado desechable, distinto del catálogo y accesible por las mismas credenciales de prueba. La integración simula Meta y comprueba el aviso, el webhook, la deduplicación, el acceso administrativo y la lectura, escritura y eliminación del archivo privado en MinIO.
 
 La confirmación deduplica la orden por remitente e ID de mensaje. Un webhook repetido conserva el folio y el plazo, y no vuelve a enviar una autorización ya despachada. Los estados `sent`, `delivered`, `read`, etc. se reconocen con HTTP 200 sin ejecutar lógica conversacional.
 

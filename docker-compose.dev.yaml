@@ -72,12 +72,20 @@ services:
     environment:
       MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minio-root}
       MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minio-root-password}
-      S3_BUCKET: ${S3_BUCKET:-seller-agent-articles}
-      S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:-seller-agent-api}
-      S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:-seller-agent-secret-change-me}
+      S3_BUCKET: ${S3_BUCKET:-}
+      WHATSAPP_RESERVATION_EVIDENCE_BUCKET: ${WHATSAPP_RESERVATION_EVIDENCE_BUCKET:-}
+      S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:-}
+      S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:-}
     entrypoint: ['/bin/sh', '-c']
     command:
       - |
+        set -e
+        evidence_bucket=$$WHATSAPP_RESERVATION_EVIDENCE_BUCKET
+        if [ "$$evidence_bucket" = "$$S3_BUCKET" ]; then
+          echo 'Payment evidence requires a separate private bucket' >&2
+          exit 1
+        fi
+
         mc alias set local http://minio:9000 "$$MINIO_ROOT_USER" "$$MINIO_ROOT_PASSWORD"
         mc mb --ignore-existing "local/$$S3_BUCKET"
         mc anonymous set download "local/$$S3_BUCKET"
@@ -85,6 +93,14 @@ services:
         mc admin user add local "$$S3_ACCESS_KEY_ID" "$$S3_SECRET_ACCESS_KEY" || true
         mc admin policy create local seller-agent-articles-rw /tmp/articles-policy.json
         mc admin policy attach local seller-agent-articles-rw --user "$$S3_ACCESS_KEY_ID"
+
+        if [ -n "$$evidence_bucket" ]; then
+          mc mb --ignore-existing "local/$$evidence_bucket"
+          mc anonymous set none "local/$$evidence_bucket"
+          printf '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:PutObject","s3:GetObject","s3:DeleteObject"],"Resource":["arn:aws:s3:::%s/*"]}]}' "$$evidence_bucket" > /tmp/payment-evidence-policy.json
+          mc admin policy create local seller-agent-payment-evidence-rw /tmp/payment-evidence-policy.json
+          mc admin policy attach local seller-agent-payment-evidence-rw --user "$$S3_ACCESS_KEY_ID"
+        fi
     networks:
       - agent-network
 

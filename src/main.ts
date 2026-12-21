@@ -21,12 +21,15 @@ import { createPostgresPool } from './services/database/postgres-database.js';
 import { PostgresFaqRepository } from './services/faq/postgres-faq-repository.js';
 import { PostgresArticleRepository } from './services/articles/postgres-article-repository.js';
 import { PostgresReservationAdminRepository } from './services/reservations/postgres-reservation-admin-repository.js';
-import { PostgresWhatsAppReservationRepository } from './services/reservations/postgres-whatsapp-reservation-repository.js';
-import { ReservationAdministrationService } from './services/reservations/reservation-administration.service.js';
-import { processReservationJobs, type ReservationPaymentConfiguration } from './services/reservations/whatsapp-reservation-jobs.js';
+import {
+  PostgresWhatsAppReservationRepository, type ReservationApprovalConfiguration,
+} from './services/reservations/postgres-whatsapp-reservation-repository.js';
+import { S3PaymentEvidence } from './services/reservations/s3-payment-evidence.js';
+import { processReservationJobs, sendReservationApproval } from './services/reservations/whatsapp-reservation-jobs.js';
 import { WhatsAppReservationService } from './services/reservations/whatsapp-reservation.service.js';
 import { PostgresWhatsAppCatalogSelectionRepository } from './services/whatsapp/postgres-whatsapp-catalog-selection-repository.js';
 import { WhatsAppMessageService } from './services/whatsapp/whatsapp-message.service.js';
+import { WhatsAppPaymentReportService } from './services/whatsapp/whatsapp-payment-report.service.js';
 
 function requiredEnvironmentVariable(name: string): string {
   const value = process.env[name];
@@ -118,26 +121,40 @@ const messageService = new WhatsAppMessageService({
   phoneNumberId: requiredEnvironmentVariable('WHATSAPP_PHONE_NUMBER_ID'),
   graphApiVersion: process.env['WHATSAPP_GRAPH_API_VERSION'] ?? 'v25.0',
 });
+const authorizePayments = process.env['WHATSAPP_RESERVATION_PAYMENTS_ENABLED'] === 'true';
+const receivingAccountId = process.env['WHATSAPP_RESERVATION_RECEIVING_ACCOUNT_ID']?.trim();
+const evidenceBucket = process.env['WHATSAPP_RESERVATION_EVIDENCE_BUCKET']?.trim();
+const activeLimit = process.env['WHATSAPP_RESERVATION_ACTIVE_LIMIT']?.trim();
+const evidence = evidenceBucket && evidenceBucket !== process.env['S3_BUCKET'] ? new S3PaymentEvidence({
+  bucket: evidenceBucket,
+  endpoint: requiredEnvironmentVariable('S3_ENDPOINT'),
+  region: process.env['S3_REGION'] ?? 'us-east-1',
+  accessKeyId: requiredEnvironmentVariable('S3_ACCESS_KEY_ID'),
+  secretAccessKey: requiredEnvironmentVariable('S3_SECRET_ACCESS_KEY'),
+}) : undefined;
 const reservationRepository = new PostgresWhatsAppReservationRepository(
   postgresPool, Number(process.env['WHATSAPP_RESERVATION_TTL_MINUTES'] ?? '15'),
+  Number(activeLimit || '1'),
 );
 
-function startReservationFlow(paymentReporting?: Pick<ReservationPaymentConfiguration, 'bankInstructions'>): WhatsAppReservationService {
-  const templateName = process.env['WHATSAPP_RESERVATION_TEMPLATE_NAME']?.trim();
-  const payments: ReservationPaymentConfiguration | undefined = paymentReporting && {
-    ...paymentReporting,
-    ...(templateName ? {
-      template: {
-        name: templateName,
-        language: process.env['WHATSAPP_RESERVATION_TEMPLATE_LANGUAGE']?.trim() || 'es_MX',
-      },
-    } : {}),
+const agentMessageAdministrationService = new AgentMessageAdministrationService(
+  new PostgresAgentMessageRepository(postgresPool),
+);
+
+async function loadReservationMessages() {
+  const messages = await agentMessageAdministrationService.list();
+  return {
+    bankInstructions: messages.filter(({ showWhen }) => showWhen === 'reservation_bank_instructions')
+      .map(({ text }) => text.trim()).join('\n'),
+    introduction: messages.filter(({ showWhen }) => showWhen === 'reservation_waitlist_promotion')
+      .map(({ text }) => text.trim()).join('\n'),
   };
+}
+
+function startReservationFlow(): WhatsAppReservationService {
   const run = async () => {
     try {
-      await processReservationJobs(reservationRepository, messageService, (folio) => {
-        console.error(JSON.stringify({ event: 'reservation.notice.uncertain', folio }));
-      }, payments);
+      await processReservationJobs(reservationRepository, messageService, logUncertainNotice);
     } catch (error) {
       console.error('Reservation maintenance failed', error);
     } finally {
@@ -145,21 +162,25 @@ function startReservationFlow(paymentReporting?: Pick<ReservationPaymentConfigur
     }
   };
   void run();
-  return new WhatsAppReservationService(reservationRepository, payments?.bankInstructions);
+  return new WhatsAppReservationService(reservationRepository);
 }
 
-// SPEC 13 supplies payment configuration when its report and reconciliation handlers are wired.
+function logUncertainNotice(folio: string): void {
+  console.error(JSON.stringify({ event: 'reservation.notice.uncertain', folio }));
+}
+
 const reservations = startReservationFlow();
-const agentMessageAdministrationService = new AgentMessageAdministrationService(
-  new PostgresAgentMessageRepository(postgresPool),
-);
-const reservationAdministrationService = new ReservationAdministrationService(
-  new PostgresReservationAdminRepository(postgresPool),
-  () => new Date(),
-  (event) => {
-    console.info(JSON.stringify({ event: 'reservation.administration.mutation', ...event }));
-  },
-);
+const templateName = process.env['WHATSAPP_RESERVATION_TEMPLATE_NAME']?.trim();
+const approvalConfiguration: ReservationApprovalConfiguration | undefined = authorizePayments ? {
+  loadMessages: loadReservationMessages,
+  ...(!receivingAccountId ? { issue: 'RECEIVING_ACCOUNT_UNAVAILABLE' as const }
+    : !evidence ? { issue: 'EVIDENCE_STORAGE_UNAVAILABLE' as const } : {}),
+  ...(templateName ? { template: {
+    name: templateName,
+    language: process.env['WHATSAPP_RESERVATION_TEMPLATE_LANGUAGE']?.trim() || 'es_MX',
+  } } : {}),
+} : undefined;
+const reservationAdminRepository = new PostgresReservationAdminRepository(postgresPool);
 const app = createApp({
   auth: auth,
   catalog: {
@@ -180,6 +201,7 @@ const app = createApp({
     agentMessages: agentMessageAdministrationService,
     reservations,
   },
+  ...(evidence ? { whatsAppPaymentReports: new WhatsAppPaymentReportService(messageService, reservationRepository, evidence) } : {}),
   faqAdmin: {
     administration: faqAdministrationService,
     authentication: adminAuthService,
@@ -194,8 +216,20 @@ const app = createApp({
     inference: articleInferenceService,
   },
   reservationAdmin: {
-    administration: reservationAdministrationService,
+    administration: reservationAdminRepository,
     authentication: adminAuthService,
+    payments: {
+      repository: reservationRepository,
+      approve: reservationRepository.approve.bind(reservationRepository),
+      onApproved: (folio) => {
+        void sendReservationApproval(reservationRepository, messageService, folio)
+          .catch(() => { logUncertainNotice(folio); });
+      },
+      ...(approvalConfiguration ? { approvalConfiguration } : {}),
+      evidenceMetadata: reservationAdminRepository,
+      ...(evidence ? { evidenceStorage: evidence } : {}),
+      ...(receivingAccountId ? { receivingAccountId } : {}),
+    },
   },
 });
 

@@ -134,12 +134,15 @@ export class WhatsAppConversationService {
       .catch(() => undefined)
       .then(async () => {
         const text = message.type === 'text' ? message.text?.body : undefined;
+        const sentAt = new Date(Number(message.timestamp) * 1000);
         const reservationReply = await this.reservations?.handleTurn({
           senderId,
           profile: {
             displayName: contact?.profile?.name?.trim() || null,
             phoneNumber: message.from ?? contact?.wa_id ?? null,
             metaUserId: message.from_user_id ?? contact?.user_id ?? null,
+            deliveryDestination: message.from || message.from_user_id || null,
+            receivedAt: Number.isFinite(sentAt.getTime()) ? sentAt : null,
           },
           messageId: message.id,
           text: text ?? '',
@@ -147,8 +150,7 @@ export class WhatsAppConversationService {
           deleteThread: () => this.conversation.deleteThread(threadId),
         });
         if (reservationReply) {
-          const sent = await reservationReply.deliverPayment?.((text) => this.messages.sendTextReply(message, text));
-          if (!sent) await this.sendLongReply(message, reservationReply.text);
+          await this.sendLongReply(message, reservationReply.text);
           return;
         }
         if (text?.trim() && !await this.conversation.hasActiveThread(threadId)) {
@@ -201,8 +203,8 @@ export class WhatsAppConversationService {
   private async sendGreetings(message: WhatsAppMessage): Promise<void> {
     const records = await this.agentMessages?.list().catch(() => []) ?? [];
     const greetings: string[] = [];
-    for (const { text } of records) {
-      if (await this.conversation.allowsManagedText?.(text) !== false) greetings.push(text);
+    for (const { text, showWhen } of records) {
+      if (showWhen === 'greeting' && await this.conversation.allowsManagedText?.(text) !== false) greetings.push(text);
     }
     for (const text of greetings.length ? greetings : [guardrailReplies.greeting]) {
       await this.sendLongReply(message, text);

@@ -109,12 +109,14 @@ describePostgres('article inheritance migration (requires TEST_DATABASE_URL)', (
     expect(types.rows.map(({ code }) => code)).toEqual(['cell_phone', 'computer', 'smart_glasses']);
 
     const sequence = await pool.query<{ data_type: string }>(`
-      SELECT data_type FROM information_schema.sequences WHERE sequence_name = 'article_id_seq'
+      SELECT data_type FROM information_schema.sequences
+      WHERE sequence_schema = current_schema() AND sequence_name = 'article_id_seq'
     `);
     expect(sequence.rows[0]?.data_type).toBe('bigint');
 
     const columns = await pool.query<{ column_name: string }>(`
-      SELECT column_name FROM information_schema.columns WHERE table_name = 'articles' ORDER BY ordinal_position
+      SELECT column_name FROM information_schema.columns
+      WHERE table_schema = current_schema() AND table_name = 'articles' ORDER BY ordinal_position
     `);
     expect(columns.rows.map(({ column_name }) => column_name)).toEqual([
       'id', 'type', 'brand', 'product_line', 'generation', 'model', 'variant', 'description',
@@ -123,7 +125,7 @@ describePostgres('article inheritance migration (requires TEST_DATABASE_URL)', (
 
     const removedColumns = await pool.query(`
       SELECT column_name FROM information_schema.columns
-      WHERE (table_name, column_name) IN (
+      WHERE table_schema = current_schema() AND (table_name, column_name) IN (
         ('cell_phone_articles', 'is_factory_unlocked'),
         ('smart_glasses_articles', 'has_integrated_camera')
       )
@@ -183,13 +185,14 @@ describePostgres('article inheritance migration (requires TEST_DATABASE_URL)', (
   it('declares cell phone PK, FK, indexes and battery bounds explicitly', async () => {
     const constraints = await pool.query<{ constraint_type: string }>(`
       SELECT constraint_type FROM information_schema.table_constraints
-      WHERE table_name = 'cell_phone_articles' AND constraint_type IN ('PRIMARY KEY', 'FOREIGN KEY')
+      WHERE table_schema = current_schema() AND table_name = 'cell_phone_articles'
+        AND constraint_type IN ('PRIMARY KEY', 'FOREIGN KEY')
     `);
     expect(constraints.rows.map(({ constraint_type }) => constraint_type).sort())
       .toEqual(['FOREIGN KEY', 'PRIMARY KEY']);
 
     const indexes = await pool.query<{ indexname: string }>(`
-      SELECT indexname FROM pg_indexes WHERE tablename = 'cell_phone_articles'
+      SELECT indexname FROM pg_indexes WHERE schemaname = current_schema() AND tablename = 'cell_phone_articles'
     `);
     expect(indexes.rows.map(({ indexname }) => indexname)).toEqual(expect.arrayContaining([
       'cell_phone_articles_status_idx',
@@ -226,13 +229,14 @@ describePostgres('article inheritance migration (requires TEST_DATABASE_URL)', (
 
     const constraints = await pool.query<{ constraint_type: string }>(`
       SELECT constraint_type FROM information_schema.table_constraints
-      WHERE table_name = 'computer_articles' AND constraint_type IN ('PRIMARY KEY', 'FOREIGN KEY')
+      WHERE table_schema = current_schema() AND table_name = 'computer_articles'
+        AND constraint_type IN ('PRIMARY KEY', 'FOREIGN KEY')
     `);
     expect(constraints.rows.map(({ constraint_type }) => constraint_type).sort())
       .toEqual(['FOREIGN KEY', 'PRIMARY KEY']);
 
     const indexes = await pool.query<{ indexname: string }>(`
-      SELECT indexname FROM pg_indexes WHERE tablename = 'computer_articles'
+      SELECT indexname FROM pg_indexes WHERE schemaname = current_schema() AND tablename = 'computer_articles'
     `);
     expect(indexes.rows.map(({ indexname }) => indexname)).toEqual(expect.arrayContaining([
       'computer_articles_status_idx',
@@ -290,13 +294,14 @@ describePostgres('article inheritance migration (requires TEST_DATABASE_URL)', (
 
     const constraints = await pool.query<{ constraint_type: string }>(`
       SELECT constraint_type FROM information_schema.table_constraints
-      WHERE table_name = 'smart_glasses_articles' AND constraint_type IN ('PRIMARY KEY', 'FOREIGN KEY')
+      WHERE table_schema = current_schema() AND table_name = 'smart_glasses_articles'
+        AND constraint_type IN ('PRIMARY KEY', 'FOREIGN KEY')
     `);
     expect(constraints.rows.map(({ constraint_type }) => constraint_type).sort())
       .toEqual(['FOREIGN KEY', 'PRIMARY KEY']);
 
     const indexes = await pool.query<{ indexname: string }>(`
-      SELECT indexname FROM pg_indexes WHERE tablename = 'smart_glasses_articles'
+      SELECT indexname FROM pg_indexes WHERE schemaname = current_schema() AND tablename = 'smart_glasses_articles'
     `);
     expect(indexes.rows.map(({ indexname }) => indexname)).toEqual(expect.arrayContaining([
       'smart_glasses_articles_status_idx',
@@ -312,7 +317,7 @@ describePostgres('article image migration (requires TEST_DATABASE_URL)', () => {
     for (const table of tables) {
       const column = await pool.query<{ data_type: string; is_nullable: string; column_default: string }>(`
         SELECT data_type, is_nullable, column_default FROM information_schema.columns
-        WHERE table_name = $1 AND column_name = 'images'
+        WHERE table_schema = current_schema() AND table_name = $1 AND column_name = 'images'
       `, [table]);
       expect(column.rows[0]).toMatchObject({ data_type: 'jsonb', is_nullable: 'NO' });
       expect(column.rows[0]?.column_default).toContain("'[]'::jsonb");

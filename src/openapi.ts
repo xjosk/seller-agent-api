@@ -23,7 +23,8 @@ import type { ArticleType, CreateArticleInput } from './models/article.model.js'
 import { publicArticleImagesSchema } from './models/article-image.model.js';
 import { createFaqSchema, faqCollectionSchema, faqSchema, updateFaqSchema } from './models/faq.model.js';
 import {
-  reservationFolioSchema, reservationPageSchema, reservationSchema, reservationStatusPatchSchema,
+  paymentConfirmationSchema, paymentErrorSchema, paymentResolutionSchema, reservationApprovalSchema, reservationCancellationSchema,
+  reservationFolioSchema, reservationPageSchema, reservationSchema,
   reservationStatusSchema,
 } from './models/reservation-admin.model.js';
 import { whatsAppWebhookSchema } from './models/whatsapp-webhook.model.js';
@@ -459,6 +460,7 @@ const reservationPaths = {
         { name: 'page', schema: { type: 'integer', minimum: 1, default: 1 } },
         { name: 'pageSize', schema: { type: 'integer', minimum: 1, maximum: 100, default: 20 } },
         { name: 'status', schema: schema(reservationStatusSchema) },
+        { name: 'queue', schema: { type: 'string', enum: ['reconciliation'] } },
       ].map((parameter) => ({ in: 'query', required: false, ...parameter })),
       responses: {
         200: response('Reservas por fecha y folio descendentes, con el total filtrado.', schema(reservationPageSchema)),
@@ -492,20 +494,43 @@ const reservationPaths = {
       },
     },
   },
-  '/api/admin/reservations/{folio}/status': {
-    patch: {
+  ...Object.fromEntries([
+    ['confirm', 'Confirmar abono y venta', schema(paymentConfirmationSchema, 'input')],
+    ['reject', 'Rechazar comprobante', schema(paymentResolutionSchema, 'input')],
+    ['reconcile', 'Cerrar conciliación sin abono válido', schema(paymentResolutionSchema, 'input')],
+    ['cancel', 'Cancelar la reserva', schema(reservationCancellationSchema, 'input')],
+    ['approve', 'Aprobar el apartado y autorizar el pago', schema(reservationApprovalSchema, 'input')],
+  ].map(([action, summary, input]) => [`/api/admin/reservations/{folio}/${action as string}`, {
+    post: {
       ...reservationAdmin,
-      summary: 'Cancelar una reserva sin pago en revisión',
+      summary,
       parameters: [reservationFolio],
-      requestBody: body(schema(reservationStatusPatchSchema, 'input'), 'Para cancelar, usa cancelled. Registrar una venta requiere revisión de pago.'),
+      requestBody: body(input as ReturnType<typeof schema>, 'Reutiliza el identificador de operación al reintentar.'),
       responses: {
         200: response('Reserva resultante, incluso al repetir una transición ya aplicada.', schema(reservationSchema)),
-        400: error('Folio, JSON o estado solicitado inválido.'),
+        400: error('Folio o datos de operación inválidos.'),
         404: missingResource,
-        409: response('Transición no viable. La respuesta indica el estado actual.', schema(
-          z.object({ error: z.string(), currentStatus: reservationStatusSchema }),
-        )),
+        409: response('Transición no viable.', schema(z.object({ error: paymentErrorSchema }))),
         413: payloadTooLarge,
+        ...adminErrors,
+      },
+    },
+  }])),
+  '/api/admin/reservations/{folio}/payments/{paymentId}/evidence': {
+    get: {
+      ...reservationAdmin,
+      summary: 'Descargar un comprobante privado',
+      parameters: [reservationFolio, { ...reservationFolio, name: 'paymentId' }],
+      responses: {
+        200: {
+          description: 'Archivo adjunto privado.',
+          content: Object.fromEntries(['image/jpeg', 'image/png', 'application/pdf'].map(
+            (type) => [type, { schema: { type: 'string', format: 'binary' } }],
+          )),
+        },
+        400: error('Identificador inválido.'),
+        404: missingResource,
+        503: error('Comprobante no disponible.'),
         ...adminErrors,
       },
     },

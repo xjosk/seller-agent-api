@@ -59,6 +59,8 @@ describePostgres('agent message administration with PostgreSQL (requires TEST_DA
         messages: [],
         showWhen: [
           { value: 'greeting', label: 'Saludando' },
+          { value: 'reservation_bank_instructions', label: 'Instrucciones bancarias del apartado' },
+          { value: 'reservation_waitlist_promotion', label: 'Aviso de apartado aprobado' },
         ],
       });
     } finally {
@@ -85,8 +87,8 @@ describePostgres('agent message administration with PostgreSQL (requires TEST_DA
     expect(agentMessageSchema.safeParse(first).success).toBe(true);
     expect(first).toMatchObject(greeting);
     const batch = [
-      { ...greeting, text: `${fixture} Bienvenido`, position: 8 },
-      { ...greeting, text: `${fixture} Hola` },
+      { ...greeting, text: `${fixture} Instrucciones`, showWhen: 'reservation_bank_instructions', position: 8 },
+      { ...greeting, text: `${fixture} Ya puedes apartar`, showWhen: 'reservation_waitlist_promotion' },
     ];
     const created = (await client.post(path).set(admin).send(batch).expect(201)).body as AgentMessage[];
     expect(created).toMatchObject(batch);

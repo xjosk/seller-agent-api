@@ -2,9 +2,11 @@ import { z } from 'zod';
 
 export const agentMessageIdSchema = z.uuid();
 
-const showWhenSchema = z.enum(['greeting']);
+const showWhenSchema = z.enum(['greeting', 'reservation_bank_instructions', 'reservation_waitlist_promotion']);
 const showWhenLabels: Record<z.infer<typeof showWhenSchema>, string> = {
   greeting: 'Saludando',
+  reservation_bank_instructions: 'Instrucciones bancarias del apartado',
+  reservation_waitlist_promotion: 'Aviso de apartado aprobado',
 };
 export const agentMessageShowWhenCatalog = showWhenSchema.options.map((value) => ({
   value,

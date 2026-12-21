@@ -33,6 +33,7 @@ describe('WhatsAppMessageService', () => {
       'https://graph.facebook.com/v25.0/106540352242922/messages',
       {
         method: 'POST',
+        signal: expect.any(AbortSignal) as AbortSignal,
         headers: {
           Authorization: 'Bearer test-access-token',
           'Content-Type': 'application/json',

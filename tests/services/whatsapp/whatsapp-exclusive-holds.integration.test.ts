@@ -8,6 +8,10 @@ import { processReservationJobs } from '../../../src/services/reservations/whats
 
 const databaseUrl = process.env['TEST_DATABASE_URL'];
 const profile = { phoneNumber: '525512345678', displayName: null, metaUserId: null };
+const configuration = {
+  loadMessages: () => Promise.resolve({ bankInstructions: 'Bank\n\tinstructions' }),
+  template: { name: 'apartado', language: 'es_MX' },
+};
 
 describe.skipIf(!databaseUrl)('exclusive inventory holds', () => {
   const schema = `holds_${randomUUID().replaceAll('-', '')}`;
@@ -38,8 +42,8 @@ describe.skipIf(!databaseUrl)('exclusive inventory holds', () => {
     ]) {
       await pool.query(await readFile(new URL(`../../../migrations/${file}.sql`, import.meta.url), 'utf8'));
     }
-    repository = new PostgresWhatsAppReservationRepository(pool);
-    otherRepository = new PostgresWhatsAppReservationRepository(otherPool);
+    repository = new PostgresWhatsAppReservationRepository(pool, 15, 1);
+    otherRepository = new PostgresWhatsAppReservationRepository(otherPool, 15, 1);
   });
 
   afterAll(() => cleanup?.());
@@ -54,7 +58,7 @@ describe.skipIf(!databaseUrl)('exclusive inventory holds', () => {
   }
 
   async function confirm(repo: PostgresWhatsAppReservationRepository, sender: string, message = 'confirm') {
-    const result = await repo.advance(sender, message, 'confirm', null, profile, true);
+    const result = await repo.advance(sender, message, 'confirm', null, profile);
     if (result?.kind !== 'confirmed') throw new Error('Missing persisted operation');
     return result.order;
   }
@@ -67,25 +71,33 @@ describe.skipIf(!databaseUrl)('exclusive inventory holds', () => {
     const shared = await article();
     const spare = await article();
     await Promise.all([select(repository, 'first', [shared]), select(otherRepository, 'second', [shared])]);
-    expect(await repository.advance('first', 'payments-disabled', 'confirm', null, profile, false))
-      .toEqual({ kind: 'payments_disabled' });
     expect(await repository.availability([shared])).toEqual([shared]);
     const results = await Promise.all([confirm(repository, 'first'), confirm(otherRepository, 'second')]);
-    expect(results.map(({ status }) => status).toSorted()).toEqual(['awaiting_payment', 'waitlisted']);
-    const winner = results.find(({ status }) => status === 'awaiting_payment');
-    if (!winner) throw new Error('Missing winning hold');
-    const senderId = results[0].folio === winner.folio ? 'first' : 'second';
-    const sending = vi.fn<(notice: unknown) => Promise<void>>().mockResolvedValue(undefined);
-    expect(await repository.dispatchPaymentNotice(winner.folio, 'turn', sending, { senderId, messageId: 'confirm' })).toBe(true);
-    expect(await repository.dispatchPaymentNotice(winner.folio, 'turn', sending, { senderId, messageId: 'confirm' })).toBe(false);
+    expect(results.map(({ status }) => status)).toEqual(['pending', 'pending']);
+    expect(await repository.approve(results[0].folio, 'admin', 'disabled')).toBe('PAYMENTS_DISABLED');
+    await select(repository, 'multi', [spare, shared]);
+    const waiter = await confirm(repository, 'multi');
+    const approvals = await Promise.all([
+      repository.approve(results[0].folio, 'admin', 'first-approval', configuration),
+      otherRepository.approve(results[1].folio, 'admin', 'second-approval', configuration),
+    ]);
+    expect(approvals.toSorted()).toEqual(['INSUFFICIENT_STOCK', 'ok']);
+    const firstWon = approvals[0] === 'ok';
+    const winner = results[firstWon ? 0 : 1];
+    const senderId = firstWon ? 'first' : 'second';
+    const sending = vi.fn<() => Promise<'sent'>>().mockResolvedValue('sent');
+    expect(await repository.dispatchPaymentNotice(winner.folio, sending)).toBe(true);
+    expect(await repository.dispatchPaymentNotice(winner.folio, sending)).toBe(false);
     expect(sending).toHaveBeenCalledTimes(1);
     expect(sending).toHaveBeenCalledWith(expect.objectContaining({ amount_mxn: '125.50' }));
 
     await repository.cleanup(senderId, () => Promise.resolve());
-    expect(await confirm(repository, senderId)).toEqual(winner);
-    await select(repository, 'multi', [spare, shared]);
-    const waiter = await confirm(repository, 'multi');
-    expect(waiter).toMatchObject({ status: 'waitlisted', expires_at: null, amount_mxn: null });
+    const approved = await confirm(repository, senderId);
+    expect(approved).toMatchObject({ folio: winner.folio, status: 'awaiting_payment', amount_mxn: '125.50' });
+    expect(await repository.approve(winner.folio, 'admin', `${senderId}-approval`)).toBe('ok');
+    expect(await confirm(repository, senderId)).toEqual(approved);
+    expect(await repository.approve(waiter.folio, 'admin', 'multi', configuration)).toBe('INSUFFICIENT_STOCK');
+    expect(await confirm(repository, 'multi')).toMatchObject({ status: 'pending', expires_at: null, amount_mxn: null });
     expect(await repository.availability([shared, spare])).toEqual([spare]);
 
     const inventory = new PostgresArticleRepository(pool);
@@ -104,7 +116,7 @@ describe.skipIf(!databaseUrl)('exclusive inventory holds', () => {
     await expect(inventory.delete(shared)).rejects.toBeInstanceOf(ArticleReservationConflictError);
   });
 
-  it('skips infeasible waiters, requires a delivery channel, and never blindly retries uncertain delivery', async () => {
+  it('requires a delivery channel and never blindly retries uncertain delivery', async () => {
     const blocked = await article();
     const free = await article();
     await select(repository, 'holder', [blocked, free]);
@@ -113,6 +125,7 @@ describe.skipIf(!databaseUrl)('exclusive inventory holds', () => {
     const older = await confirm(repository, 'older');
     await select(repository, 'younger', [free]);
     const younger = await confirm(repository, 'younger');
+    expect(await repository.approve(held.folio, 'admin', 'holder', configuration)).toBe('ok');
     expect(await repository.resolve(held.folio, 'cancelled', 'holder', 'cancel', 'holder')).toBe('changed');
     const inventory = new PostgresArticleRepository(pool);
     await expect(inventory.delete(blocked)).resolves.toBe(true);
@@ -122,24 +135,31 @@ describe.skipIf(!databaseUrl)('exclusive inventory holds', () => {
     `, [held.folio, blocked])).toEqual([{ article_id: blocked, article_name: 'Marca Modelo', cell_phone_id: null }]);
 
     const sendTemplate = vi.fn().mockRejectedValueOnce(new Error('unknown delivery'));
+    const messages = { sendTemplate, sendReservationNotice: vi.fn() };
     const onFailure = vi.fn();
-    await processReservationJobs(repository, { sendTemplate }, onFailure);
+    await processReservationJobs(repository, { sendTemplate: vi.fn(), sendReservationNotice: vi.fn() }, onFailure);
     expect(await repository.availability([free])).toEqual([free]);
-    const configuration = { bankInstructions: 'Instructions', template: { name: 'apartado', language: 'es_MX' } };
-    await processReservationJobs(repository, { sendTemplate }, onFailure, configuration);
-    await processReservationJobs(otherRepository, { sendTemplate }, onFailure, configuration);
+    expect(await repository.approve(younger.folio, 'admin', 'no-channel', {
+      loadMessages: configuration.loadMessages,
+    })).toBe('NOTICE_UNAVAILABLE');
+    expect(sendTemplate).not.toHaveBeenCalled();
+    expect(await repository.availability([free])).toEqual([free]);
+    expect(await repository.approve(older.folio, 'admin', 'older', configuration)).toBe('INSUFFICIENT_STOCK');
+    expect(await repository.approve(younger.folio, 'admin', 'younger', configuration)).toBe('ok');
+    await processReservationJobs(repository, messages, onFailure);
+    await processReservationJobs(otherRepository, messages, onFailure);
     expect(sendTemplate).toHaveBeenCalledTimes(1);
     expect(sendTemplate).toHaveBeenCalledWith(
-      profile.phoneNumber, 'apartado', 'es_MX', [younger.folio, 'Marca Modelo', '125.50', expect.any(String), 'Instructions'],
+      profile.phoneNumber, 'apartado', 'es_MX', [younger.folio, 'Marca Modelo', '125.50', expect.any(String), 'Bank instructions'],
     );
     expect(onFailure).toHaveBeenCalledTimes(1);
-    expect(onFailure).toHaveBeenCalledWith(younger.folio, expect.any(Error));
+    expect(onFailure).toHaveBeenCalledWith(younger.folio);
     expect(await queryRows(pool, `
       SELECT orders.status, outbox.delivery_state FROM whatsapp_reservation_orders AS orders
       LEFT JOIN whatsapp_reservation_outbox AS outbox USING (folio)
       WHERE orders.folio = ANY($1::bigint[]) ORDER BY orders.folio
     `, [[older.folio, younger.folio]])).toEqual([
-      { status: 'waitlisted', delivery_state: null },
+      { status: 'pending', delivery_state: null },
       { status: 'awaiting_payment', delivery_state: 'uncertain' },
     ]);
   });
@@ -147,22 +167,21 @@ describe.skipIf(!databaseUrl)('exclusive inventory holds', () => {
   it('rolls back a failed outbox insert and suppresses a notice at expiration', async () => {
     const id = await article();
     await select(repository, 'rollback', [id]);
+    const request = await confirm(repository, 'rollback');
     await pool.query(`ALTER TABLE whatsapp_reservation_outbox ADD CONSTRAINT test_failure CHECK (false) NOT VALID`);
     try {
-      await expect(confirm(repository, 'rollback')).rejects.toThrow();
+      await expect(repository.approve(request.folio, 'admin', 'rollback', configuration)).rejects.toThrow();
       expect(await repository.availability([id])).toEqual([id]);
       expect(await queryRows(pool, `
-        SELECT folio FROM whatsapp_reservation_orders WHERE whatsapp_sender_id = 'rollback'
-      `)).toEqual([]);
+        SELECT status, expires_at FROM whatsapp_reservation_orders WHERE whatsapp_sender_id = 'rollback'
+      `)).toEqual([{ status: 'pending', expires_at: null }]);
     } finally {
       await pool.query(`ALTER TABLE whatsapp_reservation_outbox DROP CONSTRAINT test_failure`);
     }
-    const retried = await confirm(repository, 'rollback');
-    await pool.query(`UPDATE whatsapp_reservation_orders SET expires_at = clock_timestamp() WHERE folio = $1`, [retried.folio]);
+    expect(await repository.approve(request.folio, 'admin', 'rollback', configuration)).toBe('ok');
+    await pool.query(`UPDATE whatsapp_reservation_orders SET expires_at = clock_timestamp() WHERE folio = $1`, [request.folio]);
     const send = vi.fn();
-    expect(await repository.dispatchPaymentNotice(retried.folio, 'turn', send, {
-      senderId: 'rollback', messageId: 'confirm',
-    })).toBe(false);
+    expect(await repository.dispatchPaymentNotice(request.folio, send)).toBe(false);
     expect(send).not.toHaveBeenCalled();
   });
 
@@ -173,8 +192,11 @@ describe.skipIf(!databaseUrl)('exclusive inventory holds', () => {
       { id, sender: `stock-second-${index.toString()}`, repo: otherRepository },
     ]);
     await Promise.all(contenders.map(({ id, sender, repo }) => select(repo, sender, [id])));
-    const results = await Promise.all(contenders.map(({ repo, sender }) => confirm(repo, sender)));
-    expect(results.filter(({ status }) => status === 'awaiting_payment')).toHaveLength(ids.length);
+    const results = await Promise.all(contenders.map(async ({ repo, sender }) => {
+      const request = await confirm(repo, sender);
+      return repo.approve(request.folio, 'admin', sender, configuration);
+    }));
+    expect(results.filter((result) => result === 'ok')).toHaveLength(ids.length);
     expect(await queryRows(pool, `
       SELECT article_id::text AS id, count(*)::int AS holds
       FROM whatsapp_reservation_items
@@ -182,24 +204,42 @@ describe.skipIf(!databaseUrl)('exclusive inventory holds', () => {
     `, [ids])).toEqual(expect.arrayContaining(ids.map((id) => ({ id, holds: 1 }))));
   });
 
-  it('can promote in an explicit chat turn but does not retry a failed acquisition for the same message', async () => {
+  it('serializes the per-sender limit only at approval, including reports under review', async () => {
+    const sender = 'limited-sender';
+    await select(repository, sender, [await article()]);
+    const first = await confirm(repository, sender, 'first-request');
+    await repository.cleanup(sender, () => Promise.resolve());
+    await select(repository, sender, [await article()]);
+    const second = await confirm(repository, sender, 'second-request');
+    const results = await Promise.all([
+      repository.approve(first.folio, 'admin', 'first', configuration),
+      otherRepository.approve(second.folio, 'admin', 'second', configuration),
+    ]);
+    expect(results.toSorted()).toEqual(['ACTIVE_LIMIT_REACHED', 'ok']);
+    const [winner, pending] = results[0] === 'ok' ? [first, second] : [second, first];
+    await pool.query(`
+      UPDATE whatsapp_reservation_orders SET status = 'payment_review', expires_at = clock_timestamp()
+      WHERE folio = $1
+    `, [winner.folio]);
+    expect(await repository.approve(pending.folio, 'admin', 'retry', configuration)).toBe('ACTIVE_LIMIT_REACHED');
+  });
+
+  it('only consults an owned folio and sends an approval to the original chat without a template', async () => {
     const id = await article();
     await select(repository, 'turn-holder', [id]);
-    const held = await confirm(repository, 'turn-holder');
-    await select(otherRepository, 'turn-waiter', [id]);
-    const waiter = await confirm(otherRepository, 'turn-waiter');
-    const firstTurn = { senderId: 'turn-waiter', messageId: 'try-1' };
-    expect(await repository.checkWaitlistedOrder(waiter.folio, firstTurn, true))
-      .toMatchObject({ code: 'INSUFFICIENT_STOCK' });
-    await repository.resolve(held.folio, 'cancelled', 'turn-holder', 'cancel', 'turn-holder');
-    expect(await repository.checkWaitlistedOrder(waiter.folio, firstTurn, true))
-      .toMatchObject({ code: 'INSUFFICIENT_STOCK' });
-    const nextTurn = { ...firstTurn, messageId: 'try-2' };
-    expect(await repository.checkWaitlistedOrder(waiter.folio, nextTurn, true))
-      .toMatchObject({ order: { status: 'awaiting_payment', folio: waiter.folio } });
-    const sent = vi.fn();
-    expect(await repository.dispatchPaymentNotice(waiter.folio, 'turn', sent, firstTurn)).toBe(false);
-    expect(await repository.dispatchPaymentNotice(waiter.folio, 'turn', sent, nextTurn)).toBe(true);
-    expect(sent).toHaveBeenCalledTimes(1);
+    const outcome = await repository.advance('turn-holder', 'chat-confirm', 'confirm', null, {
+      ...profile, deliveryDestination: '525522334455', receivedAt: new Date(),
+    });
+    if (outcome?.kind !== 'confirmed') throw new Error('Missing request');
+    const { folio } = outcome.order;
+    expect(await repository.checkOrder(folio, 'turn-outsider')).toBeNull();
+    expect(await repository.checkOrder(folio, 'turn-holder')).toMatchObject({ order: { status: 'pending' } });
+    expect(await repository.approve(folio, 'admin', 'chat', {
+      loadMessages: configuration.loadMessages,
+    })).toBe('ok');
+    const messages = { sendTemplate: vi.fn(), sendReservationNotice: vi.fn() };
+    await processReservationJobs(repository, messages, vi.fn());
+    expect(messages.sendReservationNotice).toHaveBeenCalledWith('525522334455',
+      expect.stringContaining(`Folio ${folio}» en el pie.`));
   });
 });

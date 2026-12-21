@@ -1,34 +1,46 @@
 import type { PostgresWhatsAppReservationRepository } from './postgres-whatsapp-reservation-repository.js';
 import { paymentNoticeParameters } from './whatsapp-reservation.service.js';
-import type { WhatsAppMessageService } from '../whatsapp/whatsapp-message.service.js';
+import { WhatsAppRequestRejected, type WhatsAppMessageService } from '../whatsapp/whatsapp-message.service.js';
 
-export interface ReservationPaymentConfiguration {
-  readonly bankInstructions: string;
-  readonly template?: { readonly name: string; readonly language: string };
+type NoticeSender = Pick<WhatsAppMessageService, 'sendTemplate' | 'sendReservationNotice'>;
+
+export async function sendReservationApproval(
+  repository: PostgresWhatsAppReservationRepository, messages: NoticeSender, folio: string,
+): Promise<void> {
+  await repository.dispatchPaymentNotice(folio, async (notice) => {
+    const [reference, articles, amount, deadline] = paymentNoticeParameters(notice);
+    try {
+      if (notice.channel === 'chat' && notice.chat_open) {
+        await messages.sendReservationNotice(notice.destination, [
+          notice.introduction,
+          `Apartado ${reference}: ${articles}.`,
+          `Total: $${amount} MXN.`,
+          `Paga antes de ${deadline} (hora de Ciudad de México).`,
+          notice.bank_instructions,
+          `Envía una imagen o PDF antes del vencimiento con «Folio ${reference}» en el pie.`,
+        ].filter(Boolean).join('\n'));
+      } else if (notice.template_destination && notice.template_name && notice.template_language) {
+        await messages.sendTemplate(notice.template_destination, notice.template_name, notice.template_language, [
+          reference, articles.replace(/\s+/g, ' '), amount, deadline, notice.bank_instructions.replace(/\s+/g, ' '),
+        ]);
+      } else {
+        return 'failed';
+      }
+      return 'sent';
+    } catch (error) {
+      if (error instanceof WhatsAppRequestRejected) return 'failed';
+      throw error;
+    }
+  });
 }
 
 export async function processReservationJobs(
   repository: PostgresWhatsAppReservationRepository,
-  messages: Pick<WhatsAppMessageService, 'sendTemplate'>,
-  onSendFailure: (folio: string, error: unknown) => void,
-  payments?: ReservationPaymentConfiguration,
+  messages: NoticeSender,
+  onSendFailure: (folio: string) => void,
 ): Promise<void> {
   await repository.expireBatch();
-  if (!payments?.template) return;
-  const { name, language } = payments.template;
-  const dispatch = async (folio: string) => {
-    try {
-      await repository.dispatchPaymentNotice(folio, 'template', (notice) => {
-        if (!notice.phone_number) throw new Error('Missing recipient for payment template');
-        return messages.sendTemplate(notice.phone_number, name, language, [
-          ...paymentNoticeParameters(notice), payments.bankInstructions,
-        ]);
-      });
-    } catch (error) {
-      onSendFailure(folio, error);
-    }
-  };
-
-  for (const { folio } of await repository.pendingTemplateNotices()) await dispatch(folio);
-  for await (const folio of repository.promoteWaitlist()) await dispatch(folio);
+  for (const { folio } of await repository.pendingNotices()) {
+    await sendReservationApproval(repository, messages, folio).catch(() => { onSendFailure(folio); });
+  }
 }

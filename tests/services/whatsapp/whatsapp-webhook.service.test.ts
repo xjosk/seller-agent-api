@@ -84,6 +84,21 @@ describe('WhatsAppWebhookService', () => {
     expect(clock).toHaveBeenCalledTimes(1);
   });
 
+  it('routes a delayed payment attachment to the report handler without involving the conversation', async () => {
+    const messageHandler = vi.fn<WhatsAppMessageHandler>();
+    const handle = vi.fn().mockResolvedValue(true);
+    const service = new WhatsAppWebhookService(messageHandler, { handle });
+    const [entry] = messageBatch(-180).entry;
+    const [change] = entry?.changes ?? [];
+    const [message] = change?.value.messages ?? [];
+    if (!change || !message) throw new Error('Missing message fixture');
+    change.value.messages = [{ ...message, type: 'document', document: { id: '123', caption: 'Folio 42' } }];
+    const result = await service.process({ object: 'whatsapp_business_account', entry: [{ ...entry, changes: [change], id: '1' }] });
+    expect(result.messagesProcessed).toBe(1);
+    expect(handle).toHaveBeenCalledWith(expect.objectContaining({ type: 'document' }));
+    expect(messageHandler).not.toHaveBeenCalled();
+  });
+
   it('acknowledges status updates without treating them as incoming messages', async () => {
     const messageHandler = vi.fn<WhatsAppMessageHandler>();
     const service = new WhatsAppWebhookService(messageHandler);

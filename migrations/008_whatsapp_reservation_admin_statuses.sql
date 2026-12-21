@@ -1,13 +1,11 @@
 ALTER TABLE whatsapp_reservation_orders
   ADD CONSTRAINT whatsapp_reservation_orders_status_check
-    CHECK (status IN ('pending', 'waitlisted', 'awaiting_payment', 'payment_review', 'confirmed', 'expired', 'cancelled')),
+    CHECK (status IN ('pending', 'awaiting_payment', 'payment_review', 'confirmed', 'expired', 'cancelled')),
   ADD CHECK (status NOT IN ('awaiting_payment', 'payment_review', 'expired') OR expires_at IS NOT NULL),
   ADD CHECK ((status = 'cancelled') = (cancelled_at IS NOT NULL AND cancellation_reason IS NOT NULL));
 
 CREATE INDEX whatsapp_reservation_orders_expiry_idx
   ON whatsapp_reservation_orders (status, expires_at, folio);
-CREATE INDEX whatsapp_reservation_orders_queue_idx
-  ON whatsapp_reservation_orders (created_at, folio) WHERE status = 'waitlisted';
 
 CREATE TABLE whatsapp_reservation_items (
   folio BIGINT NOT NULL REFERENCES whatsapp_reservation_orders,
@@ -51,24 +49,23 @@ CREATE TABLE whatsapp_reservation_transitions (
   PRIMARY KEY (folio, operation_id, to_status)
 );
 
-CREATE TABLE whatsapp_reservation_promotion_turns (
-  folio BIGINT NOT NULL REFERENCES whatsapp_reservation_orders,
-  message_id TEXT NOT NULL,
-  acquired BOOLEAN NOT NULL,
-  PRIMARY KEY (folio, message_id)
-);
-
 CREATE TABLE whatsapp_reservation_outbox (
   folio BIGINT NOT NULL REFERENCES whatsapp_reservation_orders,
   event_type TEXT NOT NULL CHECK (event_type = 'payment_authorized'),
   amount_mxn NUMERIC(12,2) NOT NULL CHECK (amount_mxn > 0),
-  channel TEXT NOT NULL CHECK (channel IN ('turn', 'template')),
-  turn_message_id TEXT,
+  channel TEXT NOT NULL CHECK (channel IN ('chat', 'template')),
+  destination TEXT NOT NULL CHECK (btrim(destination) <> ''),
+  bank_instructions TEXT NOT NULL CHECK (btrim(bank_instructions) <> ''),
+  introduction TEXT,
+  template_name TEXT,
+  template_language TEXT,
+  template_destination TEXT,
   delivery_state TEXT NOT NULL DEFAULT 'pending'
-    CHECK (delivery_state IN ('pending', 'uncertain', 'sent', 'skipped')),
+    CHECK (delivery_state IN ('pending', 'uncertain', 'sent', 'skipped', 'failed')),
   created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
   PRIMARY KEY (folio, event_type),
-  CHECK ((channel = 'turn') = (turn_message_id IS NOT NULL))
+  CHECK (num_nonnulls(template_destination, template_name, template_language) IN (0, 3)),
+  CHECK (channel <> 'template' OR template_destination IS NOT NULL)
 );
 
 CREATE INDEX whatsapp_reservation_outbox_pending_idx

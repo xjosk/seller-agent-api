@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
+import sharp from 'sharp';
 import request from 'supertest';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../../src/app.js';
@@ -7,19 +8,22 @@ import type { Reservation, ReservationPage, ReservationStatus } from '../../src/
 import type { AdminAuthenticationResult, AdminAuthService } from '../../src/services/auth/admin-auth.service.js';
 import { createPostgresPool, queryRows, type PostgresPool } from '../../src/services/database/postgres-database.js';
 import { PostgresReservationAdminRepository } from '../../src/services/reservations/postgres-reservation-admin-repository.js';
-import {
-  ReservationAdministrationService, type ReservationAuditEvent,
-} from '../../src/services/reservations/reservation-administration.service.js';
+import { PostgresWhatsAppReservationRepository } from '../../src/services/reservations/postgres-whatsapp-reservation-repository.js';
+import { S3PaymentEvidence } from '../../src/services/reservations/s3-payment-evidence.js';
+import { sendReservationApproval } from '../../src/services/reservations/whatsapp-reservation-jobs.js';
+import { WhatsAppMessageService } from '../../src/services/whatsapp/whatsapp-message.service.js';
+import { WhatsAppPaymentReportService } from '../../src/services/whatsapp/whatsapp-payment-report.service.js';
+import { postWhatsAppMessage } from '../helpers/webhook-test.helper.js';
 
 const databaseUrl = process.env['TEST_DATABASE_URL'];
 const endpoint = '/api/admin/reservations';
 const pending = 'pending';
 const actor = 'integration-admin@example.com';
 const timestamp = '2026-12-20T12:00:00.000Z';
+const evidenceBucket = process.env['TEST_RESERVATION_EVIDENCE_BUCKET'];
 
 describe.skipIf(!databaseUrl)('reservation administration with PostgreSQL', () => {
   const namespace = `reservation_admin_${randomUUID().replaceAll('-', '')}`;
-  const audit = vi.fn<(event: ReservationAuditEvent) => void>();
   let pool: PostgresPool;
   let cleanup: (() => Promise<void>) | undefined;
   let app: ReturnType<typeof createApp>;
@@ -51,8 +55,37 @@ describe.skipIf(!databaseUrl)('reservation administration with PostgreSQL', () =
     return row.folio;
   }
 
-  function patch(folio: string, status: string) {
-    return request(app).patch(`${endpoint}/${folio}/status`).send({ status });
+  function cancel(folio: string, operationId = randomUUID()) {
+    return request(app).post(`${endpoint}/${folio}/cancel`).send({ operationId, reason: 'Pedido cancelado' });
+  }
+
+  function confirm(folio: string, paymentId: string, operationId = randomUUID(), amount = '100.00') {
+    return request(app).post(`${endpoint}/${folio}/confirm`).send({
+      operationId, paymentId, amount, currency: 'MXN', bankTransactionId: 'bank-movement',
+    });
+  }
+
+  async function payable(articleId: string) {
+    const folio = await order([articleId]);
+    await pool.query(`
+      UPDATE whatsapp_reservation_orders SET status = 'awaiting_payment',
+        expires_at = clock_timestamp() + interval '5 minutes' WHERE folio = $1
+    `, [folio]);
+    await pool.query(`
+      INSERT INTO whatsapp_reservation_items (folio, article_id, article_name, unit_price_mxn, cell_phone_id)
+      VALUES ($1, $2, 'Modelo', 100, $2)
+    `, [folio, articleId]);
+    return folio;
+  }
+
+  async function report(folio: string, messageId = randomUUID(), key = randomUUID()) {
+    const repository = new PostgresWhatsAppReservationRepository(pool);
+    const result = await repository.record({ folio, messageId, senderId: 'without-contact' }, key, 'image/png');
+    const [payment] = await queryRows<{ id: string }>(pool, `
+      SELECT id::text FROM whatsapp_reservation_payments WHERE message_id = $1
+    `, [messageId]);
+    if (!result || !payment) throw new Error('Missing report');
+    return { ...result, id: payment.id };
   }
 
   async function detail(folio: string): Promise<Reservation> {
@@ -85,26 +118,34 @@ describe.skipIf(!databaseUrl)('reservation administration with PostgreSQL', () =
     await migrate('006_whatsapp_reservations.sql');
     await migrate('007_whatsapp_sender_profiles.sql');
     await migrate('008_whatsapp_reservation_admin_statuses.sql');
+    await migrate('010_whatsapp_reservation_payments.sql');
     await pool.query(`
       INSERT INTO whatsapp_senders (whatsapp_sender_id, display_name, phone_number, meta_user_id)
       VALUES ('without-contact', NULL, NULL, NULL), ('with-contact', 'Cliente', '525598765432', 'internal')
     `);
     legacyFolio = await order([await article()], undefined, 'with-contact');
     const authentication = { authenticate: () => Promise.resolve(auth) } as unknown as AdminAuthService;
+    const repository = new PostgresReservationAdminRepository(pool);
+    const operations = new PostgresWhatsAppReservationRepository(pool);
     app = createApp({
       whatsApp: { verifyToken: 'test', appSecret: 'test' },
       reservationAdmin: {
         authentication,
-        administration: new ReservationAdministrationService(
-          new PostgresReservationAdminRepository(pool), () => new Date(timestamp), audit,
-        ),
+        administration: repository,
+        payments: {
+          repository: operations,
+          approve: operations.approve.bind(operations),
+          approvalConfiguration: { loadMessages: () => Promise.resolve({ bankInstructions: 'Datos de prueba' }) },
+          evidenceMetadata: repository,
+          receivingAccountId: 'bank',
+          evidenceStorage: { download: () => Promise.resolve(Buffer.from('private evidence')) },
+        },
       },
     });
   });
 
   beforeEach(() => {
     auth = { status: 'authenticated', actor };
-    audit.mockClear();
   });
 
   afterAll(() => cleanup?.());
@@ -117,7 +158,7 @@ describe.skipIf(!databaseUrl)('reservation administration with PostgreSQL', () =
     expect(await detail(legacyFolio)).toMatchObject({
       status: pending, displayName: 'Cliente', phoneNumber: '525598765432',
     });
-    expect(await detail(first)).toEqual({
+    expect(await detail(first)).toMatchObject({
       folio: first, status: pending, createdAt: timestamp, articleIds: [id],
       articleNames: [`Nombre histórico ${id}`], displayName: null, phoneNumber: null,
     });
@@ -138,25 +179,29 @@ describe.skipIf(!databaseUrl)('reservation administration with PostgreSQL', () =
       await request(app).get(endpoint).expect(code);
       await request(app).get(`${endpoint}/statuses`).expect(code);
       await request(app).get(`${endpoint}/${legacyFolio}`).expect(code);
-      await patch(legacyFolio, 'confirmed').expect(code);
+      await confirm(legacyFolio, '1').expect(code);
+      await cancel(legacyFolio).expect(code);
+      await request(app).get(`${endpoint}/${legacyFolio}/payments/1/evidence`).expect(code);
+      for (const action of ['approve', 'reject', 'reconcile']) {
+        await request(app).post(`${endpoint}/${legacyFolio}/${action}`).expect(code);
+      }
     }
     auth = { status: 'authenticated', actor };
     const catalog = await request(app).get(`${endpoint}/statuses`).expect(200);
     expect(catalog.body).toEqual({ statuses: [
-      { value: pending, label: 'Pendiente' },
-      { value: 'waitlisted', label: 'En lista de espera' },
-      { value: 'awaiting_payment', label: 'Pendiente de pago' },
+      { value: pending, label: 'Pendiente de aprobación' },
+      { value: 'awaiting_payment', label: 'Esperando comprobante' },
       { value: 'payment_review', label: 'Pago en revisión' },
-      { value: 'confirmed', label: 'Confirmada' },
+      { value: 'confirmed', label: 'Venta confirmada' },
       { value: 'expired', label: 'Vencida' },
       { value: 'cancelled', label: 'Cancelada' },
     ] });
     await request(app).get(endpoint).query({ pageSize: 101 }).expect(400);
     await request(app).get(`${endpoint}/9223372036854775808`).expect(400);
     await request(app).get(`${endpoint}/9223372036854775807`).expect(404);
-    await patch('9223372036854775807', 'confirmed').expect(404);
-    await patch(legacyFolio, 'unavailable').expect(400);
-    await request(app).patch(`${endpoint}/${legacyFolio}/status`).send({ status: 'confirmed', extra: true }).expect(400);
+    await confirm('9223372036854775807', '1').expect(404);
+    await confirm(legacyFolio, '0').expect(400);
+    await request(app).patch(`${endpoint}/${legacyFolio}/status`).send({ status: 'confirmed' }).expect(404);
     await request(app).post(endpoint).expect(404);
     await request(app).patch(`${endpoint}/${legacyFolio}`).expect(404);
     await request(app).delete(`${endpoint}/${legacyFolio}`).expect(404);
@@ -166,21 +211,39 @@ describe.skipIf(!databaseUrl)('reservation administration with PostgreSQL', () =
     const selected = await article();
     const target = await order([selected]);
     const overlapping = await order([selected]);
-    await patch(target, 'confirmed').expect(409);
+    await confirm(target, '1').expect(404);
     expect(await inventory([selected])).toEqual(['available']);
     expect((await detail(target)).status).toBe(pending);
     expect((await detail(overlapping)).status).toBe(pending);
-    expect(audit).toHaveBeenCalledWith(expect.objectContaining({ result: 'conflict', currentStatus: pending }));
+  });
+
+  it('approves through the administrative route and returns the queued notice and frozen amount', async () => {
+    const id = await article();
+    const target = await order([id]);
+    const operationId = randomUUID();
+    const approve = () => request(app).post(`${endpoint}/${target}/approve`).send({ operationId });
+    await approve().expect(409, { error: 'NOTICE_UNAVAILABLE' });
+    expect(await detail(target)).toMatchObject({ status: pending, expiresAt: null, noticeStatus: null });
+    await pool.query(`
+      UPDATE whatsapp_reservation_orders SET delivery_destination = '525512345678',
+        confirmation_received_at = clock_timestamp() WHERE folio = $1
+    `, [target]);
+    const first = await approve().expect(200);
+    expect(typeof (first.body as Reservation).expiresAt).toBe('string');
+    expect(first.body).toMatchObject({
+      status: 'awaiting_payment', noticeStatus: 'pending', amount: '100.00',
+    });
+    await approve().expect(200, first.body as object);
   });
 
   it('cancels without inventory changes and rejects transitions between final states', async () => {
     const id = await article();
     const target = await order([id]);
     const other = await order([id]);
-    await patch(target, 'cancelled').expect(200);
-    await patch(target, 'cancelled').expect(200);
-    const conflict = await patch(target, 'confirmed').expect(409);
-    expect(conflict.body).toMatchObject({ currentStatus: 'cancelled' });
+    const operationId = randomUUID();
+    await cancel(target, operationId).expect(200);
+    await cancel(target, operationId).expect(200);
+    await cancel(target).expect(409, { error: 'INVALID_TRANSITION' });
     expect((await detail(other)).status).toBe(pending);
     expect(await inventory([id])).toEqual(['available']);
   });
@@ -194,13 +257,192 @@ describe.skipIf(!databaseUrl)('reservation administration with PostgreSQL', () =
       CHECK (to_status <> 'cancelled') NOT VALID
     `);
     try {
-      await patch(target, 'cancelled').expect(500);
+      await cancel(target).expect(500);
       expect(await inventory([id])).toEqual(['available']);
       expect((await detail(target)).status).toBe(pending);
       expect((await detail(other)).status).toBe(pending);
-      expect(audit).toHaveBeenCalledWith(expect.objectContaining({ result: 'failed' }));
     } finally {
       await pool.query('ALTER TABLE whatsapp_reservation_transitions DROP CONSTRAINT force_review_failure');
     }
+  });
+
+  it('deduplicates reports, preserves review after expiration and serializes concurrent confirmations', async () => {
+    const id = await article();
+    const folio = await payable(id);
+    const messageId = randomUUID();
+    const first = await report(folio, messageId);
+    expect(first.outcome).toBe('payment_review');
+    expect(await report(folio, messageId)).toEqual(first);
+    await pool.query('UPDATE whatsapp_reservation_orders SET expires_at = clock_timestamp() WHERE folio = $1', [folio]);
+    await new PostgresWhatsAppReservationRepository(pool).expireBatch();
+    await cancel(folio).expect(409);
+    const additional = await report(folio);
+    expect(additional.outcome).toBe('reconciliation_required');
+    await confirm(folio, additional.id).expect(409, { error: 'INVALID_TRANSITION' });
+    await request(app).post(`${endpoint}/${folio}/reconcile`).send({
+      operationId: randomUUID(), paymentId: additional.id, reason: 'Reporte adicional',
+    }).expect(200);
+    await confirm(folio, first.id, randomUUID(), '99.99').expect(409);
+    expect((await detail(folio)).status).toBe('payment_review');
+    await request(app).get(`${endpoint}/${folio}/payments/${first.id}/evidence`)
+      .expect(200).expect('Cache-Control', 'private, no-store');
+    const operationId = randomUUID();
+    await Promise.all([confirm(folio, first.id, operationId).expect(200), confirm(folio, first.id, operationId).expect(200)]);
+    expect(await inventory([id])).toEqual(['sold']);
+    expect((await detail(folio)).payments?.[0]?.status).toBe('verified');
+    const otherId = await article();
+    const other = await payable(otherId);
+    const second = await report(other);
+    await confirm(other, second.id).expect(409, { error: 'PAYMENT_ALREADY_USED' });
+    expect(await inventory([otherId])).toEqual(['available']);
+  });
+
+  it('records a report racing expiration without taking inventory', async () => {
+    const id = await article();
+    const folio = await payable(id);
+    await pool.query('UPDATE whatsapp_reservation_orders SET expires_at = clock_timestamp() WHERE folio = $1', [folio]);
+    const [entry] = await Promise.all([report(folio), new PostgresWhatsAppReservationRepository(pool).expireBatch()]);
+    expect(entry.outcome).toBe('reconciliation_required');
+    expect((await detail(folio)).status).toBe('expired');
+    expect(await inventory([id])).toEqual(['available']);
+    await confirm(folio, entry.id).expect(409, { error: 'RESERVATION_EXPIRED' });
+    const queue = await request(app).get(endpoint).query({ queue: 'reconciliation' }).expect(200);
+    expect(queue.body).toMatchObject({ reservations: [expect.objectContaining({ folio })] });
+  });
+
+  it.skipIf(!evidenceBucket)('sends the approval and stores webhook evidence privately in MinIO', async () => {
+    const storageEndpoint = process.env['TEST_S3_ENDPOINT'];
+    const accessKeyId = process.env['TEST_S3_ACCESS_KEY_ID'];
+    const secretAccessKey = process.env['TEST_S3_SECRET_ACCESS_KEY'];
+    if (!evidenceBucket || !storageEndpoint || !accessKeyId || !secretAccessKey) {
+      throw new Error('Private evidence integration requires the TEST_S3 endpoint and application credentials');
+    }
+    const evidence = new S3PaymentEvidence({
+      bucket: evidenceBucket, endpoint: storageEndpoint, accessKeyId, secretAccessKey,
+      region: process.env['TEST_S3_REGION'] ?? 'us-east-1',
+    });
+    const bytes = await sharp({ create: { width: 1, height: 1, channels: 3, background: '#000000' } }).png().toBuffer();
+    const transport = vi.fn<typeof fetch>((input) => {
+      const url = input instanceof URL ? input : new URL(typeof input === 'string' ? input : input.url);
+      if (url.pathname.endsWith('/123')) {
+        return Promise.resolve(Response.json({ url: 'https://lookaside.fbsbx.com/payment-test' }));
+      }
+      if (url.hostname === 'lookaside.fbsbx.com') return Promise.resolve(new Response(new Uint8Array(bytes)));
+      if (url.pathname.endsWith('/messages')) return Promise.resolve(Response.json({ messages: [{ id: 'test-reply' }] }));
+      throw new Error('Unexpected WhatsApp request');
+    });
+    const messages = new WhatsAppMessageService({
+      accessToken: 'test-token', phoneNumberId: 'test-sender', graphApiVersion: 'v27.0',
+    }, transport);
+    const operations = new PostgresWhatsAppReservationRepository(pool);
+    const administration = new PostgresReservationAdminRepository(pool);
+    const integrationApp = createApp({
+      whatsApp: { verifyToken: 'test', appSecret: 'test' },
+      whatsAppPaymentReports: new WhatsAppPaymentReportService(messages, operations, evidence),
+      reservationAdmin: {
+        administration,
+        authentication: { authenticate: () => Promise.resolve(auth) } as unknown as AdminAuthService,
+        payments: {
+          repository: operations, approve: operations.approve.bind(operations),
+          approvalConfiguration: { loadMessages: () => Promise.resolve({ bankInstructions: 'Datos de prueba' }) },
+          evidenceMetadata: administration, evidenceStorage: evidence,
+        },
+      },
+    });
+    const id = await article();
+    const sender = 'MX.123456789';
+    await operations.advance(sender, 'test-selection', null, [id]);
+    const outcome = await operations.advance(sender, 'test-confirmation', 'confirm', null, {
+      displayName: null, metaUserId: sender, phoneNumber: null, deliveryDestination: sender, receivedAt: new Date(),
+    });
+    if (outcome?.kind !== 'confirmed') throw new Error('Missing request');
+    const { folio } = outcome.order;
+    await request(integrationApp).post(`${endpoint}/${folio}/approve`).send({ operationId: randomUUID() }).expect(200);
+    await sendReservationApproval(operations, messages, folio);
+    const notice = transport.mock.calls[0]?.[1]?.body;
+    if (typeof notice !== 'string') throw new Error('Missing WhatsApp payload');
+    const sent = JSON.parse(notice) as { recipient: string; type: string; text: { body: string } };
+    expect(sent).toMatchObject({ recipient: sender, type: 'text' });
+    expect(sent.text.body).toContain(`Folio ${folio}»`);
+
+    const receipt = {
+      id: randomUUID(), type: 'image', from_user_id: sender, timestamp: String(Math.floor(Date.now() / 1000)),
+      image: { id: '123', caption: `Folio ${folio}` },
+    };
+    let stored: Awaited<ReturnType<typeof administration.evidence>>;
+    try {
+      await postWhatsAppMessage(integrationApp, 'test', receipt).expect(200);
+      await postWhatsAppMessage(integrationApp, 'test', receipt).expect(200);
+      const reservation = await administration.findByFolio(folio);
+      const payment = reservation?.payments?.[0];
+      expect(reservation).toMatchObject({ status: 'payment_review', noticeStatus: 'sent' });
+      expect(reservation?.payments).toHaveLength(1);
+      if (!payment) throw new Error('Missing test payment');
+      stored = await administration.evidence(folio, payment.id);
+      if (!stored) throw new Error('Missing test evidence');
+      const anonymous = await fetch(`${storageEndpoint}/${evidenceBucket}/${stored.key}`);
+      expect(anonymous.status).toBe(403);
+      const path = `${endpoint}/${folio}/payments/${payment.id}/evidence`;
+      auth = { status: 'forbidden' };
+      await request(integrationApp).get(path).expect(403);
+      auth = { status: 'authenticated', actor };
+      const downloaded = await request(integrationApp).get(path).expect(200).expect('Content-Type', 'image/png');
+      expect(downloaded.body).toEqual(bytes);
+    } finally {
+      if (stored) {
+        await evidence.delete(stored.key);
+        await expect(evidence.download(stored.key)).rejects.toThrow();
+      }
+    }
+  });
+
+  it('rolls back a verified payment and inventory update if sale auditing fails', async () => {
+    const id = await article();
+    const folio = await payable(id);
+    const payment = await report(folio);
+    await pool.query(`
+      ALTER TABLE whatsapp_reservation_transitions ADD CONSTRAINT force_sale_audit_failure
+      CHECK (to_status <> 'confirmed') NOT VALID
+    `);
+    try {
+      await request(app).post(`${endpoint}/${folio}/confirm`).send({
+        operationId: randomUUID(), paymentId: payment.id, amount: '100', currency: 'MXN',
+        receivingAccountId: 'bank', bankTransactionId: randomUUID(),
+      }).expect(500);
+      expect(await detail(folio)).toMatchObject({
+        status: 'payment_review', payments: [{ status: 'reported', bankTransactionId: null }],
+      });
+      expect(await inventory([id])).toEqual(['available']);
+    } finally {
+      await pool.query('ALTER TABLE whatsapp_reservation_transitions DROP CONSTRAINT force_sale_audit_failure');
+    }
+    const additional = await report(folio);
+    await request(app).post(`${endpoint}/${folio}/reconcile`).send({
+      operationId: randomUUID(), paymentId: additional.id, reason: 'Reporte adicional',
+    }).expect(200);
+    const repository = new PostgresWhatsAppReservationRepository(pool);
+    expect(await repository.availability([id])).toEqual([]);
+    const rejection = {
+      operationId: randomUUID(), paymentId: payment.id, reason: 'No se encontró un abono acreditado',
+    };
+    await pool.query(`
+      ALTER TABLE whatsapp_reservation_transitions ADD CONSTRAINT force_rejection_audit_failure
+      CHECK (to_status <> 'cancelled') NOT VALID
+    `);
+    try {
+      await request(app).post(`${endpoint}/${folio}/reject`).send(rejection).expect(500);
+      expect(await detail(folio)).toMatchObject({ status: 'payment_review', payments: [
+        { status: 'reported' }, { status: 'rejected' },
+      ] });
+      expect(await repository.availability([id])).toEqual([]);
+    } finally {
+      await pool.query('ALTER TABLE whatsapp_reservation_transitions DROP CONSTRAINT force_rejection_audit_failure');
+    }
+    await request(app).post(`${endpoint}/${folio}/reject`).send(rejection).expect(200);
+    await request(app).post(`${endpoint}/${folio}/reject`).send(rejection).expect(200);
+    expect(await detail(folio)).toMatchObject({ status: 'cancelled', payments: [
+      { status: 'rejected', reason: rejection.reason }, { status: 'rejected' },
+    ] });
+    expect(await repository.availability([id])).toEqual([id]);
   });
 });

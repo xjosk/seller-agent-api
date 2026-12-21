@@ -1,5 +1,10 @@
 import { z } from 'zod';
 
+const whatsAppAttachmentSchema = z.object({
+  id: z.string().regex(/^\d+$/),
+  caption: z.string().optional(),
+});
+
 const whatsAppMessageSchema = z.object({
   from: z.string().min(1).optional(),
   from_user_id: z.string().min(1).optional(),
@@ -7,6 +12,8 @@ const whatsAppMessageSchema = z.object({
   timestamp: z.string().regex(/^\d+$/),
   type: z.string().min(1),
   text: z.object({ body: z.string() }).optional(),
+  image: whatsAppAttachmentSchema.optional(),
+  document: whatsAppAttachmentSchema.optional(),
 });
 
 const whatsAppContactSchema = z.object({
