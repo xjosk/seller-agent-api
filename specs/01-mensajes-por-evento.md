@@ -1,6 +1,6 @@
 # SPEC 01 — Mensajes personalizados por evento
 
-> **Estado:** Aprobado  
+> **Estado:** Aprobadow  
 > **Fecha:** 2026-12-21  
 > **Objetivo:** Permitir que la administración personalice los mensajes de WhatsApp del saludo, la aprobación del apartado y la confirmación del pago desde una sola pantalla.
 
