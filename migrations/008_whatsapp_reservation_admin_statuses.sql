@@ -51,21 +51,15 @@ CREATE TABLE whatsapp_reservation_transitions (
 
 CREATE TABLE whatsapp_reservation_outbox (
   folio BIGINT NOT NULL REFERENCES whatsapp_reservation_orders,
-  event_type TEXT NOT NULL CHECK (event_type = 'payment_authorized'),
+  event_type TEXT NOT NULL CHECK (event_type IN ('payment_authorized', 'payment_confirmed')),
   amount_mxn NUMERIC(12,2) NOT NULL CHECK (amount_mxn > 0),
-  channel TEXT NOT NULL CHECK (channel IN ('chat', 'template')),
-  destination TEXT NOT NULL CHECK (btrim(destination) <> ''),
-  bank_instructions TEXT NOT NULL CHECK (btrim(bank_instructions) <> ''),
-  introduction TEXT,
-  template_name TEXT,
-  template_language TEXT,
-  template_destination TEXT,
+  destination TEXT CHECK (btrim(destination) <> ''),
+  custom_text TEXT CHECK (btrim(custom_text) <> ''),
+  chat_received_at TIMESTAMPTZ,
   delivery_state TEXT NOT NULL DEFAULT 'pending'
     CHECK (delivery_state IN ('pending', 'uncertain', 'sent', 'skipped', 'failed')),
   created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
-  PRIMARY KEY (folio, event_type),
-  CHECK (num_nonnulls(template_destination, template_name, template_language) IN (0, 3)),
-  CHECK (channel <> 'template' OR template_destination IS NOT NULL)
+  PRIMARY KEY (folio, event_type)
 );
 
 CREATE INDEX whatsapp_reservation_outbox_pending_idx

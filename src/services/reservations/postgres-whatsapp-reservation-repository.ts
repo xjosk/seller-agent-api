@@ -26,20 +26,23 @@ interface ReservationOrder {
   readonly amount_mxn: string | null;
 }
 
-export interface PaymentNotice {
+export type PaymentNoticeEvent = 'payment_authorized' | 'payment_confirmed';
+
+interface NoticeDelivery {
   folio: string;
+  destination: string | null;
+  custom_text: string | null;
+  chat_open: boolean;
+}
+
+export interface PaymentNotice extends NoticeDelivery {
+  event_type: 'payment_authorized';
   article_names: string[];
   expires_at: Date;
   amount_mxn: string;
-  channel: 'chat' | 'template';
-  destination: string;
-  bank_instructions: string;
-  introduction: string | null;
-  template_name: string | null;
-  template_language: string | null;
-  template_destination: string | null;
-  chat_open: boolean;
 }
+
+type ReservationNotice = PaymentNotice | (NoticeDelivery & { event_type: 'payment_confirmed' });
 
 interface Confirmation {
   readonly article_ids: string[];
@@ -151,14 +154,13 @@ export type PaymentDecisionResult =
   'ok' | 'not_found' | 'INVALID_TRANSITION' | 'PAYMENT_ALREADY_USED' | 'RESERVATION_EXPIRED';
 
 export interface ReservationApprovalConfiguration {
-  loadMessages(): Promise<{ bankInstructions: string; introduction?: string }>;
-  template?: { name: string; language: string };
+  loadMessages?(): Promise<string | undefined>;
   issue?: 'RECEIVING_ACCOUNT_UNAVAILABLE' | 'EVIDENCE_STORAGE_UNAVAILABLE';
 }
 
 export type ReservationApprovalResult = 'ok' | 'not_found' | 'INVALID_TRANSITION'
   | 'INSUFFICIENT_STOCK' | 'ACTIVE_LIMIT_REACHED' | 'PAYMENTS_DISABLED'
-  | 'BANK_INSTRUCTIONS_UNAVAILABLE' | 'NOTICE_UNAVAILABLE' | NonNullable<ReservationApprovalConfiguration['issue']>;
+  | NonNullable<ReservationApprovalConfiguration['issue']>;
 
 async function lockOrder(client: PoolClient, folio: string, senderId?: string) {
   const [selection] = await queryRows<{ article_ids: string[] }>(client, `
@@ -184,6 +186,7 @@ export class PostgresWhatsAppReservationRepository implements WhatsAppPaymentRep
   constructor(
     private readonly pool: PostgresPool, private readonly ttlMinutes = 15,
     private readonly activeLimit = Number.MAX_SAFE_INTEGER,
+    private readonly loadConfirmationMessages?: () => Promise<string | undefined>,
   ) {
     if (!Number.isSafeInteger(ttlMinutes) || ttlMinutes < 1 || ttlMinutes > 2147483647) {
       throw new Error('Reservation TTL must be a positive integer number of minutes');
@@ -203,13 +206,12 @@ export class PostgresWhatsAppReservationRepository implements WhatsAppPaymentRep
     folio: string, actor: string, requestId: string, configuration?: ReservationApprovalConfiguration,
   ): Promise<ReservationApprovalResult> {
     const operationId = `admin:${requestId}`;
-    const settings = configuration?.issue ? undefined : await configuration?.loadMessages().catch(() => undefined);
-    const bankInstructions = settings?.bankInstructions.trim();
+    const customText = configuration?.issue ? undefined : await configuration?.loadMessages?.();
     return retryTransaction(this.pool, async (client) => {
       const [candidate] = await queryRows<{
-        whatsapp_sender_id: string; delivery_destination: string | null; delivery_phone_number: string | null;
+        whatsapp_sender_id: string; delivery_destination: string | null;
       }>(client, `
-        SELECT whatsapp_sender_id, delivery_destination, delivery_phone_number
+        SELECT whatsapp_sender_id, delivery_destination
         FROM whatsapp_reservation_orders
         WHERE folio = $1
       `, [folio]);
@@ -227,19 +229,8 @@ export class PostgresWhatsAppReservationRepository implements WhatsAppPaymentRep
       if (!configuration) return 'PAYMENTS_DISABLED';
       if (configuration.issue) return configuration.issue;
 
-      if (!bankInstructions) return 'BANK_INSTRUCTIONS_UNAVAILABLE';
       const { now, acquired } = await acquisitionAvailability(client, order.articleIds, order.articles);
-      const [window] = await queryRows<{ open: boolean }>(client, `
-        SELECT confirmation_received_at > $2::timestamptz - interval '24 hours' AS open
-        FROM whatsapp_reservation_orders WHERE folio = $1
-      `, [folio, now]);
-      const chatDestination = isWhatsAppDestination(candidate.delivery_destination) ? candidate.delivery_destination : null;
-      const templateDestination = isWhatsAppDestination(candidate.delivery_phone_number)
-        ? candidate.delivery_phone_number : chatDestination;
-      const template = templateDestination ? configuration.template : undefined;
-      const chat = window?.open && chatDestination;
-      const destination = chat || (template ? templateDestination : null);
-      if (!destination) return 'NOTICE_UNAVAILABLE';
+      const destination = isWhatsAppDestination(candidate.delivery_destination) ? candidate.delivery_destination : null;
       if (!acquired) return 'INSUFFICIENT_STOCK';
       if (!await this.belowActiveLimit(client, candidate.whatsapp_sender_id, now)) return 'ACTIVE_LIMIT_REACHED';
 
@@ -250,13 +241,10 @@ export class PostgresWhatsAppReservationRepository implements WhatsAppPaymentRep
       await saveItems(client, folio, order.articles);
       await client.query(`
         INSERT INTO whatsapp_reservation_outbox
-          (folio, event_type, amount_mxn, channel, destination, bank_instructions,
-           introduction, template_name, template_language, template_destination)
-        SELECT $1, 'payment_authorized', sum(unit_price_mxn), $2, $3, $4, $5, $6, $7, $8
+          (folio, event_type, amount_mxn, destination, custom_text)
+        SELECT $1, 'payment_authorized', sum(unit_price_mxn), $2, $3
         FROM whatsapp_reservation_items WHERE folio = $1
-      `, [folio, chat ? 'chat' : 'template', destination, bankInstructions,
-        settings?.introduction?.trim() || null, template?.name ?? null, template?.language ?? null,
-        template ? templateDestination : null]);
+      `, [folio, destination, customText?.trim() || null]);
       await client.query(`
         INSERT INTO whatsapp_reservation_transitions
           (folio, operation_id, actor, occurred_at, reason, from_status, to_status)
@@ -282,7 +270,7 @@ export class PostgresWhatsAppReservationRepository implements WhatsAppPaymentRep
     `, [key])).length > 0;
   }
 
-  async record(identity: PaymentReportIdentity, evidenceKey: string, mediaType: EvidenceMediaType) {
+  async record(identity: PaymentReportIdentity, evidenceKey: string, mediaType: EvidenceMediaType, receivedAt?: Date) {
     const { folio, senderId, messageId } = identity;
     return retryTransaction(this.pool, async (client) => {
       const order = await lockOrder(client, folio, senderId);
@@ -292,10 +280,10 @@ export class PostgresWhatsAppReservationRepository implements WhatsAppPaymentRep
       const status = review ? 'reported' : 'reconciliation_required';
       const inserted = await client.query(`
         INSERT INTO whatsapp_reservation_payments
-          (folio, message_id, evidence_key, evidence_media_type, reported_at, report_outcome, status)
-        VALUES ($1, $2, $3, $4, $5, $6, $7)
+          (folio, message_id, evidence_key, evidence_media_type, reported_at, report_outcome, status, message_received_at)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, CASE WHEN $8::timestamptz IS NOT NULL THEN LEAST($8, $5) END)
         ON CONFLICT (message_id) DO NOTHING
-      `, [folio, messageId, evidenceKey, mediaType, order.now, outcome, status]);
+      `, [folio, messageId, evidenceKey, mediaType, order.now, outcome, status, receivedAt ?? null]);
       if (!inserted.rowCount) {
         const [existing] = await queryRows<{ outcome: ReportOutcome; evidenceKey: string }>(client, `
           SELECT report_outcome AS outcome, evidence_key AS "evidenceKey"
@@ -327,6 +315,7 @@ export class PostgresWhatsAppReservationRepository implements WhatsAppPaymentRep
     folio: string, actor: string, requestId: string, decision: PaymentDecision, receivingAccountId?: string,
   ): Promise<PaymentDecisionResult> {
     const operationId = `admin:${requestId}`;
+    const customText = decision.action === 'confirm' ? await this.loadConfirmationMessages?.() : undefined;
     try {
       return await retryTransaction(this.pool, async (client) => {
         const order = await lockOrder(client, folio);
@@ -395,7 +384,8 @@ export class PostgresWhatsAppReservationRepository implements WhatsAppPaymentRep
             await client.query(`UPDATE articles SET status = 'sold' WHERE id = ANY($1::bigint[])`, [order.articleIds]);
             await client.query(`
               UPDATE whatsapp_reservation_orders SET status = 'confirmed', confirmed_at = $2 WHERE folio = $1
-            `, [folio, order.now]);
+             `, [folio, order.now]);
+            await this.enqueuePaymentConfirmation(client, folio, decision.paymentId, decision.amount, customText);
           } else {
             closesOrder = decision.action === 'reject' && payment.status === 'reported' && order.status === 'payment_review';
             await client.query(`
@@ -434,6 +424,29 @@ export class PostgresWhatsAppReservationRepository implements WhatsAppPaymentRep
           error.constraint === 'whatsapp_reservation_payment_operations_pkey') return 'INVALID_TRANSITION';
       throw error;
     }
+  }
+
+  private async enqueuePaymentConfirmation(
+    client: PoolClient, folio: string, paymentId: string, amount: string, customText: string | undefined,
+  ) {
+    const [recipient] = await queryRows<{
+      delivery_destination: string | null; delivery_phone_number: string | null; whatsapp_sender_id: string;
+    }>(client, `
+      SELECT delivery_destination, delivery_phone_number, whatsapp_sender_id
+      FROM whatsapp_reservation_orders WHERE folio = $1
+    `, [folio]);
+    const destination = [
+      recipient?.delivery_destination, recipient?.delivery_phone_number, recipient?.whatsapp_sender_id,
+    ].find(isWhatsAppDestination) ?? null;
+    await client.query(`
+      INSERT INTO whatsapp_reservation_outbox
+        (folio, event_type, amount_mxn, destination, custom_text, chat_received_at)
+      SELECT orders.folio, 'payment_confirmed', $3, $4, $5,
+        GREATEST(payment.message_received_at, orders.confirmation_received_at)
+      FROM whatsapp_reservation_orders AS orders
+      JOIN whatsapp_reservation_payments AS payment USING (folio)
+      WHERE orders.folio = $1 AND payment.id = $2
+    `, [folio, paymentId, amount, destination, customText?.trim() || null]);
   }
 
   async availability(ids: readonly string[], database: PostgresPool | PoolClient = this.pool): Promise<readonly string[]> {
@@ -576,38 +589,41 @@ export class PostgresWhatsAppReservationRepository implements WhatsAppPaymentRep
     return order ? acquisitionOutcome(order, false) : null;
   }
 
-  async pendingNotices(limit = 50): Promise<readonly { folio: string }[]> {
-    return queryRows<{ folio: string }>(this.pool, `
-      SELECT folio::text FROM whatsapp_reservation_outbox
+  async pendingNotices(limit = 50): Promise<readonly { folio: string; event_type: PaymentNoticeEvent }[]> {
+    return queryRows<{ folio: string; event_type: PaymentNoticeEvent }>(this.pool, `
+      SELECT folio::text, event_type FROM whatsapp_reservation_outbox
       WHERE delivery_state = 'pending'
       ORDER BY created_at, whatsapp_reservation_outbox.folio LIMIT $1
     `, [limit]);
   }
 
   async dispatchPaymentNotice(
-    folio: string, send: (notice: PaymentNotice) => Promise<'sent' | 'failed'>,
+    folio: string, send: (notice: ReservationNotice) => Promise<'sent' | 'failed' | 'skipped'>,
+    event: PaymentNoticeEvent = 'payment_authorized',
   ): Promise<boolean> {
     // Persist an uncertain result before performing any external side effect. A crash cannot trigger a blind resend.
     const claimed = await this.pool.query(`
       UPDATE whatsapp_reservation_outbox AS outbox SET delivery_state = 'uncertain'
-      WHERE outbox.folio = $1 AND outbox.delivery_state = 'pending'
-    `, [folio]);
+      WHERE outbox.folio = $1 AND outbox.event_type = $2 AND outbox.delivery_state = 'pending'
+    `, [folio, event]);
     if (claimed.rowCount !== 1) return false;
     return withTransaction(this.pool, async (client) => {
       await client.query('SELECT 1 FROM whatsapp_reservation_orders WHERE folio = $1 FOR UPDATE', [folio]);
-      const [notice] = await queryRows<PaymentNotice>(client, `
-        SELECT orders.folio::text, orders.article_names, orders.expires_at, outbox.amount_mxn::text,
-          outbox.channel, outbox.destination, outbox.bank_instructions, outbox.introduction,
-          outbox.template_name, outbox.template_language, outbox.template_destination,
-          COALESCE(orders.confirmation_received_at > clock_timestamp() - interval '24 hours', false) AS chat_open
+      const [notice] = await queryRows<ReservationNotice>(client, `
+        SELECT orders.folio::text, outbox.event_type, orders.article_names, orders.expires_at, outbox.amount_mxn::text,
+          outbox.destination, outbox.custom_text,
+          COALESCE(COALESCE(outbox.chat_received_at, orders.confirmation_received_at)
+            > clock_timestamp() - interval '24 hours', false) AS chat_open
         FROM whatsapp_reservation_orders AS orders
         JOIN whatsapp_reservation_outbox AS outbox USING (folio)
-        WHERE orders.folio = $1 AND orders.status = 'awaiting_payment' AND orders.expires_at > clock_timestamp()
-      `, [folio]);
+        WHERE orders.folio = $1 AND outbox.event_type = $2 AND (
+          ($2 = 'payment_authorized' AND orders.status = 'awaiting_payment' AND orders.expires_at > clock_timestamp())
+          OR ($2 = 'payment_confirmed' AND orders.status = 'confirmed'))
+      `, [folio, event]);
       const state = notice ? await send(notice) : 'skipped';
       await client.query(`
-        UPDATE whatsapp_reservation_outbox SET delivery_state = $2 WHERE folio = $1
-      `, [folio, state]);
+        UPDATE whatsapp_reservation_outbox SET delivery_state = $3 WHERE folio = $1 AND event_type = $2
+      `, [folio, event, state]);
       return state === 'sent';
     });
   }

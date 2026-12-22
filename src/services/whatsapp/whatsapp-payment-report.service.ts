@@ -17,7 +17,7 @@ export interface PaymentReportIdentity {
 
 export interface WhatsAppPaymentReports {
   lookup(identity: PaymentReportIdentity): Promise<{ outcome?: ReportOutcome } | undefined>;
-  record(identity: PaymentReportIdentity, evidenceKey: string, mediaType: EvidenceMediaType):
+  record(identity: PaymentReportIdentity, evidenceKey: string, mediaType: EvidenceMediaType, receivedAt?: Date):
     Promise<{ outcome: ReportOutcome; evidenceKey: string } | undefined>;
   referencesEvidence(evidenceKey: string): Promise<boolean>;
 }
@@ -85,7 +85,9 @@ export class WhatsAppPaymentReportService {
         stage = 'storage';
         await this.evidence.upload(key, body, mediaType);
         stage = 'persistence';
-        const result = await this.reports.record(identity, key, mediaType);
+        const sentAt = new Date(Number(message.timestamp) * 1000);
+        const receivedAt = Number.isFinite(sentAt.getTime()) ? sentAt : undefined;
+        const result = await this.reports.record(identity, key, mediaType, receivedAt);
         attached = result?.evidenceKey === key;
         reply = result ? reportReplies[result.outcome] : unknownFolio;
       } finally {

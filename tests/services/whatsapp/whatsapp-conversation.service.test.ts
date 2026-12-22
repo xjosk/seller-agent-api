@@ -72,11 +72,11 @@ describe('WhatsAppConversationService', () => {
   it.each(['Hola', '¿Hacen envíos?', '¿Tienen iPhone 15?', 'Ver catálogo'])(
     'sends the same welcome for "%s" without processing the opening text', async (body) => {
     const { conversation, messages, images } = dependencies();
-    const records = greetings('Bienvenido', 'Somos la tienda', 'Gracias por escribir');
+    const records = greetings('Bienvenido', 'Instrucciones: paga por transferencia.', 'Gracias por escribir');
     const list = vi.fn().mockResolvedValue([
       ...records,
-      { text: 'Datos bancarios', showWhen: 'reservation_bank_instructions' },
-      { text: 'Tu solicitud salió de la lista de espera', showWhen: 'reservation_waitlist_promotion' },
+      { text: 'Datos del apartado', showWhen: 'reserved' },
+      { text: 'Gracias por tu pago', showWhen: 'payment_confirmed' },
     ]);
     conversation.hasActiveThread.mockResolvedValue(false);
     const service = new WhatsAppConversationService(conversation, messages, images, undefined, undefined, undefined,

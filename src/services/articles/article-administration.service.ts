@@ -92,7 +92,7 @@ export class ArticleAdministrationService {
       type: current.type,
       createdAt: current.createdAt,
       updatedAt: current.updatedAt,
-    } as Article);
+    } as Article, { preserveStatus: input.status === undefined });
     if (!updated) {
       throw new ArticleNotFoundError(id);
     }

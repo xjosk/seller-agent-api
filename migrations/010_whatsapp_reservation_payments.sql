@@ -10,6 +10,7 @@ CREATE TABLE whatsapp_reservation_payments (
   evidence_media_type TEXT NOT NULL
     CHECK (evidence_media_type IN ('image/jpeg', 'image/png', 'application/pdf')),
   reported_at TIMESTAMPTZ NOT NULL,
+  message_received_at TIMESTAMPTZ,
   report_outcome TEXT NOT NULL CHECK (report_outcome IN ('payment_review', 'reconciliation_required')),
   status TEXT NOT NULL CHECK (status IN (
     'reported', 'verified', 'rejected', 'reconciliation_required', 'refund_pending', 'refunded'

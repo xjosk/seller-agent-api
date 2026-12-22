@@ -30,8 +30,6 @@ WHATSAPP_RESERVATION_PAYMENTS_ENABLED=false
 WHATSAPP_RESERVATION_RECEIVING_ACCOUNT_ID=
 WHATSAPP_RESERVATION_EVIDENCE_BUCKET=
 WHATSAPP_RESERVATION_ACTIVE_LIMIT=
-WHATSAPP_RESERVATION_TEMPLATE_NAME=
-WHATSAPP_RESERVATION_TEMPLATE_LANGUAGE=es_MX
 OPENAI_API_KEY=tu-clave-de-openai
 OPENAI_MODEL=el-modelo-de-openai
 OPENAI_EMBEDDING_MODEL=el-modelo-de-embeddings-de-openai
@@ -280,12 +278,13 @@ Para probar una instalación nueva, arranca PostgreSQL y MinIO con `docker-compo
 | `WHATSAPP_RESERVATION_RECEIVING_ACCOUNT_ID` | Alias interno estable de la cuenta receptora; no es la CLABE ni una credencial. La API lo registra al confirmar y valida el valor si un cliente antiguo lo envía. |
 | `WHATSAPP_RESERVATION_EVIDENCE_BUCKET` | Bucket privado de S3/MinIO en la misma instancia que el catálogo, separado de `S3_BUCKET`. En Compose, `minio-init` deniega el acceso anónimo y concede lectura, escritura y borrado a las credenciales `S3_*` de la API. |
 | `WHATSAPP_RESERVATION_ACTIVE_LIMIT` | Máximo por remitente al aprobar (1 por defecto), contando apartados vigentes y pagos en revisión. Las solicitudes pendientes no cuentan. |
-| `WHATSAPP_RESERVATION_TEMPLATE_NAME` y `WHATSAPP_RESERVATION_TEMPLATE_LANGUAGE` | Plantilla aprobada por Meta para avisar fuera de la ventana de atención del chat. El idioma por defecto es `es_MX`. |
 | `RESERVATION_REVIEW_SLA_HOURS` | Horas para alertar de una revisión demorada en el panel. Define la meta operativa del negocio al compilarlo con `--dart-define`; el valor por defecto es 24. La alerta no libera el apartado. |
 
-La plantilla recibe, en orden, folio, dispositivos, importe en MXN, hora límite de Ciudad de México e instrucciones bancarias. Su texto fijo debe pedir una imagen JPEG/PNG o un PDF de hasta 5 MiB con `Folio <folio>` en el pie. Comprueba que el nombre, idioma y parámetros estén aprobados para el número emisor y el destino (teléfono o identificador de Meta). Si no hay plantilla configurada, solo se aprueba cuando el chat original permite el aviso. El panel distingue aviso pendiente, enviado a Meta, fallido, omitido por vencimiento o resultado incierto. El sistema comprueba la vigencia antes de enviar y no reenvía automáticamente un resultado incierto.
+En **Mensajes personalizados** puedes escribir texto libre para **Saludando** (`greeting`), **Pedido reservado** (`reserved`) y **Pago confirmado** (`payment_confirmed`). Puedes incluir instrucciones de pago en el saludo, al aprobar el apartado o en ninguno. Si hay varios mensajes para un evento, se respeta el orden del panel.
 
-En **Mensajes personalizados**, configura **Instrucciones bancarias del apartado** (`reservation_bank_instructions`). Sin instrucciones no se aprueba. **Aviso de apartado aprobado** (`reservation_waitlist_promotion`) permite añadir una introducción al aviso por chat; la API agrega folio, artículos, importe, vencimiento e instrucciones. Fuera de la ventana del chat se usa el texto fijo de la plantilla aprobada.
+El aviso de aprobación incluye folio, artículos, importe en MXN, hora límite de Ciudad de México y cómo adjuntar el comprobante (imagen o PDF con `Folio <folio>` en el pie). El aviso de pago confirma la compra e incluye el folio. El texto personalizado se añade al aviso correspondiente si está configurado.
+
+La aprobación y la confirmación se registran aunque no haya texto personalizado o el chat esté cerrado. Los avisos se envían solo dentro de la ventana de WhatsApp. La cola marca como omitido un aviso sin destino válido, con el chat cerrado o que perdió vigencia antes del envío. Un rechazo de Meta se registra como fallido; un resultado incierto no se reenvía automáticamente.
 
 `WHATSAPP_RESERVATION_PAYMENTS_ENABLED=false` impide nuevas autorizaciones. Conserva la cuenta y el bucket configurados para recibir comprobantes de apartados ya autorizados y resolver los reportes y conciliaciones registrados. Para verificar el recorrido real, usa un número de prueba y datos bancarios ficticios: recibe el webhook, aprueba, comprueba el aviso, envía un archivo de prueba con el folio y descárgalo desde el panel. No hace falta transferir dinero.
 

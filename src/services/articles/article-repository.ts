@@ -31,7 +31,7 @@ export interface ArticleRepository {
   create(input: CreateArticleInput): Promise<Article>;
   findById(id: string): Promise<Article | null>;
   list(query: ArticleListQuery): Promise<ArticlePage>;
-  update(article: Article): Promise<Article | null>;
+  update(article: Article, options?: { preserveStatus: boolean }): Promise<Article | null>;
   delete(id: string): Promise<boolean>;
   deleteWithImages(id: string): Promise<readonly string[] | null>;
   addImage(id: string, image: StoredArticleImage): Promise<Article | null>;

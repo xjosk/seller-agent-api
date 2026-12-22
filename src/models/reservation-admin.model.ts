@@ -23,7 +23,7 @@ export const reservationCancellationSchema = operation.extend({ reason }).strict
 export const reservationApprovalSchema = operation.strict();
 export const paymentErrorSchema = z.enum([
   'INVALID_TRANSITION', 'PAYMENT_ALREADY_USED', 'RESERVATION_EXPIRED', 'INSUFFICIENT_STOCK',
-  'ACTIVE_LIMIT_REACHED', 'PAYMENTS_DISABLED', 'BANK_INSTRUCTIONS_UNAVAILABLE', 'NOTICE_UNAVAILABLE',
+  'ACTIVE_LIMIT_REACHED', 'PAYMENTS_DISABLED',
   'RECEIVING_ACCOUNT_UNAVAILABLE', 'EVIDENCE_STORAGE_UNAVAILABLE',
 ]);
 

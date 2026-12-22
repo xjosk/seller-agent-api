@@ -114,7 +114,7 @@ describe('article administration updates', () => {
     })).resolves.toBe(updated);
     expect(repository.update).toHaveBeenCalledWith({
       ...article, description: null, priceMxn: '24999.00', status: 'reserved',
-    });
+    }, { preserveStatus: false });
     expect(audit).toHaveBeenCalledWith({
       actor: 'admin@example.com', action: 'update', articleId: '42', articleType: 'cell_phone',
       timestamp: '2026-12-16T12:30:00.000Z', result: 'success',

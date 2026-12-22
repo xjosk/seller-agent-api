@@ -59,8 +59,8 @@ describePostgres('agent message administration with PostgreSQL (requires TEST_DA
         messages: [],
         showWhen: [
           { value: 'greeting', label: 'Saludando' },
-          { value: 'reservation_bank_instructions', label: 'Instrucciones bancarias del apartado' },
-          { value: 'reservation_waitlist_promotion', label: 'Aviso de apartado aprobado' },
+          { value: 'reserved', label: 'Pedido reservado' },
+          { value: 'payment_confirmed', label: 'Pago confirmado' },
         ],
       });
     } finally {
@@ -79,16 +79,30 @@ describePostgres('agent message administration with PostgreSQL (requires TEST_DA
     }
   });
 
+  it('creates and edits free text for each event', async () => {
+    const settings = ['greeting', 'reserved', 'payment_confirmed'].map((showWhen, position) => ({
+      showWhen, position, text: `${fixture} Texto libre\nSegunda línea.`,
+    }));
+    const client = request(app);
+    const admin = { Authorization: 'Bearer admin' };
+    const created = (await client.post(path).set(admin).send(settings).expect(201)).body as AgentMessage[];
+    const updates = created.map(({ id, text }) => ({ id, text: `${text} Editado.` }));
+    await client.patch(path).set(admin).send(updates).expect(200);
+    const listed = (await client.get(path).set(admin).expect(200)).body as { messages: AgentMessage[] };
+    expect(listed.messages.filter(({ text }) => text.startsWith(fixture)))
+      .toMatchObject(settings.map((setting) => ({ ...setting, text: `${setting.text} Editado.` })));
+  });
+
   it('creates, lists, updates and deletes messages while preserving batch and list ordering', async () => {
     const client = request(app);
     const admin = { Authorization: 'Bearer admin' };
-    await client.post(path).set(admin).send({ ...greeting, showWhen: 'reserved' }).expect(400);
+    await client.post(path).set(admin).send({ ...greeting, showWhen: 'unknown_event' }).expect(400);
     const first = (await client.post(path).set(admin).send(greeting).expect(201)).body as AgentMessage;
     expect(agentMessageSchema.safeParse(first).success).toBe(true);
     expect(first).toMatchObject(greeting);
     const batch = [
-      { ...greeting, text: `${fixture} Instrucciones`, showWhen: 'reservation_bank_instructions', position: 8 },
-      { ...greeting, text: `${fixture} Ya puedes apartar`, showWhen: 'reservation_waitlist_promotion' },
+      { ...greeting, text: `${fixture} Instrucciones`, showWhen: 'reserved', position: 8 },
+      { ...greeting, text: `${fixture} Pago recibido`, showWhen: 'payment_confirmed' },
     ];
     const created = (await client.post(path).set(admin).send(batch).expect(201)).body as AgentMessage[];
     expect(created).toMatchObject(batch);
@@ -149,6 +163,12 @@ describePostgres('agent message administration with PostgreSQL (requires TEST_DA
     expect(list.messages.filter(({ text }) => text.startsWith(fixture))).toEqual([]);
 
     const first = (await client.post(path).set(admin).send(greeting).expect(201)).body as AgentMessage;
+    for (const showWhen of ['reservation_waitlist_promotion', 'reservation_bank_instructions']) {
+      await client.post(path).set(admin).send({ ...greeting, showWhen }).expect(400);
+      await client.patch(`${path}/${first.id}`).set(admin).send({ showWhen }).expect(400);
+      await expect(pool.query('SELECT $1::agent_message_show_when', [showWhen]))
+        .rejects.toMatchObject({ code: '22P02' });
+    }
     await client.get(`${path}/invalid-id`).set(admin).expect(400);
     await client.patch(`${path}/${first.id}`).set(admin).send({}).expect(400);
     for (const invalid of [

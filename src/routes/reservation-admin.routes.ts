@@ -17,6 +17,7 @@ export interface ReservationPaymentAdministration {
   approve?: PostgresWhatsAppReservationRepository['approve'];
   approvalConfiguration?: ReservationApprovalConfiguration;
   onApproved?: (folio: string) => void;
+  onPaymentConfirmed?: (folio: string) => void;
   evidenceMetadata: Pick<PostgresReservationAdminRepository, 'evidence'>;
   evidenceStorage?: Pick<S3PaymentEvidence, 'download'>;
   receivingAccountId?: string;
@@ -166,6 +167,7 @@ export function createReservationAdminRouter(
       } else if (result !== 'ok') {
         response.status(409).json({ error: result });
       } else {
+        if (decision.action === 'confirm') payments.onPaymentConfirmed?.(folio.data);
         response.json(await administration.findByFolio(folio.data));
       }
     });

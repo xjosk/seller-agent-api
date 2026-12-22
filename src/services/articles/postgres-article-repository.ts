@@ -44,6 +44,7 @@ interface BaseArticleRow {
   readonly description: string | null;
   readonly price_mxn: string;
   readonly status: ArticleStatus;
+  readonly effective_status?: ArticleStatus;
   readonly images?: unknown;
   readonly created_at: Date;
   readonly updated_at: Date;
@@ -95,7 +96,7 @@ function mapCommonFields(row: BaseArticleRow) {
     variant: row.variant,
     description: row.description,
     priceMxn: row.price_mxn,
-    status: row.status,
+    status: row.effective_status ?? row.status,
     images: storedArticleImagesSchema.parse(row.images ?? []),
     createdAt: row.created_at.toISOString(),
     updatedAt: row.updated_at.toISOString(),
@@ -155,6 +156,11 @@ const uncommitted = (id: string) => `NOT EXISTS (
   WHERE items.article_id = ${id} AND ${effectiveCommitment('statement_timestamp()')}
 )`;
 
+const effectiveArticleStatus = (table: string) => `
+  CASE WHEN ${table}.status = 'available' AND NOT ${uncommitted(`${table}.id`)}
+    THEN 'reserved'::article_status ELSE ${table}.status END AS effective_status
+`;
+
 const filteredArticlesCte = (catalogOnly: boolean) => `
   WITH all_articles AS (
     SELECT id, type, brand, product_line, generation, model, variant, description,
@@ -186,10 +192,12 @@ const filteredArticlesCte = (catalogOnly: boolean) => `
       NULL::VARCHAR AS operating_system, NULL::SMALLINT AS model_year, NULL::SMALLINT AS battery_cycles,
       connectivity, camera_resolution, battery_mah, battery_life_hours, has_audio
     FROM smart_glasses_articles
-  ), filtered_articles AS (
-    SELECT * FROM all_articles
+  )${catalogOnly ? '' : `, administrative_articles AS (
+    SELECT all_articles.*, ${effectiveArticleStatus('all_articles')} FROM all_articles
+  )`}, filtered_articles AS (
+    SELECT * FROM ${catalogOnly ? 'all_articles' : 'administrative_articles'}
     WHERE ($1::TEXT IS NULL OR type = $1)
-      AND ($2::article_status IS NULL OR status = $2)
+      AND ($2::article_status IS NULL OR ${catalogOnly ? 'status' : 'effective_status'} = $2)
       AND ($3::TEXT IS NULL OR brand ILIKE '%' || $3 || '%')
       AND ($4::TEXT IS NULL OR model ILIKE '%' || $4 || '%')
       ${catalogOnly ? `AND status = 'available' AND ${uncommitted('all_articles.id')}` : ''}
@@ -209,17 +217,17 @@ export async function findLockedArticle(
 ): Promise<ArticleRow | null> {
   const rows: ArticleRow[] = [];
   const cellPhones = await client.query<CellPhoneArticleRow>(
-    `SELECT * FROM cell_phone_articles WHERE id = $1 FOR ${lock}`,
+    `SELECT *, ${effectiveArticleStatus('cell_phone_articles')} FROM cell_phone_articles WHERE id = $1 FOR ${lock}`,
     [id],
   );
   rows.push(...cellPhones.rows);
   const computers = await client.query<ComputerArticleRow>(
-    `SELECT * FROM computer_articles WHERE id = $1 FOR ${lock}`,
+    `SELECT *, ${effectiveArticleStatus('computer_articles')} FROM computer_articles WHERE id = $1 FOR ${lock}`,
     [id],
   );
   rows.push(...computers.rows);
   const smartGlasses = await client.query<SmartGlassesArticleRow>(
-    `SELECT * FROM smart_glasses_articles WHERE id = $1 FOR ${lock}`,
+    `SELECT *, ${effectiveArticleStatus('smart_glasses_articles')} FROM smart_glasses_articles WHERE id = $1 FOR ${lock}`,
     [id],
   );
   rows.push(...smartGlasses.rows);
@@ -304,10 +312,11 @@ export class PostgresArticleRepository implements ArticleRepository {
 
   async findById(id: string, catalogOnly = false): Promise<Article | null> {
     const filter = (table: string) => catalogOnly ? `AND status = 'available' AND ${uncommitted(`${table}.id`)}` : '';
+    const select = (table: string) => catalogOnly ? '*' : `*, ${effectiveArticleStatus(table)}`;
     const [cellPhones, computers, smartGlasses] = await Promise.all([
-      queryRows<CellPhoneArticleRow>(this.pool, `SELECT * FROM cell_phone_articles WHERE id = $1 ${filter('cell_phone_articles')}`, [id]),
-      queryRows<ComputerArticleRow>(this.pool, `SELECT * FROM computer_articles WHERE id = $1 ${filter('computer_articles')}`, [id]),
-      queryRows<SmartGlassesArticleRow>(this.pool, `SELECT * FROM smart_glasses_articles WHERE id = $1 ${filter('smart_glasses_articles')}`, [id]),
+      queryRows<CellPhoneArticleRow>(this.pool, `SELECT ${select('cell_phone_articles')} FROM cell_phone_articles WHERE id = $1 ${filter('cell_phone_articles')}`, [id]),
+      queryRows<ComputerArticleRow>(this.pool, `SELECT ${select('computer_articles')} FROM computer_articles WHERE id = $1 ${filter('computer_articles')}`, [id]),
+      queryRows<SmartGlassesArticleRow>(this.pool, `SELECT ${select('smart_glasses_articles')} FROM smart_glasses_articles WHERE id = $1 ${filter('smart_glasses_articles')}`, [id]),
     ]);
     const rows: ArticleRow[] = [...cellPhones, ...computers, ...smartGlasses];
     if (rows.length > 1) throw new ArticleIdConflictError(id);
@@ -345,12 +354,15 @@ export class PostgresArticleRepository implements ArticleRepository {
     };
   }
 
-  update(article: Article): Promise<Article | null> {
+  update(article: Article, options?: { preserveStatus: boolean }): Promise<Article | null> {
     return retryTransaction(this.pool, async (client) => {
       const current = await findLockedArticle(client, article.id, 'UPDATE');
       if (!current || current.type !== article.type) return null;
-      if (current.status !== article.status) await checkReservationCommitment(client, article.id);
-      return this.updateLocked(client, article);
+      // A temporary reservation shown in the panel must not become a manual inventory status.
+      const changesStatus = !options?.preserveStatus && article.status !== (current.effective_status ?? current.status);
+      if (changesStatus) await checkReservationCommitment(client, article.id);
+      const status = changesStatus ? article.status : current.status;
+      return this.updateLocked(client, { ...article, status });
     });
   }
 
@@ -362,7 +374,7 @@ export class PostgresArticleRepository implements ArticleRepository {
             brand = $2, product_line = $3, generation = $4, model = $5, variant = $6,
             description = $7, price_mxn = $8, status = $9, storage_gb = $10, ram_gb = $11,
             carrier = $12, sim_type = $13, battery_percentage = $14, screen_size_inches = $15
-          WHERE id = $1 RETURNING *
+          WHERE id = $1 RETURNING *, ${effectiveArticleStatus('cell_phone_articles')}
         `, [
           article.id, article.brand, article.productLine, article.generation, article.model,
           article.variant, article.description, article.priceMxn, article.status, article.storageGb,
@@ -379,7 +391,7 @@ export class PostgresArticleRepository implements ArticleRepository {
             description = $7, price_mxn = $8, status = $9, ram_gb = $10, storage_gb = $11,
             storage_type = $12, processor = $13, gpu = $14, screen_size_inches = $15,
             operating_system = $16, model_year = $17, battery_cycles = $18, battery_percentage = $19
-          WHERE id = $1 RETURNING *
+          WHERE id = $1 RETURNING *, ${effectiveArticleStatus('computer_articles')}
         `, [
           article.id, article.brand, article.productLine, article.generation, article.model,
           article.variant, article.description, article.priceMxn, article.status, article.ramGb,
@@ -396,7 +408,7 @@ export class PostgresArticleRepository implements ArticleRepository {
             description = $7, price_mxn = $8, status = $9, connectivity = $10,
             camera_resolution = $11, battery_mah = $12, battery_life_hours = $13,
             storage_gb = $14, has_audio = $15
-          WHERE id = $1 RETURNING *
+          WHERE id = $1 RETURNING *, ${effectiveArticleStatus('smart_glasses_articles')}
         `, [
           article.id, article.brand, article.productLine, article.generation, article.model,
           article.variant, article.description, article.priceMxn, article.status, article.connectivity,
@@ -435,7 +447,8 @@ export class PostgresArticleRepository implements ArticleRepository {
       if (article.images.length >= 10) throw new ArticleImageLimitError(id);
       const images = storedArticleImagesSchema.parse([...article.images, image]);
       const updated = await client.query<ArticleRow>(`
-        UPDATE ${articleTables[article.type]} SET images = $2::jsonb WHERE id = $1 RETURNING *
+        UPDATE ${articleTables[article.type]} SET images = $2::jsonb WHERE id = $1
+        RETURNING *, ${effectiveArticleStatus(articleTables[article.type])}
       `, [id, JSON.stringify(images)]);
       const updatedRow = updated.rows[0];
       if (!updatedRow) throw new Error('PostgreSQL did not return the updated article');
@@ -454,7 +467,8 @@ export class PostgresArticleRepository implements ArticleRepository {
       const images = storedArticleImagesSchema.parse(article.images.map((current, currentIndex) =>
         currentIndex === index ? image : current));
       const updated = await client.query<ArticleRow>(`
-        UPDATE ${articleTables[article.type]} SET images = $2::jsonb WHERE id = $1 RETURNING *
+        UPDATE ${articleTables[article.type]} SET images = $2::jsonb WHERE id = $1
+        RETURNING *, ${effectiveArticleStatus(articleTables[article.type])}
       `, [id, JSON.stringify(images)]);
       const updatedRow = updated.rows[0];
       if (!updatedRow) throw new Error('PostgreSQL did not return the updated article');
@@ -472,7 +486,8 @@ export class PostgresArticleRepository implements ArticleRepository {
       if (!image) throw new ArticleImageNotFoundError(id, imageId);
       const images = article.images.filter(({ id: currentId }) => currentId !== imageId);
       const updated = await client.query<ArticleRow>(`
-        UPDATE ${articleTables[article.type]} SET images = $2::jsonb WHERE id = $1 RETURNING *
+        UPDATE ${articleTables[article.type]} SET images = $2::jsonb WHERE id = $1
+        RETURNING *, ${effectiveArticleStatus(articleTables[article.type])}
       `, [id, JSON.stringify(images)]);
       const updatedRow = updated.rows[0];
       if (!updatedRow) throw new Error('PostgreSQL did not return the updated article');

@@ -95,26 +95,6 @@ export class WhatsAppMessageService {
     });
   }
 
-  async sendTemplate(destination: string, name: string, language: string, parameters: readonly string[]): Promise<void> {
-    await this.post('messages', {
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        messaging_product: 'whatsapp',
-        recipient_type: 'individual',
-        ...notificationRecipient(destination),
-        type: 'template',
-        template: {
-          name,
-          language: { code: language },
-          components: [{
-            type: 'body',
-            parameters: parameters.map((text) => ({ type: 'text', text })),
-          }],
-        },
-      }),
-    });
-  }
-
   async sendImageReply(message: WhatsAppMessage, source: Buffer, caption: string): Promise<void> {
     const jpeg = await sharp(source, { limitInputPixels: MAX_INPUT_PIXELS })
       .flatten({ background: '#fff' })
