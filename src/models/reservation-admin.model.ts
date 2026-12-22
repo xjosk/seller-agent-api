@@ -12,17 +12,13 @@ export const reservationListQuerySchema = articleListQuerySchema.pick({ page: tr
 const operation = z.object({ operationId: z.uuid() });
 const paymentOperation = operation.extend({ paymentId: reservationFolioSchema });
 const reason = z.string().trim().min(1).max(500);
-export const paymentConfirmationSchema = paymentOperation.extend({
-  receivingAccountId: z.string().trim().min(1).max(120).optional(),
-  bankTransactionId: z.string().trim().min(1).max(200),
-  amount: z.string().regex(/^(?:0|[1-9]\d{0,9})(?:\.\d{1,2})?$/).refine((amount) => Number(amount) > 0),
-  currency: z.literal('MXN'),
-}).strict();
+export const paymentConfirmationSchema = paymentOperation.strict();
+export const paymentRejectionSchema = paymentOperation.strict();
 export const paymentResolutionSchema = paymentOperation.extend({ reason }).strict();
 export const reservationCancellationSchema = operation.extend({ reason }).strict();
 export const reservationApprovalSchema = operation.strict();
 export const paymentErrorSchema = z.enum([
-  'INVALID_TRANSITION', 'PAYMENT_ALREADY_USED', 'RESERVATION_EXPIRED', 'INSUFFICIENT_STOCK',
+  'INVALID_TRANSITION', 'RESERVATION_EXPIRED', 'INSUFFICIENT_STOCK',
   'ACTIVE_LIMIT_REACHED', 'PAYMENTS_DISABLED',
   'RECEIVING_ACCOUNT_UNAVAILABLE', 'EVIDENCE_STORAGE_UNAVAILABLE',
 ]);
@@ -41,7 +37,15 @@ export const reservationPaymentSchema = z.object({
 export const reservationHistorySchema = z.object({
   actor: z.string(), occurredAt: z.iso.datetime(), operationId: z.string(),
   fromStatus: z.string().nullable(), toStatus: z.string(), reason: z.string(),
+  paymentAction: z.enum(['report', 'confirm', 'reject', 'cancel', 'reconcile']).nullable().optional(),
+  actorInfo: z.object({
+    kind: z.enum(['customer', 'whatsapp', 'administrator', 'system', 'unknown']),
+    name: z.string().nullable(),
+    phoneNumber: z.string().nullable(),
+  }).optional(),
 });
+
+const reservationCustomerSchema = z.object({ id: reservationFolioSchema, customName: z.string().nullable() });
 
 export const reservationSchema = z.object({
   folio: reservationFolioSchema,
@@ -60,6 +64,7 @@ export const reservationSchema = z.object({
   needsReconciliation: z.boolean().optional(),
   payments: z.array(reservationPaymentSchema).optional(),
   history: z.array(reservationHistorySchema).optional(),
+  customer: reservationCustomerSchema.optional(),
 });
 export const reservationPageSchema = z.object({
   reservations: z.array(reservationSchema),
@@ -67,8 +72,12 @@ export const reservationPageSchema = z.object({
   page: z.number().int().positive(),
   pageSize: z.number().int().min(1).max(100),
 });
+export const reservationConfirmationSchema = reservationSchema.extend({
+  customer: reservationCustomerSchema,
+});
 
 export type ReservationStatus = z.infer<typeof reservationStatusSchema>;
 export type ReservationListQuery = z.infer<typeof reservationListQuerySchema>;
 export type Reservation = z.infer<typeof reservationSchema>;
 export type ReservationPage = z.infer<typeof reservationPageSchema>;
+export type ConfirmedCustomer = z.infer<typeof reservationConfirmationSchema>['customer'];

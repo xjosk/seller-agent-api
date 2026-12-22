@@ -21,10 +21,11 @@ import {
 } from './models/article.model.js';
 import type { ArticleType, CreateArticleInput } from './models/article.model.js';
 import { publicArticleImagesSchema } from './models/article-image.model.js';
+import { customerIdSchema, customerNameSchema, customerPageSchema, customerSchema } from './models/customer-admin.model.js';
 import { createFaqSchema, faqCollectionSchema, faqSchema, updateFaqSchema } from './models/faq.model.js';
 import {
   paymentConfirmationSchema, paymentErrorSchema, paymentResolutionSchema, reservationApprovalSchema, reservationCancellationSchema,
-  reservationFolioSchema, reservationPageSchema, reservationSchema,
+  paymentRejectionSchema, reservationConfirmationSchema, reservationFolioSchema, reservationPageSchema, reservationSchema,
   reservationStatusSchema,
 } from './models/reservation-admin.model.js';
 import { whatsAppWebhookSchema } from './models/whatsapp-webhook.model.js';
@@ -495,8 +496,8 @@ const reservationPaths = {
     },
   },
   ...Object.fromEntries([
-    ['confirm', 'Confirmar abono y venta', schema(paymentConfirmationSchema, 'input')],
-    ['reject', 'Rechazar comprobante', schema(paymentResolutionSchema, 'input')],
+    ['confirm', 'Confirmar pago y registrar la venta en MXN', schema(paymentConfirmationSchema, 'input')],
+    ['reject', 'Rechazar la solicitud y liberar el apartado', schema(paymentRejectionSchema, 'input')],
     ['reconcile', 'Cerrar conciliación sin abono válido', schema(paymentResolutionSchema, 'input')],
     ['cancel', 'Cancelar la reserva', schema(reservationCancellationSchema, 'input')],
     ['approve', 'Aprobar el apartado y autorizar el pago', schema(reservationApprovalSchema, 'input')],
@@ -507,7 +508,8 @@ const reservationPaths = {
       parameters: [reservationFolio],
       requestBody: body(input as ReturnType<typeof schema>, 'Reutiliza el identificador de operación al reintentar.'),
       responses: {
-        200: response('Reserva resultante, incluso al repetir una transición ya aplicada.', schema(reservationSchema)),
+        200: response('Reserva resultante, incluso al repetir una transición ya aplicada.',
+          schema(action === 'confirm' ? reservationConfirmationSchema : reservationSchema)),
         400: error('Folio o datos de operación inválidos.'),
         404: missingResource,
         409: response('Transición no viable.', schema(z.object({ error: paymentErrorSchema }))),
@@ -537,6 +539,54 @@ const reservationPaths = {
   },
 };
 
+const customerAdmin = { tags: ['Clientes'], security: adminSecurity };
+const customerId = { name: 'id', in: 'path', required: true, schema: schema(customerIdSchema) };
+const customerReadErrors = { 400: error('ID o datos inválidos.'), 404: missingResource, ...adminErrors };
+const customerPaths = {
+  '/api/admin/customers': {
+    get: {
+      ...customerAdmin,
+      summary: 'Listar clientes activos',
+      parameters: [
+        { name: 'page', in: 'query', schema: { type: 'integer', minimum: 1, default: 1 } },
+        { name: 'pageSize', in: 'query', schema: { type: 'integer', minimum: 1, maximum: 100, default: 20 } },
+      ],
+      responses: {
+        200: response('Clientes activos y total.', schema(customerPageSchema)),
+        400: error('Consulta inválida.'),
+        ...adminErrors,
+      },
+    },
+  },
+  '/api/admin/customers/{id}': {
+    get: {
+      ...customerAdmin,
+      summary: 'Consultar la ficha activa',
+      parameters: [customerId],
+      responses: { 200: response('Ficha del cliente.', schema(customerSchema)), ...customerReadErrors },
+    },
+    delete: {
+      ...customerAdmin,
+      summary: 'Archivar la ficha activa',
+      parameters: [customerId],
+      responses: { 204: response('Ficha archivada.'), ...customerReadErrors },
+    },
+  },
+  '/api/admin/customers/{id}/name': {
+    patch: {
+      ...customerAdmin,
+      summary: 'Cambiar el nombre personalizado',
+      parameters: [customerId],
+      requestBody: body(schema(customerNameSchema, 'input'), 'Usa null para quitar el nombre personalizado.'),
+      responses: {
+        200: response('Ficha actualizada.', schema(customerSchema)),
+        413: payloadTooLarge,
+        ...customerReadErrors,
+      },
+    },
+  },
+};
+
 export function createOpenApiDocument(options: {
   readonly auth: boolean;
   readonly articles: boolean;
@@ -544,6 +594,7 @@ export function createOpenApiDocument(options: {
   readonly faqs: boolean;
   readonly agentMessages?: boolean;
   readonly reservations?: boolean;
+  readonly customers?: boolean;
 }) {
   return {
     openapi: '3.1.0',
@@ -589,6 +640,7 @@ export function createOpenApiDocument(options: {
       ...(options.faqs && faqPaths),
       ...(options.agentMessages && agentMessagePaths),
       ...(options.reservations && reservationPaths),
+      ...(options.customers && customerPaths),
     },
     components: {
       schemas: options.articles ? { Article: publicArticle } : {},

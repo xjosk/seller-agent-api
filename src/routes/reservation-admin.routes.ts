@@ -1,6 +1,6 @@
 import express, { Router } from 'express';
 import {
-  paymentConfirmationSchema, paymentResolutionSchema, reservationCancellationSchema,
+  paymentConfirmationSchema, paymentRejectionSchema, paymentResolutionSchema, reservationCancellationSchema,
   reservationApprovalSchema, reservationFolioSchema, reservationListQuerySchema, reservationStatusSchema,
   type ReservationStatus,
 } from '../models/reservation-admin.model.js';
@@ -8,7 +8,7 @@ import type { AdminAuthService } from '../services/auth/admin-auth.service.js';
 import type { ReservationAdminRepository } from '../services/reservations/reservation-admin-repository.js';
 import type { PostgresReservationAdminRepository } from '../services/reservations/postgres-reservation-admin-repository.js';
 import type {
-  PostgresWhatsAppReservationRepository, ReservationApprovalConfiguration,
+  PaymentDecision, PostgresWhatsAppReservationRepository, ReservationApprovalConfiguration,
 } from '../services/reservations/postgres-whatsapp-reservation-repository.js';
 import type { S3PaymentEvidence } from '../services/reservations/s3-payment-evidence.js';
 
@@ -20,7 +20,6 @@ export interface ReservationPaymentAdministration {
   onPaymentConfirmed?: (folio: string) => void;
   evidenceMetadata: Pick<PostgresReservationAdminRepository, 'evidence'>;
   evidenceStorage?: Pick<S3PaymentEvidence, 'download'>;
-  receivingAccountId?: string;
 }
 
 const reservationStatusLabels: Record<ReservationStatus, string> = {
@@ -133,7 +132,7 @@ export function createReservationAdminRouter(
 
   const actions = {
     confirm: paymentConfirmationSchema,
-    reject: paymentResolutionSchema,
+    reject: paymentRejectionSchema,
     reconcile: paymentResolutionSchema,
     cancel: reservationCancellationSchema,
   } as const;
@@ -150,25 +149,25 @@ export function createReservationAdminRouter(
         return;
       }
       const data = payload.data;
-      if ('receivingAccountId' in data && data.receivingAccountId !== payments.receivingAccountId) {
-        response.status(409).json({ error: 'INVALID_TRANSITION' });
-        return;
+      let decision: PaymentDecision;
+      if ('paymentId' in data) {
+        decision = 'reason' in data && typeof data.reason === 'string'
+          ? { action: 'reconcile', paymentId: data.paymentId, reason: data.reason }
+          : { action: action === 'confirm' ? 'confirm' : 'reject', paymentId: data.paymentId };
+      } else {
+        decision = { action: 'cancel', reason: data.reason };
       }
-      const decision = 'bankTransactionId' in data ? { action: 'confirm' as const, ...data }
-        : 'paymentId' in data && typeof data.paymentId === 'string'
-          ? { action: action === 'reconcile' ? 'reconcile' as const : 'reject' as const,
-            paymentId: data.paymentId, reason: data.reason }
-        : { action: 'cancel' as const, ...data };
       const result = await payments.repository.decidePayment(
-        folio.data, response.locals['actor'] as string, data.operationId, decision, payments.receivingAccountId,
+        folio.data, response.locals['actor'] as string, data.operationId, decision,
       );
       if (result === 'not_found') {
         response.status(404).json({ error: 'Reservation or payment not found' });
-      } else if (result !== 'ok') {
+      } else if (typeof result === 'string' && result !== 'ok') {
         response.status(409).json({ error: result });
       } else {
         if (decision.action === 'confirm') payments.onPaymentConfirmed?.(folio.data);
-        response.json(await administration.findByFolio(folio.data));
+        const reservation = await administration.findByFolio(folio.data);
+        response.json(result === 'ok' ? reservation : { ...reservation, customer: result });
       }
     });
   }

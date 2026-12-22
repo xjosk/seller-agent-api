@@ -14,6 +14,7 @@ import { createFaqAdminRouter } from './routes/faq-admin.routes.js';
 import { createArticleAdminRouter } from './routes/article-admin.routes.js';
 import { createAgentMessageAdminRouter } from './routes/agent-message-admin.routes.js';
 import { createReservationAdminRouter, type ReservationPaymentAdministration } from './routes/reservation-admin.routes.js';
+import { createCustomerAdminRouter } from './routes/customer-admin.routes.js';
 import type { AgentMessageAdministrationService } from './services/agent-messages/agent-message-administration.service.js';
 import type { AdminAuthService } from './services/auth/admin-auth.service.js';
 import type { ArticleAdministrationService } from './services/articles/article-administration.service.js';
@@ -55,6 +56,10 @@ export interface CreateAppOptions {
     readonly administration: ReservationAdminRepository;
     readonly authentication: AdminAuthService;
     readonly payments?: ReservationPaymentAdministration;
+  };
+  readonly customerAdmin?: {
+    readonly administration: Parameters<typeof createCustomerAdminRouter>[0];
+    readonly authentication: AdminAuthService;
   };
 }
 
@@ -171,6 +176,12 @@ export function createApp(options: CreateAppOptions): Express {
     );
   }
 
+  if (options.customerAdmin) {
+    app.use('/api/admin/customers', createCustomerAdminRouter(
+      options.customerAdmin.administration, options.customerAdmin.authentication,
+    ));
+  }
+
   const openApi = createOpenApiDocument({
     auth: options.auth !== undefined,
     articles: options.articleAdmin !== undefined,
@@ -178,6 +189,7 @@ export function createApp(options: CreateAppOptions): Express {
     faqs: options.faqAdmin !== undefined,
     agentMessages: options.agentMessageAdmin !== undefined,
     reservations: options.reservationAdmin !== undefined,
+    customers: options.customerAdmin !== undefined,
   });
   const swaggerOptions = {
     customSiteTitle: 'Seller Agent API',

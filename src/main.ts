@@ -21,6 +21,7 @@ import { createPostgresPool } from './services/database/postgres-database.js';
 import { PostgresFaqRepository } from './services/faq/postgres-faq-repository.js';
 import { PostgresArticleRepository } from './services/articles/postgres-article-repository.js';
 import { PostgresReservationAdminRepository } from './services/reservations/postgres-reservation-admin-repository.js';
+import { PostgresCustomerAdminRepository } from './services/customers/postgres-customer-admin-repository.js';
 import {
   PostgresWhatsAppReservationRepository, type ReservationApprovalConfiguration,
 } from './services/reservations/postgres-whatsapp-reservation-repository.js';
@@ -206,6 +207,10 @@ const app = createApp({
     authentication: adminAuthService,
     inference: articleInferenceService,
   },
+  customerAdmin: {
+    administration: new PostgresCustomerAdminRepository(postgresPool),
+    authentication: adminAuthService,
+  },
   reservationAdmin: {
     administration: reservationAdminRepository,
     authentication: adminAuthService,
@@ -223,7 +228,6 @@ const app = createApp({
       ...(approvalConfiguration ? { approvalConfiguration } : {}),
       evidenceMetadata: reservationAdminRepository,
       ...(evidence ? { evidenceStorage: evidence } : {}),
-      ...(receivingAccountId ? { receivingAccountId } : {}),
     },
   },
 });

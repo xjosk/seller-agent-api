@@ -4,10 +4,11 @@ import sharp from 'sharp';
 import request from 'supertest';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../../src/app.js';
-import type { Reservation, ReservationPage, ReservationStatus } from '../../src/models/reservation-admin.model.js';
+import type { ConfirmedCustomer, Reservation, ReservationPage, ReservationStatus } from '../../src/models/reservation-admin.model.js';
 import { ArticleAdministrationService } from '../../src/services/articles/article-administration.service.js';
 import { PostgresArticleRepository } from '../../src/services/articles/postgres-article-repository.js';
 import type { AdminAuthenticationResult, AdminAuthService } from '../../src/services/auth/admin-auth.service.js';
+import { PostgresCustomerAdminRepository } from '../../src/services/customers/postgres-customer-admin-repository.js';
 import { createPostgresPool, queryRows, type PostgresPool } from '../../src/services/database/postgres-database.js';
 import { PostgresReservationAdminRepository } from '../../src/services/reservations/postgres-reservation-admin-repository.js';
 import { PostgresWhatsAppReservationRepository } from '../../src/services/reservations/postgres-whatsapp-reservation-repository.js';
@@ -19,6 +20,7 @@ import { postWhatsAppMessage } from '../helpers/webhook-test.helper.js';
 
 const databaseUrl = process.env['TEST_DATABASE_URL'];
 const endpoint = '/api/admin/reservations';
+const customersEndpoint = '/api/admin/customers';
 const pending = 'pending';
 const actor = 'integration-admin@example.com';
 const timestamp = '2026-12-20T12:00:00.000Z';
@@ -61,14 +63,12 @@ describe.skipIf(!databaseUrl)('reservation administration with PostgreSQL', () =
     return request(app).post(`${endpoint}/${folio}/cancel`).send({ operationId, reason: 'Pedido cancelado' });
   }
 
-  function confirm(folio: string, paymentId: string, operationId = randomUUID(), amount = '100.00') {
-    return request(app).post(`${endpoint}/${folio}/confirm`).send({
-      operationId, paymentId, amount, currency: 'MXN', bankTransactionId: 'bank-movement',
-    });
+  function confirm(folio: string, paymentId: string, operationId = randomUUID()) {
+    return request(app).post(`${endpoint}/${folio}/confirm`).send({ operationId, paymentId });
   }
 
-  async function payable(articleId: string) {
-    const folio = await order([articleId]);
+  async function payable(articleId: string, sender?: string) {
+    const folio = await order([articleId], undefined, sender);
     await pool.query(`
       UPDATE whatsapp_reservation_orders SET status = 'awaiting_payment',
         expires_at = clock_timestamp() + interval '5 minutes' WHERE folio = $1
@@ -80,9 +80,9 @@ describe.skipIf(!databaseUrl)('reservation administration with PostgreSQL', () =
     return folio;
   }
 
-  async function report(folio: string, messageId = randomUUID(), key = randomUUID()) {
+  async function report(folio: string, messageId = randomUUID(), key = randomUUID(), senderId = 'without-contact') {
     const repository = new PostgresWhatsAppReservationRepository(pool);
-    const result = await repository.record({ folio, messageId, senderId: 'without-contact' }, key, 'image/png', new Date());
+    const result = await repository.record({ folio, messageId, senderId }, key, 'image/png', new Date());
     const [payment] = await queryRows<{ id: string }>(pool, `
       SELECT id::text FROM whatsapp_reservation_payments WHERE message_id = $1
     `, [messageId]);
@@ -121,6 +121,7 @@ describe.skipIf(!databaseUrl)('reservation administration with PostgreSQL', () =
     await migrate('007_whatsapp_sender_profiles.sql');
     await migrate('008_whatsapp_reservation_admin_statuses.sql');
     await migrate('010_whatsapp_reservation_payments.sql');
+    await migrate('012_customers.sql');
     await pool.query(`
       INSERT INTO whatsapp_senders (whatsapp_sender_id, display_name, phone_number, meta_user_id)
       VALUES ('without-contact', NULL, NULL, NULL), ('with-contact', 'Cliente', '525598765432', 'internal')
@@ -131,6 +132,7 @@ describe.skipIf(!databaseUrl)('reservation administration with PostgreSQL', () =
     const operations = new PostgresWhatsAppReservationRepository(pool);
     app = createApp({
       whatsApp: { verifyToken: 'test', appSecret: 'test' },
+      customerAdmin: { authentication, administration: new PostgresCustomerAdminRepository(pool) },
       reservationAdmin: {
         authentication,
         administration: repository,
@@ -139,7 +141,6 @@ describe.skipIf(!databaseUrl)('reservation administration with PostgreSQL', () =
           approve: operations.approve.bind(operations),
           approvalConfiguration: {},
           evidenceMetadata: repository,
-          receivingAccountId: 'bank',
           evidenceStorage: { download: () => Promise.resolve(Buffer.from('private evidence')) },
         },
       },
@@ -349,16 +350,29 @@ describe.skipIf(!databaseUrl)('reservation administration with PostgreSQL', () =
     await request(app).post(`${endpoint}/${folio}/reconcile`).send({
       operationId: randomUUID(), paymentId: additional.id, reason: 'Reporte adicional',
     }).expect(200);
-    await confirm(folio, first.id, randomUUID(), '99.99').expect(409);
+    await request(app).post(`${endpoint}/${folio}/confirm`)
+      .send({ operationId: randomUUID(), paymentId: first.id, amount: '99.99' }).expect(400);
     expect((await detail(folio)).status).toBe('payment_review');
     await request(app).get(`${endpoint}/${folio}/payments/${first.id}/evidence`)
       .expect(200).expect('Cache-Control', 'private, no-store');
     const operationId = randomUUID();
-    await Promise.all([confirm(folio, first.id, operationId).expect(200), confirm(folio, first.id, operationId).expect(200)]);
+    const [confirmed, replay] = await Promise.all([
+      confirm(folio, first.id, operationId).expect(200), confirm(folio, first.id, operationId).expect(200),
+    ]);
+    expect(replay.body).toEqual(confirmed.body);
+    expect(confirmed.body).toMatchObject({
+      amount: '100.00',
+      customer: { customName: null },
+      payments: [{ amount: null, currency: null, bankTransactionId: null }, { status: 'rejected' }],
+    });
     expect(await inventory([id])).toEqual(['sold']);
     expect(await articles.findById(id)).toMatchObject({ status: 'sold' });
     expect((await detail(folio)).payments?.[0]?.status).toBe('verified');
     const operations = new PostgresWhatsAppReservationRepository(pool);
+    expect(await queryRows(pool, `
+      SELECT amount_mxn::text FROM whatsapp_reservation_outbox
+      WHERE folio = $1 AND event_type = 'payment_confirmed'
+    `, [folio])).toEqual([{ amount_mxn: '100.00' }]);
     const messages = { sendReservationNotice: vi.fn() };
     await Promise.all([
       sendReservationNotice(operations, messages, folio, 'payment_confirmed'),
@@ -369,8 +383,10 @@ describe.skipIf(!databaseUrl)('reservation administration with PostgreSQL', () =
     const otherId = await article();
     const other = await payable(otherId);
     const second = await report(other);
-    await confirm(other, second.id).expect(409, { error: 'PAYMENT_ALREADY_USED' });
-    expect(await inventory([otherId])).toEqual(['available']);
+    const next = await confirm(other, second.id).expect(200);
+    expect((next.body as { customer: ConfirmedCustomer }).customer)
+      .toEqual((confirmed.body as { customer: ConfirmedCustomer }).customer);
+    expect(await inventory([otherId])).toEqual(['sold']);
   });
 
   it('records a report racing expiration without taking inventory', async () => {
@@ -401,8 +417,8 @@ describe.skipIf(!databaseUrl)('reservation administration with PostgreSQL', () =
     const customText = 'Recoge tu compra mañana.\nTrae el folio.';
     const operations = new PostgresWhatsAppReservationRepository(pool, 15, 1, () => Promise.resolve(customText));
     expect(await operations.decidePayment(folio, actor, randomUUID(), {
-      action: 'confirm', paymentId: payment.id, bankTransactionId: randomUUID(), amount: '100.00', currency: 'MXN',
-    }, 'bank')).toBe('ok');
+      action: 'confirm', paymentId: payment.id,
+    })).toMatchObject({ customName: null });
 
     const messages = { sendReservationNotice: vi.fn() };
     await sendReservationNotice(new PostgresWhatsAppReservationRepository(pool), messages, folio, 'payment_confirmed');
@@ -514,10 +530,7 @@ describe.skipIf(!databaseUrl)('reservation administration with PostgreSQL', () =
       CHECK (to_status <> 'confirmed') NOT VALID
     `);
     try {
-      await request(app).post(`${endpoint}/${folio}/confirm`).send({
-        operationId: randomUUID(), paymentId: payment.id, amount: '100', currency: 'MXN',
-        receivingAccountId: 'bank', bankTransactionId: randomUUID(),
-      }).expect(500);
+      await confirm(folio, payment.id).expect(500);
       expect(await detail(folio)).toMatchObject({
         status: 'payment_review', payments: [{ status: 'reported', bankTransactionId: null }],
       });
@@ -531,9 +544,7 @@ describe.skipIf(!databaseUrl)('reservation administration with PostgreSQL', () =
     }).expect(200);
     const repository = new PostgresWhatsAppReservationRepository(pool);
     expect(await repository.availability([id])).toEqual([]);
-    const rejection = {
-      operationId: randomUUID(), paymentId: payment.id, reason: 'No se encontró un abono acreditado',
-    };
+    const rejection = { operationId: randomUUID(), paymentId: payment.id };
     await pool.query(`
       ALTER TABLE whatsapp_reservation_transitions ADD CONSTRAINT force_rejection_audit_failure
       CHECK (to_status <> 'cancelled') NOT VALID
@@ -550,9 +561,90 @@ describe.skipIf(!databaseUrl)('reservation administration with PostgreSQL', () =
     await request(app).post(`${endpoint}/${folio}/reject`).send(rejection).expect(200);
     await request(app).post(`${endpoint}/${folio}/reject`).send(rejection).expect(200);
     expect(await detail(folio)).toMatchObject({ status: 'cancelled', payments: [
-      { status: 'rejected', reason: rejection.reason }, { status: 'rejected' },
+      { status: 'rejected', reason: 'administratively_rejected' }, { status: 'rejected' },
     ] });
     expect(await repository.availability([id])).toEqual([id]);
     expect(await new PostgresArticleRepository(pool).findById(id)).toMatchObject({ status: 'available' });
+  });
+
+  it('creates a single customer only on confirmation, archives it and reactivates it with its name', async () => {
+    const sender = 'with-contact';
+    const initiallyRejected = await payable(await article(), sender);
+    const initialReceipt = await report(initiallyRejected, randomUUID(), randomUUID(), sender);
+    await request(app).post(`${endpoint}/${initiallyRejected}/reject`)
+      .send({ operationId: randomUUID(), paymentId: initialReceipt.id }).expect(200);
+    const first = await payable(await article(), sender);
+    const second = await payable(await article(), sender);
+    const receipt = await report(first, randomUUID(), randomUUID(), sender);
+    const additionalPurchase = await report(second, randomUUID(), randomUUID(), sender);
+    expect(await queryRows(pool, 'SELECT id FROM customers WHERE whatsapp_sender_id = $1', [sender])).toEqual([]);
+    expect((await detail(first)).history).toContainEqual(expect.objectContaining({
+      actor: sender, toStatus: 'reported', paymentAction: 'report',
+      actorInfo: { kind: 'whatsapp', name: 'Cliente', phoneNumber: '525598765432' },
+    }));
+
+    const operationId = randomUUID();
+    const [sale, otherSale] = await Promise.all([
+      confirm(first, receipt.id, operationId).expect(200),
+      confirm(second, additionalPurchase.id).expect(200),
+    ]);
+    const { customer } = sale.body as { customer: ConfirmedCustomer };
+    expect(otherSale.body).toMatchObject({ customer });
+    const path = `${customersEndpoint}/${customer.id}`;
+    auth = { status: 'forbidden' };
+    await request(app).get(path).expect(403);
+    auth = { status: 'authenticated', actor };
+    await request(app).get(path).expect(200, {
+      ...customer, displayName: 'Cliente', phoneNumber: '525598765432',
+    });
+    await request(app).patch(`${path}/name`).send({ name: '\t  ' }).expect(400);
+    await request(app).patch(`${path}/name`).send({ name: '  Ana  ' }).expect(200, {
+      ...customer, customName: 'Ana', displayName: 'Ana', phoneNumber: '525598765432',
+    });
+    await request(app).patch(`${path}/name`).send({ name: null }).expect(200, {
+      ...customer, customName: null, displayName: 'Cliente', phoneNumber: '525598765432',
+    });
+    await request(app).patch(`${path}/name`).send({ name: 'Ana' }).expect(200);
+    const updated = await detail(first);
+    expect(updated.customer).toEqual({ id: customer.id, customName: 'Ana' });
+    expect(updated.history).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        actor: sender, toStatus: 'reported', paymentAction: 'report',
+        actorInfo: { kind: 'customer', name: 'Ana', phoneNumber: '525598765432' },
+      }),
+      expect.objectContaining({
+        actor, toStatus: 'verified', paymentAction: 'confirm',
+        actorInfo: { kind: 'administrator', name: null, phoneNumber: null },
+      }),
+    ]));
+    expect((await request(app).get(customersEndpoint).query({ pageSize: 1 }).expect(200)).body)
+      .toMatchObject({ page: 1, pageSize: 1, customers: [{ id: customer.id, customName: 'Ana' }] });
+    expect((await request(app).get(customersEndpoint).query({ page: 3, pageSize: 1 }).expect(200)).body)
+      .toMatchObject({ total: 2, customers: [] });
+    await request(app).delete(path).expect(204);
+    await request(app).get(path).expect(404);
+    expect((await request(app).get(customersEndpoint).expect(200)).body).toMatchObject({ total: 1 });
+
+    await confirm(first, receipt.id, operationId).expect(200);
+    const rejected = await payable(await article(), sender);
+    const rejectedReceipt = await report(rejected, randomUUID(), randomUUID(), sender);
+    await request(app).post(`${endpoint}/${rejected}/reject`)
+      .send({ operationId: randomUUID(), paymentId: rejectedReceipt.id }).expect(200);
+    await request(app).get(path).expect(404);
+    const archived = await detail(first);
+    expect(archived).toMatchObject({ status: 'confirmed', payments: [{ id: receipt.id }] });
+    expect(archived.customer).toBeUndefined();
+    expect(archived.history).toContainEqual(expect.objectContaining({
+      actor: sender,
+      actorInfo: { kind: 'whatsapp', name: 'Cliente', phoneNumber: '525598765432' },
+    }));
+
+    const newPurchase = await payable(await article(), sender);
+    const newReceipt = await report(newPurchase, randomUUID(), randomUUID(), sender);
+    expect((await confirm(newPurchase, newReceipt.id).expect(200)).body)
+      .toMatchObject({ customer: { id: customer.id, customName: 'Ana' } });
+    await request(app).get(path).expect(200, {
+      ...customer, customName: 'Ana', displayName: 'Ana', phoneNumber: '525598765432',
+    });
   });
 });

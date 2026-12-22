@@ -299,14 +299,25 @@ El catálogo de estados incluye `pending`, `awaiting_payment`, `payment_review`,
 | `GET` | `/api/admin/reservations/:folio` | Reserva, reportes e historial por folio o `404`. |
 | `GET` | `/api/admin/reservations/:folio/payments/:paymentId/evidence` | Descarga administrativa privada del comprobante. |
 | `POST` | `/api/admin/reservations/:folio/approve` | Aprueba con `operationId`; devuelve `409` si no hay inventario, se excede el límite o no se puede autorizar el pago. |
-| `POST` | `/api/admin/reservations/:folio/confirm` | Registra la venta con `operationId`, `paymentId`, `bankTransactionId`, `amount` decimal como texto y `currency: "MXN"`. La API usa la cuenta configurada. |
-| `POST` | `/api/admin/reservations/:folio/reject` | Rechaza el reporte con `operationId`, `paymentId` y `reason`. Si es el principal en revisión, cierra el folio y libera el apartado en la misma operación. |
+| `POST` | `/api/admin/reservations/:folio/confirm` | Recibe `operationId` y `paymentId`. Confirma la venta y devuelve la reserva actualizada con `customer: { id, customName }`. |
+| `POST` | `/api/admin/reservations/:folio/reject` | Recibe `operationId` y `paymentId`. Rechaza el comprobante principal, cancela la reserva y libera el apartado. Devuelve la reserva actualizada. |
 | `POST` | `/api/admin/reservations/:folio/reconcile` | Cierra un reporte en conciliación sin abono válido con `operationId`, `paymentId` y `reason`. |
 | `POST` | `/api/admin/reservations/:folio/cancel` | Rechaza una solicitud pendiente o cancela un apartado vigente sin pago en revisión, con `operationId` y `reason`. |
 
 Cada reserva incluye `folio` como texto, `createdAt`, `status`, `senderId`, los `articleIds` y `articleNames` históricos, y `displayName` y `phoneNumber` (`null` si faltan). Después de aprobar, incluye el importe congelado, `expiresAt` y `noticeStatus`. El listado devuelve el total del filtro aunque la página esté vacía.
 
-El reporte válido recibido antes del vencimiento conserva el apartado en `payment_review`. Los reportes tardíos o adicionales van a conciliación sin tomar inventario. El administrador verifica el importe exacto y el movimiento acreditado en la cuenta receptora antes de confirmar. El mismo movimiento no se puede usar en otra venta. La API devuelve `INVALID_TRANSITION`, `PAYMENT_ALREADY_USED` o `RESERVATION_EXPIRED` en los conflictos y requiere un UUID de operación que el cliente debe reutilizar al reintentar. La auditoría guarda las transiciones aplicadas. Esta entrega no registra ni ejecuta devoluciones.
+El reporte válido recibido antes del vencimiento conserva el apartado en `payment_review`. Los reportes tardíos o adicionales van a conciliación sin tomar inventario. La confirmación registra el total de los artículos del apartado en MXN sin verificar datos bancarios. La API devuelve `INVALID_TRANSITION` o `RESERVATION_EXPIRED` en los conflictos y requiere un UUID de operación que el cliente debe reutilizar al reintentar. La auditoría guarda las transiciones aplicadas. Esta entrega no registra ni ejecuta devoluciones.
+
+## Clientes de WhatsApp
+
+La primera venta confirmada crea la ficha del remitente. Las siguientes reutilizan la ficha y reactivan las archivadas conservando su nombre personalizado. El nombre visible usa el nombre personalizado, el del perfil de WhatsApp, el teléfono o «Sin nombre», en ese orden.
+
+| Método | Ruta administrativa | Resultado |
+|---|---|---|
+| `GET` | `/api/admin/customers` | Lista activa en orden descendente de ID con `customers`, `total`, `page` (por defecto 1) y `pageSize` (por defecto 20, máximo 100). |
+| `GET` | `/api/admin/customers/:id` | Ficha activa con `id` de texto, `customName`, `displayName` y `phoneNumber`, o `404`. |
+| `PATCH` | `/api/admin/customers/:id/name` | Asigna o cambia el nombre con `{ "name": "Ana" }`; `null` lo quita. Recorta espacios, rechaza nombres en blanco y devuelve la ficha actualizada. |
+| `DELETE` | `/api/admin/customers/:id` | Archiva la ficha sin borrar compras ni comprobantes. Devuelve `204` o `404` si la ficha no está activa. |
 
 ## Base de conocimiento FAQ
 

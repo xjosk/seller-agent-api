@@ -1,5 +1,5 @@
 import type {
-  Reservation, ReservationListQuery, ReservationPage, ReservationStatus,
+  ConfirmedCustomer, Reservation, ReservationListQuery, ReservationPage, ReservationStatus,
 } from '../../models/reservation-admin.model.js';
 import { queryRows, type PostgresPool } from '../database/postgres-database.js';
 import type { ReservationAdminRepository } from './reservation-admin-repository.js';
@@ -19,6 +19,34 @@ interface ReservationRow {
   confirmed_at: Date | null;
   amount: string | null;
   needs_reconciliation: boolean;
+}
+
+type HistoryEvent = NonNullable<Reservation['history']>[number];
+type HistoryRow = Omit<HistoryEvent, 'occurredAt' | 'actorInfo'> & {
+  occurredAt: Date;
+  senderId: string | null;
+  displayName: string | null;
+  phoneNumber: string | null;
+  customerId: string | null;
+  customName: string | null;
+};
+
+function historyEvent(row: HistoryRow, reservation: ReservationRow): HistoryEvent {
+  const { occurredAt, senderId, displayName, phoneNumber, customerId, customName, ...event } = row;
+  const kind = row.actor === 'system' ? 'system'
+    : customerId ? 'customer'
+    : senderId || row.actor === reservation.sender_id ? 'whatsapp'
+    : /^[^\s@]+@[^\s@]+$/.test(row.actor) ? 'administrator'
+    : 'unknown';
+  return {
+    ...event,
+    occurredAt: occurredAt.toISOString(),
+    actorInfo: {
+      kind,
+      name: customName ?? displayName,
+      phoneNumber: phoneNumber ?? (row.actor === reservation.sender_id ? reservation.phone_number : null),
+    },
+  };
 }
 
 const reconciliation = `EXISTS (
@@ -87,8 +115,13 @@ export class PostgresReservationAdminRepository implements ReservationAdminRepos
   }
 
   async findByFolio(folio: string): Promise<Reservation | undefined> {
-    const [row] = await queryRows<ReservationRow>(this.pool, `
-      ${ordersWithContact} WHERE orders.folio = $1
+    const [row] = await queryRows<ReservationRow & { customer: ConfirmedCustomer | null }>(this.pool, `
+      SELECT reservation.*, (
+        SELECT json_build_object('id', customer.id::text, 'customName', customer.custom_name)
+        FROM customers AS customer
+        WHERE customer.whatsapp_sender_id = reservation.sender_id AND customer.archived_at IS NULL
+      ) AS customer
+      FROM (${ordersWithContact} WHERE orders.folio = $1) AS reservation
     `, [folio]);
     if (!row) return;
     const [payments, history] = await Promise.all([
@@ -97,24 +130,32 @@ export class PostgresReservationAdminRepository implements ReservationAdminRepos
           bank_transaction_id AS "bankTransactionId", evidence_media_type AS "evidenceMediaType",
           resolution_reason AS reason FROM whatsapp_reservation_payments WHERE folio = $1 ORDER BY reported_at, id
       `, [folio]),
-      queryRows<Omit<NonNullable<Reservation['history']>[number], 'occurredAt'> & { occurredAt: Date }>(this.pool, `
+      queryRows<HistoryRow>(this.pool, `
         SELECT actor, occurred_at AS "occurredAt", operation_id AS "operationId",
-          from_status AS "fromStatus", to_status AS "toStatus", reason
+          from_status AS "fromStatus", to_status AS "toStatus", reason, action AS "paymentAction",
+          sender.whatsapp_sender_id AS "senderId", NULLIF(btrim(sender.display_name), '') AS "displayName",
+          NULLIF(btrim(sender.phone_number), '') AS "phoneNumber", customer.id::text AS "customerId",
+          customer.custom_name AS "customName"
         FROM (
-          SELECT actor, occurred_at, operation_id, from_status, to_status, reason
+          SELECT actor, occurred_at, operation_id, from_status, to_status, reason, NULL::text AS action
           FROM whatsapp_reservation_transitions WHERE folio = $1
           UNION ALL
-          SELECT actor, occurred_at, operation_id, from_status, to_status, reason
+          SELECT actor, occurred_at, operation_id, from_status, to_status, reason, action
           FROM whatsapp_reservation_payment_operations WHERE folio = $1
-        ) AS history ORDER BY occurred_at, operation_id, to_status
+        ) AS history
+        LEFT JOIN whatsapp_senders AS sender ON sender.whatsapp_sender_id = history.actor
+        LEFT JOIN customers AS customer ON customer.whatsapp_sender_id = sender.whatsapp_sender_id
+          AND customer.archived_at IS NULL
+        ORDER BY occurred_at, operation_id, to_status
       `, [folio]),
     ]);
     return {
       ...toReservation(row),
+      ...(row.customer ? { customer: row.customer } : {}),
       payments: payments.map(({ reported, reviewed, ...payment }) => ({
         ...payment, reportedAt: reported.toISOString(), reviewedAt: reviewed?.toISOString() ?? null,
       })),
-      history: history.map((event) => ({ ...event, occurredAt: event.occurredAt.toISOString() })),
+      history: history.map((event) => historyEvent(event, row)),
     };
   }
 

@@ -1,4 +1,5 @@
 import type { PoolClient } from 'pg';
+import type { ConfirmedCustomer } from '../../models/reservation-admin.model.js';
 import { formatArticleHeading } from '../articles/article-heading.js';
 import { queryRows, retryTransaction, withTransaction, type PostgresPool } from '../database/postgres-database.js';
 import type {
@@ -146,12 +147,13 @@ function acquisitionOutcome(order: ReservationOrder, cleanup: boolean): Reservat
 }
 
 export type PaymentDecision =
-  | { action: 'confirm'; paymentId: string; bankTransactionId: string; amount: string; currency: string }
-  | { action: 'reject' | 'reconcile'; paymentId: string; reason: string }
+  | { action: 'confirm'; paymentId: string }
+  | { action: 'reject'; paymentId: string }
+  | { action: 'reconcile'; paymentId: string; reason: string }
   | { action: 'cancel'; reason: string };
 
 export type PaymentDecisionResult =
-  'ok' | 'not_found' | 'INVALID_TRANSITION' | 'PAYMENT_ALREADY_USED' | 'RESERVATION_EXPIRED';
+  'ok' | 'not_found' | 'INVALID_TRANSITION' | 'RESERVATION_EXPIRED' | ConfirmedCustomer;
 
 export interface ReservationApprovalConfiguration {
   loadMessages?(): Promise<string | undefined>;
@@ -312,27 +314,32 @@ export class PostgresWhatsAppReservationRepository implements WhatsAppPaymentRep
   }
 
   async decidePayment(
-    folio: string, actor: string, requestId: string, decision: PaymentDecision, receivingAccountId?: string,
+    folio: string, actor: string, requestId: string, decision: PaymentDecision,
   ): Promise<PaymentDecisionResult> {
     const operationId = `admin:${requestId}`;
+    const reason = decision.action === 'confirm' ? 'administratively_confirmed'
+      : decision.action === 'reject' ? 'administratively_rejected' : decision.reason;
     const customText = decision.action === 'confirm' ? await this.loadConfirmationMessages?.() : undefined;
     try {
       return await retryTransaction(this.pool, async (client) => {
         const order = await lockOrder(client, folio);
         if (!order) return 'not_found';
-        const [previous] = await queryRows<{ matches: boolean }>(client, `
+        const [previous] = await queryRows<{ matches: boolean } & ConfirmedCustomer>(client, `
           SELECT operations.folio = $2 AND operations.actor = $3 AND action = $4 AND payment_id = $5
-            AND CASE WHEN $4 = 'confirm' THEN payment.amount = $6::numeric AND payment.currency = $7
-              AND payment.bank_transaction_id = $8 AND payment.receiving_account_id = $9
-              ELSE operations.reason = $10 END AS matches
+            AND ($4 = 'confirm' OR operations.reason = $6) AS matches,
+            customers.id::text, customers.custom_name AS "customName"
           FROM whatsapp_reservation_payment_operations AS operations
-          JOIN whatsapp_reservation_payments AS payment ON payment.id = operations.payment_id
+          JOIN whatsapp_reservation_orders AS orders USING (folio)
+          LEFT JOIN customers USING (whatsapp_sender_id)
           WHERE operation_id = $1
         `, [operationId, folio, actor, decision.action, 'paymentId' in decision ? decision.paymentId : null,
-          decision.action === 'confirm' ? decision.amount : null, decision.action === 'confirm' ? decision.currency : null,
-          decision.action === 'confirm' ? decision.bankTransactionId : null, receivingAccountId ?? null,
-          decision.action === 'confirm' ? null : decision.reason]);
-        if (previous) return previous.matches ? 'ok' : 'INVALID_TRANSITION';
+          reason]);
+        if (previous) {
+          if (!previous.matches) return 'INVALID_TRANSITION';
+          if (decision.action !== 'confirm') return 'ok';
+          return previous.id ? { id: previous.id, customName: previous.customName } : 'INVALID_TRANSITION';
+        }
+        let customer: ConfirmedCustomer | undefined;
         let closesOrder = decision.action === 'confirm' || decision.action === 'cancel';
         if (decision.action === 'cancel') {
           const [cancelled] = await queryRows<{ actor: string }>(client, `
@@ -354,16 +361,17 @@ export class PostgresWhatsAppReservationRepository implements WhatsAppPaymentRep
             return 'RESERVATION_EXPIRED';
           }
           const isOpen = ['reported', 'reconciliation_required'].includes(payment.status);
-          if (!isOpen || (decision.action === 'reconcile' && payment.status !== 'reconciliation_required')) {
+          if (!isOpen || (decision.action === 'reconcile' && payment.status !== 'reconciliation_required')
+              || (decision.action === 'reject' && (payment.status !== 'reported' || order.status !== 'payment_review'))) {
             return 'INVALID_TRANSITION';
           }
           if (decision.action === 'confirm') {
-            if (!receivingAccountId || decision.currency !== 'MXN' || order.status !== 'payment_review'
+            if (order.status !== 'payment_review'
                 || payment.status !== 'reported'
                 || order.articles.length !== order.articleIds.length
                 || order.articles.some(({ status }) => status !== 'available')) return 'INVALID_TRANSITION';
-            const [matches] = await queryRows<{ valid: boolean }>(client, `
-              SELECT count(*) = cardinality($2::bigint[]) AND sum(unit_price_mxn) = $3::numeric AS valid
+            const [sale] = await queryRows<{ amount: string }>(client, `
+              SELECT sum(unit_price_mxn)::text AS amount
               FROM whatsapp_reservation_items AS items
               WHERE folio = $1 AND article_id = ANY($2::bigint[])
                 AND num_nonnulls(cell_phone_id, computer_id, smart_glasses_id) = 1
@@ -371,34 +379,42 @@ export class PostgresWhatsAppReservationRepository implements WhatsAppPaymentRep
                   SELECT 1 FROM whatsapp_reservation_items AS other
                   JOIN whatsapp_reservation_orders AS orders USING (folio)
                   WHERE other.folio <> items.folio AND other.article_id = items.article_id
-                    AND ${effectiveCommitment('$4::timestamptz')}
+                    AND ${effectiveCommitment('$3::timestamptz')}
                 )
-            `, [folio, order.articleIds, decision.amount, order.now]);
-            if (!matches?.valid) return 'INVALID_TRANSITION';
+              HAVING count(*) = cardinality($2::bigint[])
+            `, [folio, order.articleIds, order.now]);
+            if (!sale) return 'INVALID_TRANSITION';
             await client.query(`
-              UPDATE whatsapp_reservation_payments SET status = 'verified', receiving_account_id = $2,
-                bank_transaction_id = $3, amount = $4, currency = $5, verified_at = $6, reviewed_at = $6,
-                resolved_at = $6, resolution_actor = $7, resolution_reason = 'bank_verified' WHERE id = $1
-            `, [decision.paymentId, receivingAccountId, decision.bankTransactionId, decision.amount,
-              decision.currency, order.now, actor]);
+              UPDATE whatsapp_reservation_payments SET status = 'verified', reviewed_at = $2,
+                resolved_at = $2, resolution_actor = $3, resolution_reason = $4 WHERE id = $1
+            `, [decision.paymentId, order.now, actor, reason]);
             await client.query(`UPDATE articles SET status = 'sold' WHERE id = ANY($1::bigint[])`, [order.articleIds]);
             await client.query(`
               UPDATE whatsapp_reservation_orders SET status = 'confirmed', confirmed_at = $2 WHERE folio = $1
              `, [folio, order.now]);
-            await this.enqueuePaymentConfirmation(client, folio, decision.paymentId, decision.amount, customText);
+            [customer] = await queryRows<ConfirmedCustomer>(client, `
+              INSERT INTO customers (whatsapp_sender_id)
+              SELECT whatsapp_sender_id FROM whatsapp_reservation_orders WHERE folio = $1
+              ON CONFLICT (whatsapp_sender_id) DO UPDATE SET
+                updated_at = CASE WHEN customers.archived_at IS NOT NULL THEN NOW() ELSE customers.updated_at END,
+                archived_at = NULL
+              RETURNING id::text, custom_name AS "customName"
+            `, [folio]);
+            if (!customer) throw new Error('Missing customer for confirmed reservation');
+            await this.enqueuePaymentConfirmation(client, folio, decision.paymentId, sale.amount, customText);
           } else {
-            closesOrder = decision.action === 'reject' && payment.status === 'reported' && order.status === 'payment_review';
+            closesOrder = decision.action === 'reject';
             await client.query(`
               UPDATE whatsapp_reservation_payments SET status = 'rejected', reviewed_at = $2,
                 resolved_at = $2, resolution_actor = $3, resolution_reason = $4 WHERE id = $1
-            `, [decision.paymentId, order.now, actor, decision.reason]);
+            `, [decision.paymentId, order.now, actor, reason]);
           }
           await client.query(`
             INSERT INTO whatsapp_reservation_payment_operations
               (operation_id, folio, payment_id, actor, occurred_at, reason, action, from_status, to_status)
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
           `, [operationId, folio, decision.paymentId, actor, order.now,
-            decision.action === 'confirm' ? 'bank_verified' : decision.reason, decision.action,
+            reason, decision.action,
             payment.status, decision.action === 'confirm' ? 'verified' : 'rejected']);
         }
         if (closesOrder) {
@@ -406,20 +422,18 @@ export class PostgresWhatsAppReservationRepository implements WhatsAppPaymentRep
             await client.query(`
               UPDATE whatsapp_reservation_orders SET status = 'cancelled', cancelled_at = $2,
                 cancellation_reason = $3 WHERE folio = $1
-            `, [folio, order.now, decision.reason]);
+            `, [folio, order.now, reason]);
           }
           await client.query(`
             INSERT INTO whatsapp_reservation_transitions
               (folio, operation_id, actor, occurred_at, reason, from_status, to_status)
             VALUES ($1, $2, $3, $4, $5, $6, $7)
-          `, [folio, operationId, actor, order.now, decision.action === 'confirm' ? 'bank_verified' : decision.reason,
+          `, [folio, operationId, actor, order.now, reason,
             order.status, decision.action === 'confirm' ? 'confirmed' : 'cancelled']);
         }
-        return 'ok';
+        return customer ?? 'ok';
       });
     } catch (error) {
-      if (error instanceof Error && 'constraint' in error &&
-          error.constraint === 'whatsapp_reservation_payments_bank_identity_key') return 'PAYMENT_ALREADY_USED';
       if (error instanceof Error && 'constraint' in error &&
           error.constraint === 'whatsapp_reservation_payment_operations_pkey') return 'INVALID_TRANSITION';
       throw error;
