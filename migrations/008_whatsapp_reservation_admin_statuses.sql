@@ -1,4 +1,5 @@
 ALTER TABLE whatsapp_reservation_orders
+  ALTER COLUMN created_at SET DEFAULT clock_timestamp(),
   ADD CONSTRAINT whatsapp_reservation_orders_status_check
     CHECK (status IN ('pending', 'awaiting_payment', 'payment_review', 'confirmed', 'expired', 'cancelled')),
   ADD CHECK (status NOT IN ('awaiting_payment', 'payment_review', 'expired') OR expires_at IS NOT NULL),
@@ -6,6 +7,19 @@ ALTER TABLE whatsapp_reservation_orders
 
 CREATE INDEX whatsapp_reservation_orders_expiry_idx
   ON whatsapp_reservation_orders (status, expires_at, folio);
+
+CREATE INDEX whatsapp_reservation_orders_pending_articles_idx
+  ON whatsapp_reservation_orders USING GIN (article_ids) WHERE status = 'pending';
+
+CREATE TABLE whatsapp_reservation_conflict_jobs (
+  folio BIGINT PRIMARY KEY REFERENCES whatsapp_reservation_orders,
+  approved_at TIMESTAMPTZ NOT NULL,
+  last_folio BIGINT NOT NULL DEFAULT 0,
+  completed_at TIMESTAMPTZ
+);
+
+CREATE INDEX whatsapp_reservation_conflict_jobs_open_idx
+  ON whatsapp_reservation_conflict_jobs (approved_at, folio) WHERE completed_at IS NULL;
 
 CREATE TABLE whatsapp_reservation_items (
   folio BIGINT NOT NULL REFERENCES whatsapp_reservation_orders,
@@ -51,7 +65,8 @@ CREATE TABLE whatsapp_reservation_transitions (
 
 CREATE TABLE whatsapp_reservation_outbox (
   folio BIGINT NOT NULL REFERENCES whatsapp_reservation_orders,
-  event_type TEXT NOT NULL CHECK (event_type IN ('payment_authorized', 'payment_confirmed', 'request_rejected')),
+  event_type TEXT NOT NULL
+    CHECK (event_type IN ('payment_authorized', 'payment_confirmed', 'request_rejected', 'article_unavailable')),
   amount_mxn NUMERIC(12,2),
   destination TEXT CHECK (btrim(destination) <> ''),
   custom_text TEXT CHECK (btrim(custom_text) <> ''),
@@ -61,7 +76,7 @@ CREATE TABLE whatsapp_reservation_outbox (
   created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
   PRIMARY KEY (folio, event_type),
   CHECK (
-    (event_type = 'request_rejected' AND amount_mxn IS NULL)
+    (event_type IN ('request_rejected', 'article_unavailable') AND amount_mxn IS NULL)
     OR (event_type IN ('payment_authorized', 'payment_confirmed') AND amount_mxn IS NOT NULL AND amount_mxn > 0)
   )
 );
