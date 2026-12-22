@@ -629,6 +629,76 @@ export class PostgresWhatsAppReservationRepository implements WhatsAppPaymentRep
     return expired;
   }
 
+  async processConflictBatch(limit = 50): Promise<void> {
+    await retryTransaction(this.pool, async (client) => {
+      const [job] = await queryRows<{
+        folio: string; last_folio: string; article_ids: string[]; whatsapp_sender_id: string;
+      }>(client, `
+        SELECT jobs.folio::text, jobs.last_folio::text, approved.article_ids, approved.whatsapp_sender_id
+        FROM whatsapp_reservation_conflict_jobs AS jobs
+        JOIN whatsapp_reservation_orders AS approved USING (folio)
+        JOIN whatsapp_reservation_outbox AS payment USING (folio)
+        WHERE jobs.completed_at IS NULL AND payment.event_type = 'payment_authorized'
+          AND payment.delivery_state IN ('sent', 'failed', 'skipped')
+        ORDER BY jobs.approved_at, jobs.folio
+        LIMIT 1 FOR UPDATE OF jobs SKIP LOCKED
+      `);
+      if (!job) return;
+
+      const candidates = await queryRows<{ folio: string }>(client, `
+        SELECT orders.folio::text FROM whatsapp_reservation_orders AS orders
+        JOIN whatsapp_reservation_conflict_jobs AS jobs ON jobs.folio = $1
+        WHERE orders.status = 'pending' AND orders.folio > $2
+          AND orders.created_at <= jobs.approved_at AND orders.whatsapp_sender_id <> $3
+          AND orders.article_ids && $4::text[]
+        ORDER BY orders.folio LIMIT $5
+      `, [job.folio, job.last_folio, job.whatsapp_sender_id, job.article_ids, limit]);
+
+      if (candidates.length) {
+        // Lock every potentially shared article before locking any candidate folio.
+        await selectedArticles(client, job.article_ids, true);
+        for (const { folio } of candidates) await this.cancelConflictingRequest(client, folio, job);
+      }
+
+      await client.query(`
+        UPDATE whatsapp_reservation_conflict_jobs SET last_folio = $2,
+          completed_at = CASE WHEN $3 THEN clock_timestamp() END WHERE folio = $1
+      `, [job.folio, candidates.at(-1)?.folio ?? job.last_folio, candidates.length < limit]);
+    });
+  }
+
+  private async cancelConflictingRequest(
+    client: PoolClient, folio: string, job: { folio: string; article_ids: string[] },
+  ): Promise<void> {
+    const [order] = await queryRows<{ article_ids: string[]; article_names: string[] }>(client, `
+      SELECT article_ids, article_names FROM whatsapp_reservation_orders
+      WHERE folio = $1 AND status = 'pending' FOR UPDATE
+    `, [folio]);
+    if (!order) return;
+    const shared = new Set(job.article_ids);
+    const available = new Set(await this.availability(order.article_ids.filter((id) => shared.has(id)), client));
+    const names = order.article_names.filter((_, index) => {
+      const id = order.article_ids[index];
+      return id !== undefined && shared.has(id) && !available.has(id);
+    });
+    if (!names.length) return;
+
+    const destination = await this.noticeDestination(client, folio);
+    await client.query(`
+      WITH cancelled AS (
+        UPDATE whatsapp_reservation_orders SET status = 'cancelled', cancelled_at = clock_timestamp(),
+          cancellation_reason = 'article_unavailable' WHERE folio = $1
+        RETURNING folio, cancelled_at
+      ), transition AS (
+        INSERT INTO whatsapp_reservation_transitions
+          (folio, operation_id, actor, occurred_at, reason, from_status, to_status)
+        SELECT folio, $2, 'system', cancelled_at, 'article_unavailable', 'pending', 'cancelled' FROM cancelled
+      )
+      INSERT INTO whatsapp_reservation_outbox (folio, event_type, destination, custom_text)
+      SELECT folio, 'article_unavailable', $3, $4 FROM cancelled
+    `, [folio, `conflict:${job.folio}`, destination, names.join(', ')]);
+  }
+
   async checkOrder(folio: string, senderId: string): Promise<ReservationOutcome | null> {
     const [order] = await queryRows<ReservationOrder>(this.pool, `
       SELECT ${orderResult} FROM whatsapp_reservation_orders WHERE folio = $1 AND whatsapp_sender_id = $2
