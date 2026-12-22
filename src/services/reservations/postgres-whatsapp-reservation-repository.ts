@@ -254,6 +254,9 @@ export class PostgresWhatsAppReservationRepository implements WhatsAppPaymentRep
           (folio, operation_id, actor, occurred_at, reason, from_status, to_status)
         VALUES ($1, $2, $3, $4, 'approved', 'pending', 'awaiting_payment')
       `, [folio, operationId, actor, now]);
+      await client.query(`
+        INSERT INTO whatsapp_reservation_conflict_jobs (folio, approved_at) VALUES ($1, $2)
+      `, [folio, now]);
       return 'ok';
     });
   }
@@ -569,6 +572,14 @@ export class PostgresWhatsAppReservationRepository implements WhatsAppPaymentRep
         return { kind, cleanup: true };
       }
       if (decision !== 'confirm') return { kind: 'pending', names };
+      // Use the same article lock order as approval and read availability after acquiring the locks.
+      await selectedArticles(client, pending.article_ids, true);
+      if ((await this.availability(pending.article_ids, client)).length !== pending.article_ids.length) {
+        await client.query(`
+          UPDATE whatsapp_reservation_confirmations SET cleanup_reason = 'unavailable' WHERE whatsapp_sender_id = $1
+        `, [senderId]);
+        return { kind: 'unavailable', cleanup: true };
+      }
       const order = await this.createRequest(client, senderId, messageId, pending.article_ids, names, profile);
       if (profile) {
         await client.query(`
