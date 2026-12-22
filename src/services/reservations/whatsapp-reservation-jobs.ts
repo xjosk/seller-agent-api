@@ -1,5 +1,5 @@
 import type {
-  PaymentNotice, PaymentNoticeEvent, PostgresWhatsAppReservationRepository,
+  PaymentNotice, ReservationNoticeEvent, PostgresWhatsAppReservationRepository,
 } from './postgres-whatsapp-reservation-repository.js';
 import { paymentNoticeParameters } from './whatsapp-reservation.service.js';
 import {
@@ -10,15 +10,21 @@ type NoticeSender = Pick<WhatsAppMessageService, 'sendReservationNotice'>;
 
 export async function sendReservationNotice(
   repository: PostgresWhatsAppReservationRepository, messages: NoticeSender, folio: string,
-  event: PaymentNoticeEvent,
+  event: ReservationNoticeEvent,
 ): Promise<void> {
   await repository.dispatchPaymentNotice(folio, async (notice) => {
     if (!notice.chat_open || !isWhatsAppDestination(notice.destination)) return 'skipped';
     try {
-      const body = notice.event_type === 'payment_authorized'
-        ? approvalNotice(notice)
-        : `¡Confirmamos tu pago! Tu compra con folio ${folio} quedó confirmada. Gracias por tu compra.`;
-      await messages.sendReservationNotice(notice.destination, [body, notice.custom_text].filter(Boolean).join('\n'));
+      if (notice.event_type === 'request_rejected') {
+        await messages.sendReservationNotice(
+          notice.destination, `Tu solicitud de apartado #${folio} fue rechazada. Motivo: ${notice.custom_text}`,
+        );
+      } else {
+        const body = notice.event_type === 'payment_authorized'
+          ? approvalNotice(notice)
+          : `¡Confirmamos tu pago! Tu compra con folio ${folio} quedó confirmada. Gracias por tu compra.`;
+        await messages.sendReservationNotice(notice.destination, [body, notice.custom_text].filter(Boolean).join('\n'));
+      }
       return 'sent';
     } catch (error) {
       if (error instanceof WhatsAppRequestRejected) return 'failed';

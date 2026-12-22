@@ -33,6 +33,14 @@ describe.skipIf(!databaseUrl)('reservation administration with PostgreSQL', () =
   let app: ReturnType<typeof createApp>;
   let auth: AdminAuthenticationResult;
   let legacyFolio: string;
+  const onRequestRejected = vi.fn<(folio: string) => void>();
+
+  function rejectionNotices(folio: string) {
+    return queryRows(pool, `
+      SELECT amount_mxn, custom_text FROM whatsapp_reservation_outbox
+      WHERE folio = $1 AND event_type = 'request_rejected'
+    `, [folio]);
+  }
 
   async function migrate(file: string) {
     const sql = await readFile(new URL(`../../migrations/${file}`, import.meta.url), 'utf8');
@@ -140,6 +148,7 @@ describe.skipIf(!databaseUrl)('reservation administration with PostgreSQL', () =
           repository: operations,
           approve: operations.approve.bind(operations),
           approvalConfiguration: {},
+          onRequestRejected,
           evidenceMetadata: repository,
           evidenceStorage: { download: () => Promise.resolve(Buffer.from('private evidence')) },
         },
@@ -152,6 +161,48 @@ describe.skipIf(!databaseUrl)('reservation administration with PostgreSQL', () =
   });
 
   afterAll(() => cleanup?.());
+
+  it('enforces outbox amounts by event', async () => {
+    const folio = legacyFolio;
+    const enqueue = (event: string, amount: number | null) => pool.query(`
+      INSERT INTO whatsapp_reservation_outbox (folio, event_type, amount_mxn) VALUES ($1, $2, $3)
+    `, [folio, event, amount]);
+    for (const event of ['payment_authorized', 'payment_confirmed']) {
+      await expect(enqueue(event, null)).rejects.toMatchObject({ code: '23514' });
+      await expect(enqueue(event, 0)).rejects.toMatchObject({ code: '23514' });
+      await enqueue(event, 100);
+    }
+    await expect(enqueue('request_rejected', 100)).rejects.toMatchObject({ code: '23514' });
+    await enqueue('request_rejected', null);
+    await pool.query('DELETE FROM whatsapp_reservation_outbox WHERE folio = $1', [folio]);
+  });
+
+  it('requires a reason for both rejection routes and only queues a cancellation from pending', async () => {
+    const pendingFolio = await order([await article()]);
+    const approvedFolio = await payable(await article());
+    const reviewFolio = await payable(await article());
+    const payment = await report(reviewFolio);
+    for (const reason of [undefined, ' \n ', 'x'.repeat(501)]) {
+      await request(app).post(`${endpoint}/${pendingFolio}/cancel`)
+        .send({ operationId: randomUUID(), reason }).expect(400);
+      await request(app).post(`${endpoint}/${reviewFolio}/reject`)
+        .send({ operationId: randomUUID(), paymentId: payment.id, reason }).expect(400);
+    }
+    expect(onRequestRejected).not.toHaveBeenCalled();
+    expect(await rejectionNotices(reviewFolio)).toEqual([]);
+    expect(await rejectionNotices(pendingFolio)).toEqual([]);
+
+    const operationId = randomUUID();
+    const reason = 'No disponible.\n  Sin sustituto.';
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await request(app).post(`${endpoint}/${pendingFolio}/cancel`)
+        .send({ operationId, reason: `  ${reason} \n` }).expect(200);
+    }
+    await cancel(approvedFolio).expect(200);
+    expect(onRequestRejected).toHaveBeenCalledExactlyOnceWith(pendingFolio);
+    expect(await rejectionNotices(pendingFolio)).toEqual([{ amount_mxn: null, custom_text: reason }]);
+    expect(await rejectionNotices(approvedFolio)).toEqual([]);
+  });
 
   it('preserves existing orders, returns contact data and paginates filtered results by numeric folio', async () => {
     const id = await article();
@@ -523,8 +574,10 @@ describe.skipIf(!databaseUrl)('reservation administration with PostgreSQL', () =
 
   it('rolls back a verified payment and inventory update if sale auditing fails', async () => {
     const id = await article();
-    const folio = await payable(id);
-    const payment = await report(folio);
+    const sender = 'with-contact';
+    const folio = await payable(id, sender);
+    await pool.query(`UPDATE whatsapp_reservation_orders SET delivery_destination = '525598765432' WHERE folio = $1`, [folio]);
+    const payment = await report(folio, randomUUID(), randomUUID(), sender);
     await pool.query(`
       ALTER TABLE whatsapp_reservation_transitions ADD CONSTRAINT force_sale_audit_failure
       CHECK (to_status <> 'confirmed') NOT VALID
@@ -538,19 +591,23 @@ describe.skipIf(!databaseUrl)('reservation administration with PostgreSQL', () =
     } finally {
       await pool.query('ALTER TABLE whatsapp_reservation_transitions DROP CONSTRAINT force_sale_audit_failure');
     }
-    const additional = await report(folio);
+    const additional = await report(folio, randomUUID(), randomUUID(), sender);
     await request(app).post(`${endpoint}/${folio}/reconcile`).send({
       operationId: randomUUID(), paymentId: additional.id, reason: 'Reporte adicional',
     }).expect(200);
     const repository = new PostgresWhatsAppReservationRepository(pool);
     expect(await repository.availability([id])).toEqual([]);
-    const rejection = { operationId: randomUUID(), paymentId: payment.id };
+    expect(await rejectionNotices(folio)).toEqual([]);
+    expect(onRequestRejected).not.toHaveBeenCalled();
+    const rejection = { operationId: randomUUID(), paymentId: payment.id, reason: '  Comprobante ilegible.  ' };
     await pool.query(`
       ALTER TABLE whatsapp_reservation_transitions ADD CONSTRAINT force_rejection_audit_failure
       CHECK (to_status <> 'cancelled') NOT VALID
     `);
     try {
       await request(app).post(`${endpoint}/${folio}/reject`).send(rejection).expect(500);
+      expect(await rejectionNotices(folio)).toEqual([]);
+      expect(onRequestRejected).not.toHaveBeenCalled();
       expect(await detail(folio)).toMatchObject({ status: 'payment_review', payments: [
         { status: 'reported' }, { status: 'rejected' },
       ] });
@@ -561,8 +618,15 @@ describe.skipIf(!databaseUrl)('reservation administration with PostgreSQL', () =
     await request(app).post(`${endpoint}/${folio}/reject`).send(rejection).expect(200);
     await request(app).post(`${endpoint}/${folio}/reject`).send(rejection).expect(200);
     expect(await detail(folio)).toMatchObject({ status: 'cancelled', payments: [
-      { status: 'rejected', reason: 'administratively_rejected' }, { status: 'rejected' },
+      { status: 'rejected', reason: 'Comprobante ilegible.' }, { status: 'rejected' },
     ] });
+    expect(onRequestRejected).toHaveBeenCalledExactlyOnceWith(folio);
+    expect(await rejectionNotices(folio)).toEqual([{ amount_mxn: null, custom_text: 'Comprobante ilegible.' }]);
+    const messages = { sendReservationNotice: vi.fn() };
+    await sendReservationNotice(repository, messages, folio, 'request_rejected');
+    expect(messages.sendReservationNotice).toHaveBeenCalledExactlyOnceWith(
+      '525598765432', `Tu solicitud de apartado #${folio} fue rechazada. Motivo: Comprobante ilegible.`,
+    );
     expect(await repository.availability([id])).toEqual([id]);
     expect(await new PostgresArticleRepository(pool).findById(id)).toMatchObject({ status: 'available' });
   });
@@ -572,7 +636,7 @@ describe.skipIf(!databaseUrl)('reservation administration with PostgreSQL', () =
     const initiallyRejected = await payable(await article(), sender);
     const initialReceipt = await report(initiallyRejected, randomUUID(), randomUUID(), sender);
     await request(app).post(`${endpoint}/${initiallyRejected}/reject`)
-      .send({ operationId: randomUUID(), paymentId: initialReceipt.id }).expect(200);
+      .send({ operationId: randomUUID(), paymentId: initialReceipt.id, reason: 'Comprobante ilegible' }).expect(200);
     const first = await payable(await article(), sender);
     const second = await payable(await article(), sender);
     const receipt = await report(first, randomUUID(), randomUUID(), sender);
@@ -629,7 +693,7 @@ describe.skipIf(!databaseUrl)('reservation administration with PostgreSQL', () =
     const rejected = await payable(await article(), sender);
     const rejectedReceipt = await report(rejected, randomUUID(), randomUUID(), sender);
     await request(app).post(`${endpoint}/${rejected}/reject`)
-      .send({ operationId: randomUUID(), paymentId: rejectedReceipt.id }).expect(200);
+      .send({ operationId: randomUUID(), paymentId: rejectedReceipt.id, reason: 'Comprobante ilegible' }).expect(200);
     await request(app).get(path).expect(404);
     const archived = await detail(first);
     expect(archived).toMatchObject({ status: 'confirmed', payments: [{ id: receipt.id }] });

@@ -6,12 +6,81 @@ import { PostgresAgentMessageRepository } from '../../../src/services/agent-mess
 import { createPostgresPool, migratePostgres, queryRows } from '../../../src/services/database/postgres-database.js';
 import { PostgresWhatsAppReservationRepository } from '../../../src/services/reservations/postgres-whatsapp-reservation-repository.js';
 import { WhatsAppReservationService } from '../../../src/services/reservations/whatsapp-reservation.service.js';
+import { processReservationJobs, sendReservationNotice } from '../../../src/services/reservations/whatsapp-reservation-jobs.js';
 import { PostgresWhatsAppCatalogSelectionRepository } from '../../../src/services/whatsapp/postgres-whatsapp-catalog-selection-repository.js';
+import { WhatsAppRequestRejected } from '../../../src/services/whatsapp/whatsapp-message.service.js';
 import { postWhatsAppMessage } from '../../helpers/webhook-test.helper.js';
 
 const databaseUrl = process.env['TEST_DATABASE_URL'];
 
 describe.skipIf(!databaseUrl)('WhatsApp reservations with PostgreSQL', () => {
+  it('dispatches pending rejection notices once and records skipped and failed deliveries', async () => {
+    if (!databaseUrl) return;
+    const pool = createPostgresPool(databaseUrl);
+    const sender = randomUUID();
+    const repository = new PostgresWhatsAppReservationRepository(pool);
+    const reason = 'No disponible.\n  Sin sustituto.';
+    const messages = {
+      sendReservationNotice: vi.fn<(destination: string, body: string) => Promise<void>>()
+        .mockResolvedValue(undefined),
+    };
+    const onSendFailure = vi.fn();
+    try {
+      await migratePostgres(pool);
+      await pool.query('INSERT INTO whatsapp_senders (whatsapp_sender_id) VALUES ($1)', [sender]);
+      for (const { destination, hoursAgo, state } of [
+        { destination: '525598765432', hoursAgo: 0, state: 'sent' },
+        { destination: '525598765432', hoursAgo: 25, state: 'skipped' },
+        { destination: 'invalid', hoursAgo: 0, state: 'skipped' },
+        { destination: '525598765432', hoursAgo: 0, state: 'failed' },
+      ]) {
+        messages.sendReservationNotice.mockClear();
+        if (state === 'failed') {
+          messages.sendReservationNotice.mockRejectedValueOnce(new WhatsAppRequestRejected('Rejected'));
+        }
+        const [order] = await queryRows<{ folio: string }>(pool, `
+          INSERT INTO whatsapp_reservation_orders (
+            whatsapp_sender_id, confirmation_message_id, article_ids, article_names,
+            delivery_destination, confirmation_received_at
+          ) VALUES ($1, $2, ARRAY['1'], ARRAY['Modelo'], $3, clock_timestamp() - make_interval(hours => $4))
+          RETURNING folio::text
+        `, [sender, randomUUID(), destination, hoursAgo]);
+        if (!order) throw new Error('Missing reservation fixture');
+        const { folio } = order;
+        expect(await repository.decidePayment(folio, 'admin', randomUUID(), { action: 'cancel', reason }))
+          .toBe('request_rejected');
+        await Promise.all([
+          processReservationJobs(repository, messages, onSendFailure),
+          sendReservationNotice(repository, messages, folio, 'request_rejected'),
+        ]);
+        expect(await queryRows(pool, `
+          SELECT status, delivery_state FROM whatsapp_reservation_orders
+          JOIN whatsapp_reservation_outbox USING (folio) WHERE folio = $1
+        `, [folio])).toEqual([{ status: 'cancelled', delivery_state: state }]);
+        if (state === 'skipped') {
+          expect(messages.sendReservationNotice).not.toHaveBeenCalled();
+        } else {
+          expect(messages.sendReservationNotice).toHaveBeenCalledExactlyOnceWith(
+            destination, `Tu solicitud de apartado #${folio} fue rechazada. Motivo: ${reason}`,
+          );
+        }
+      }
+      expect(onSendFailure).not.toHaveBeenCalled();
+    } finally {
+      try {
+        for (const table of ['whatsapp_reservation_outbox', 'whatsapp_reservation_transitions']) {
+          await pool.query(`DELETE FROM ${table} WHERE folio IN (
+            SELECT folio FROM whatsapp_reservation_orders WHERE whatsapp_sender_id = $1
+          )`, [sender]);
+        }
+        await pool.query('DELETE FROM whatsapp_reservation_orders WHERE whatsapp_sender_id = $1', [sender]);
+        await pool.query('DELETE FROM whatsapp_senders WHERE whatsapp_sender_id = $1', [sender]);
+      } finally {
+        await pool.end();
+      }
+    }
+  });
+
   it('keeps exact selections and recovers confirmation, cancellation and unavailability', async () => {
     if (!databaseUrl) return;
     const pool = createPostgresPool(databaseUrl);

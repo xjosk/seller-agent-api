@@ -225,6 +225,10 @@ const app = createApp({
         void sendReservationNotice(reservationRepository, messageService, folio, 'payment_confirmed')
           .catch(() => { logUncertainNotice(folio); });
       },
+      onRequestRejected: (folio) => {
+        void sendReservationNotice(reservationRepository, messageService, folio, 'request_rejected')
+          .catch(() => { logUncertainNotice(folio); });
+      },
       ...(approvalConfiguration ? { approvalConfiguration } : {}),
       evidenceMetadata: reservationAdminRepository,
       ...(evidence ? { evidenceStorage: evidence } : {}),

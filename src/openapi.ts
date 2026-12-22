@@ -497,9 +497,9 @@ const reservationPaths = {
   },
   ...Object.fromEntries([
     ['confirm', 'Confirmar pago y registrar la venta en MXN', schema(paymentConfirmationSchema, 'input')],
-    ['reject', 'Rechazar la solicitud y liberar el apartado', schema(paymentRejectionSchema, 'input')],
+    ['reject', 'Rechazar la solicitud con un motivo, liberar el apartado y encolar el aviso por WhatsApp', schema(paymentRejectionSchema, 'input')],
     ['reconcile', 'Cerrar conciliación sin abono válido', schema(paymentResolutionSchema, 'input')],
-    ['cancel', 'Cancelar la reserva', schema(reservationCancellationSchema, 'input')],
+    ['cancel', 'Cancelar la reserva con un motivo y encolar el aviso por WhatsApp si estaba pendiente', schema(reservationCancellationSchema, 'input')],
     ['approve', 'Aprobar el apartado y autorizar el pago', schema(reservationApprovalSchema, 'input')],
   ].map(([action, summary, input]) => [`/api/admin/reservations/{folio}/${action as string}`, {
     post: {

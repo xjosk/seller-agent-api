@@ -18,6 +18,7 @@ export interface ReservationPaymentAdministration {
   approvalConfiguration?: ReservationApprovalConfiguration;
   onApproved?: (folio: string) => void;
   onPaymentConfirmed?: (folio: string) => void;
+  onRequestRejected?: (folio: string) => void;
   evidenceMetadata: Pick<PostgresReservationAdminRepository, 'evidence'>;
   evidenceStorage?: Pick<S3PaymentEvidence, 'download'>;
 }
@@ -151,9 +152,14 @@ export function createReservationAdminRouter(
       const data = payload.data;
       let decision: PaymentDecision;
       if ('paymentId' in data) {
-        decision = 'reason' in data && typeof data.reason === 'string'
-          ? { action: 'reconcile', paymentId: data.paymentId, reason: data.reason }
-          : { action: action === 'confirm' ? 'confirm' : 'reject', paymentId: data.paymentId };
+        if (action === 'confirm') {
+          decision = { action, paymentId: data.paymentId };
+        } else if ((action === 'reject' || action === 'reconcile') && 'reason' in data && typeof data.reason === 'string') {
+          decision = { action, paymentId: data.paymentId, reason: data.reason };
+        } else {
+          response.status(400).json({ error: 'Invalid reservation or operation payload' });
+          return;
+        }
       } else {
         decision = { action: 'cancel', reason: data.reason };
       }
@@ -162,12 +168,13 @@ export function createReservationAdminRouter(
       );
       if (result === 'not_found') {
         response.status(404).json({ error: 'Reservation or payment not found' });
-      } else if (typeof result === 'string' && result !== 'ok') {
+      } else if (typeof result === 'string' && result !== 'ok' && result !== 'request_rejected') {
         response.status(409).json({ error: result });
       } else {
         if (decision.action === 'confirm') payments.onPaymentConfirmed?.(folio.data);
+        if (result === 'request_rejected') payments.onRequestRejected?.(folio.data);
         const reservation = await administration.findByFolio(folio.data);
-        response.json(result === 'ok' ? reservation : { ...reservation, customer: result });
+        response.json(typeof result === 'string' ? reservation : { ...reservation, customer: result });
       }
     });
   }
