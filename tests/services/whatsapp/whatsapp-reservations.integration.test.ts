@@ -249,6 +249,15 @@ describe.skipIf(!databaseUrl)('WhatsApp reservations with PostgreSQL', () => {
       expect(lastReply()).toContain(`Folio ${confirmed[1]?.folio ?? ''}: Pendiente de aprobación.`);
       await send(`Cancelar folio ${confirmed[1]?.folio ?? ''}`, otherSender);
 
+      await selections.save(sender, { catalogDate: nextDay, articleIds });
+      await send('Reservar 1,2');
+      expect(lastReply()).toContain('Marca Uno, Marca Dos');
+      await pool.query("UPDATE articles SET status = 'reserved' WHERE id = $1", [second]);
+      await send('Sí');
+      expect(lastReply()).toContain('Vuelve a abrir el catálogo');
+      await expect(selections.getCurrent(sender)).resolves.toBeNull();
+      expect(await orders()).toHaveLength(2);
+
       await pool.query(`DELETE FROM cell_phone_articles WHERE id = $1`, [second]);
       await selections.save(sender, { catalogDate: nextDay, articleIds: [first] });
       await send('Reservar 1,2');

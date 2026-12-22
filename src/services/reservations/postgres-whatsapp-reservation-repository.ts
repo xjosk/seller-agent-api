@@ -1,7 +1,9 @@
 import type { PoolClient } from 'pg';
 import type { ConfirmedCustomer } from '../../models/reservation-admin.model.js';
 import { formatArticleHeading } from '../articles/article-heading.js';
-import { queryRows, retryTransaction, withTransaction, type PostgresPool } from '../database/postgres-database.js';
+import {
+  queryRows, retryTransaction, withClientTransaction, withTransaction, type PostgresPool,
+} from '../database/postgres-database.js';
 import type {
   EvidenceMediaType, PaymentReportIdentity, ReportOutcome, WhatsAppPaymentReports,
 } from '../whatsapp/whatsapp-payment-report.service.js';
@@ -27,7 +29,7 @@ interface ReservationOrder {
   readonly amount_mxn: string | null;
 }
 
-export type ReservationNoticeEvent = 'payment_authorized' | 'payment_confirmed' | 'request_rejected';
+export type ReservationNoticeEvent = 'payment_authorized' | 'payment_confirmed' | 'request_rejected' | 'article_unavailable';
 
 interface NoticeDelivery {
   folio: string;
@@ -45,7 +47,7 @@ export interface PaymentNotice extends NoticeDelivery {
 
 type ReservationNotice = PaymentNotice
   | (NoticeDelivery & { event_type: 'payment_confirmed' })
-  | (NoticeDelivery & { event_type: 'request_rejected'; custom_text: string });
+  | (NoticeDelivery & { event_type: 'request_rejected' | 'article_unavailable'; custom_text: string });
 
 interface Confirmation {
   readonly article_ids: string[];
@@ -639,7 +641,11 @@ export class PostgresWhatsAppReservationRepository implements WhatsAppPaymentRep
         JOIN whatsapp_reservation_orders AS approved USING (folio)
         JOIN whatsapp_reservation_outbox AS payment USING (folio)
         WHERE jobs.completed_at IS NULL AND payment.event_type = 'payment_authorized'
-          AND payment.delivery_state IN ('sent', 'failed', 'skipped')
+          AND CASE payment.delivery_state
+            WHEN 'pending' THEN false
+            WHEN 'uncertain' THEN pg_try_advisory_xact_lock(-jobs.folio)
+            ELSE true
+          END
         ORDER BY jobs.approved_at, jobs.folio
         LIMIT 1 FOR UPDATE OF jobs SKIP LOCKED
       `);
@@ -706,25 +712,53 @@ export class PostgresWhatsAppReservationRepository implements WhatsAppPaymentRep
     return order ? acquisitionOutcome(order, false) : null;
   }
 
-  async pendingNotices(limit = 50): Promise<readonly { folio: string; event_type: ReservationNoticeEvent }[]> {
+  async pendingNotices(limit = 50, conflictsOnly = false): Promise<readonly { folio: string; event_type: ReservationNoticeEvent }[]> {
     return queryRows<{ folio: string; event_type: ReservationNoticeEvent }>(this.pool, `
       SELECT folio::text, event_type FROM whatsapp_reservation_outbox
-      WHERE delivery_state = 'pending'
+      WHERE delivery_state = 'pending' AND (NOT $2 OR event_type = 'article_unavailable')
       ORDER BY created_at, whatsapp_reservation_outbox.folio LIMIT $1
-    `, [limit]);
+    `, [limit, conflictsOnly]);
   }
 
   async dispatchPaymentNotice(
     folio: string, send: (notice: ReservationNotice) => Promise<'sent' | 'failed' | 'skipped'>,
     event: ReservationNoticeEvent = 'payment_authorized',
   ): Promise<boolean> {
+    const client = await this.pool.connect();
+    let discardClient = false;
+    try {
+      if (event === 'payment_authorized') {
+        // Negative folios are reserved for approval delivery locks. The lock survives the claim commit,
+        // but disappears on disconnect, allowing conflict processing to recover an uncertain attempt.
+        const [lock] = await queryRows<{ acquired: boolean }>(client,
+          'SELECT pg_try_advisory_lock(-$1::bigint) AS acquired', [folio]);
+        if (!lock?.acquired) return false;
+        try {
+          return await this.dispatchNotice(client, folio, send, event);
+        } finally {
+          await client.query('SELECT pg_advisory_unlock(-$1::bigint)', [folio]);
+        }
+      }
+      return await this.dispatchNotice(client, folio, send, event);
+    } catch (error) {
+      discardClient = true;
+      throw error;
+    } finally {
+      client.release(discardClient);
+    }
+  }
+
+  private async dispatchNotice(
+    client: PoolClient, folio: string, send: (notice: ReservationNotice) => Promise<'sent' | 'failed' | 'skipped'>,
+    event: ReservationNoticeEvent,
+  ): Promise<boolean> {
     // Persist an uncertain result before performing any external side effect. A crash cannot trigger a blind resend.
-    const claimed = await this.pool.query(`
+    const claimed = await client.query(`
       UPDATE whatsapp_reservation_outbox AS outbox SET delivery_state = 'uncertain'
       WHERE outbox.folio = $1 AND outbox.event_type = $2 AND outbox.delivery_state = 'pending'
     `, [folio, event]);
     if (claimed.rowCount !== 1) return false;
-    return withTransaction(this.pool, async (client) => {
+    return withClientTransaction(client, async () => {
       await client.query('SELECT 1 FROM whatsapp_reservation_orders WHERE folio = $1 FOR UPDATE', [folio]);
       const [notice] = await queryRows<ReservationNotice>(client, `
         SELECT orders.folio::text, outbox.event_type, orders.article_names, orders.expires_at, outbox.amount_mxn::text,
@@ -736,7 +770,8 @@ export class PostgresWhatsAppReservationRepository implements WhatsAppPaymentRep
         WHERE orders.folio = $1 AND outbox.event_type = $2 AND (
           ($2 = 'payment_authorized' AND orders.status = 'awaiting_payment' AND orders.expires_at > clock_timestamp())
           OR ($2 = 'payment_confirmed' AND orders.status = 'confirmed')
-          OR ($2 = 'request_rejected' AND orders.status = 'cancelled' AND outbox.custom_text IS NOT NULL))
+           OR ($2 IN ('request_rejected', 'article_unavailable') AND orders.status = 'cancelled'
+             AND outbox.custom_text IS NOT NULL))
       `, [folio, event]);
       const state = notice ? await send(notice) : 'skipped';
       await client.query(`

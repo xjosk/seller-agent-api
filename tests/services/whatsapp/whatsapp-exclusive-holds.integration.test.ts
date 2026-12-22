@@ -138,10 +138,10 @@ describe.skipIf(!databaseUrl)('exclusive inventory holds', () => {
     const sendReservationNotice = vi.fn().mockRejectedValueOnce(new Error('unknown delivery'));
     const messages = { sendReservationNotice };
     const onFailure = vi.fn();
+    expect(await repository.approve(older.folio, 'admin', 'older', configuration)).toBe('INSUFFICIENT_STOCK');
     await processReservationJobs(repository, messages, onFailure);
     expect(sendReservationNotice).not.toHaveBeenCalled();
     expect(await repository.availability([free])).toEqual([free]);
-    expect(await repository.approve(older.folio, 'admin', 'older', configuration)).toBe('INSUFFICIENT_STOCK');
     await pool.query(`
       UPDATE whatsapp_reservation_orders SET delivery_destination = $2,
         confirmation_received_at = clock_timestamp() WHERE folio = $1
@@ -159,7 +159,7 @@ describe.skipIf(!databaseUrl)('exclusive inventory holds', () => {
       LEFT JOIN whatsapp_reservation_outbox AS outbox USING (folio)
       WHERE orders.folio = ANY($1::bigint[]) ORDER BY orders.folio
     `, [[older.folio, younger.folio]])).toEqual([
-      { status: 'pending', delivery_state: null },
+      { status: 'cancelled', delivery_state: 'skipped' },
       { status: 'awaiting_payment', delivery_state: 'uncertain' },
     ]);
   });

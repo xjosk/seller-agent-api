@@ -13,8 +13,10 @@ import { createPostgresPool, queryRows, type PostgresPool } from '../../src/serv
 import { PostgresReservationAdminRepository } from '../../src/services/reservations/postgres-reservation-admin-repository.js';
 import { PostgresWhatsAppReservationRepository } from '../../src/services/reservations/postgres-whatsapp-reservation-repository.js';
 import { S3PaymentEvidence } from '../../src/services/reservations/s3-payment-evidence.js';
-import { sendReservationNotice } from '../../src/services/reservations/whatsapp-reservation-jobs.js';
-import { WhatsAppMessageService } from '../../src/services/whatsapp/whatsapp-message.service.js';
+import {
+  processReservationConflicts, processReservationJobs, sendReservationNotice,
+} from '../../src/services/reservations/whatsapp-reservation-jobs.js';
+import { WhatsAppMessageService, WhatsAppRequestRejected } from '../../src/services/whatsapp/whatsapp-message.service.js';
 import { WhatsAppPaymentReportService } from '../../src/services/whatsapp/whatsapp-payment-report.service.js';
 import { postWhatsAppMessage } from '../helpers/webhook-test.helper.js';
 
@@ -34,6 +36,7 @@ describe.skipIf(!databaseUrl)('reservation administration with PostgreSQL', () =
   let auth: AdminAuthenticationResult;
   let legacyFolio: string;
   const onRequestRejected = vi.fn<(folio: string) => void>();
+  const onApproved = vi.fn<(folio: string) => void>();
 
   function rejectionNotices(folio: string) {
     return queryRows(pool, `
@@ -148,6 +151,7 @@ describe.skipIf(!databaseUrl)('reservation administration with PostgreSQL', () =
           repository: operations,
           approve: operations.approve.bind(operations),
           approvalConfiguration: {},
+          onApproved,
           onRequestRejected,
           evidenceMetadata: repository,
           evidenceStorage: { download: () => Promise.resolve(Buffer.from('private evidence')) },
@@ -297,6 +301,119 @@ describe.skipIf(!databaseUrl)('reservation administration with PostgreSQL', () =
     expect(body).toMatch(new RegExp(`^Apartado ${target}: .+\\.\\nTotal: \\$100\\.00 MXN\\.\\nPaga antes de .+`));
     expect(body).toContain(`Envía una imagen o PDF antes del vencimiento con «Folio ${target}» en el pie.`);
     expect(await detail(target)).toMatchObject({ noticeStatus: 'sent' });
+    await operations.processConflictBatch();
+  });
+
+  it('returns approval while payment is sending and resumes an uncertain attempt without resending', async () => {
+    const ids = [await article(), await article()];
+    const unrelated = await article();
+    const target = await order(ids);
+    const sameSender = await order(ids);
+    const affected = await order([...ids, unrelated], undefined, 'with-contact');
+    const noOverlap = await order([unrelated], undefined, 'with-contact');
+    const closed = await order(ids, 'confirmed', 'with-contact');
+    const noDestination = await order(ids, undefined, 'with-contact');
+    const closedWindow = await order(ids, undefined, 'with-contact');
+    await pool.query(`
+      UPDATE whatsapp_reservation_orders SET delivery_destination = '525512345678',
+        confirmation_received_at = CASE WHEN folio = $2 THEN clock_timestamp() - interval '25 hours'
+          ELSE clock_timestamp() END WHERE folio = ANY($1::bigint[])
+    `, [[target, affected, closedWindow], closedWindow]);
+    await pool.query(`
+      INSERT INTO whatsapp_reservation_confirmations (whatsapp_sender_id, article_ids, article_names)
+      VALUES ('with-contact', $1, ARRAY['Uno', 'Dos'])
+    `, [ids]);
+
+    const operations = new PostgresWhatsAppReservationRepository(pool);
+    let signalStarted: (() => void) | undefined;
+    let finishSend: (() => void) | undefined;
+    const started = new Promise<void>((resolve) => { signalStarted = resolve; });
+    const interrupted = new Promise<void>((resolve) => { finishSend = resolve; });
+    const messages = { sendReservationNotice: vi.fn<(destination: string, body: string) => Promise<void>>()
+      .mockImplementationOnce(async () => {
+        signalStarted?.();
+        await interrupted;
+        throw new Error('Interrupted send');
+      })
+      .mockResolvedValue(undefined) };
+    const onFailure = vi.fn();
+    let attempt: Promise<void> | undefined;
+    onApproved.mockImplementationOnce((folio) => {
+      attempt = sendReservationNotice(operations, messages, folio, 'payment_authorized').catch(onFailure);
+      void attempt;
+    });
+    const operationId = randomUUID();
+    try {
+      const approval = await request(app).post(`${endpoint}/${target}/approve`).send({ operationId }).expect(200);
+      expect(approval.body).toMatchObject({ status: 'awaiting_payment' });
+      await started;
+      const late = await order(ids, undefined, 'with-contact');
+      await pool.query(`
+        UPDATE whatsapp_reservation_orders SET created_at = clock_timestamp() WHERE folio = $1
+      `, [late]);
+      const restarted = new PostgresWhatsAppReservationRepository(pool);
+      await restarted.processConflictBatch();
+      expect((await detail(affected)).status).toBe(pending);
+      finishSend?.();
+      await attempt;
+      expect(onFailure).toHaveBeenCalledOnce();
+      await request(app).post(`${endpoint}/${target}/approve`).send({ operationId }).expect(200);
+
+      await restarted.processConflictBatch(1);
+      await Promise.all([
+        processReservationConflicts(restarted, messages, onFailure),
+        processReservationConflicts(operations, messages, onFailure),
+      ]);
+      await processReservationJobs(restarted, messages, onFailure);
+      expect((await detail(target)).noticeStatus).toBe('uncertain');
+      expect(messages.sendReservationNotice.mock.calls.slice(1)).toEqual([[
+        '525512345678',
+        `No pudimos completar tu solicitud de apartado #${affected}. Ya no están disponibles: `
+        + `${ids.map((id) => `Nombre histórico ${id}`).join(', ')}. Vuelve a consultar el catálogo para hacer una nueva solicitud`,
+      ]]);
+      for (const folio of [sameSender, noOverlap, late]) expect((await detail(folio)).status).toBe(pending);
+      expect((await detail(closed)).status).toBe('confirmed');
+      for (const [folio, deliveryState] of [[affected, 'sent'], [noDestination, 'skipped'], [closedWindow, 'skipped']]) {
+        expect(await queryRows(pool, `
+          SELECT orders.status, transitions.reason, outbox.delivery_state
+          FROM whatsapp_reservation_orders AS orders
+          JOIN whatsapp_reservation_transitions AS transitions USING (folio)
+          JOIN whatsapp_reservation_outbox AS outbox USING (folio)
+          WHERE orders.folio = $1 AND transitions.to_status = 'cancelled'
+        `, [folio])).toEqual([{ status: 'cancelled', reason: 'article_unavailable', delivery_state: deliveryState }]);
+      }
+      expect(await queryRows(pool, 'SELECT article_ids FROM whatsapp_reservation_confirmations')).toEqual([{ article_ids: ids }]);
+    } finally {
+      finishSend?.();
+      await attempt;
+      await pool.query("DELETE FROM whatsapp_reservation_confirmations WHERE whatsapp_sender_id = 'with-contact'");
+    }
+  });
+
+  it.each(['failed', 'skipped', 'released'])('processes conflicts after payment notice outcome: %s', async (outcome) => {
+    const ids = [await article()];
+    const target = await order(ids);
+    const affected = await order(ids, undefined, 'with-contact');
+    if (outcome === 'failed') {
+      await pool.query(`
+        UPDATE whatsapp_reservation_orders SET delivery_destination = '525512345678',
+          confirmation_received_at = clock_timestamp() WHERE folio = $1
+      `, [target]);
+    }
+    const operations = new PostgresWhatsAppReservationRepository(pool);
+    const messages = { sendReservationNotice: vi.fn<(destination: string, body: string) => Promise<void>>()
+      .mockRejectedValueOnce(new WhatsAppRequestRejected('Rejected')) };
+    await request(app).post(`${endpoint}/${target}/approve`).send({ operationId: randomUUID() }).expect(200);
+    await operations.processConflictBatch();
+    expect((await detail(affected)).status).toBe(pending);
+    await sendReservationNotice(operations, messages, target, 'payment_authorized');
+    expect((await detail(target)).noticeStatus).toBe(outcome === 'failed' ? 'failed' : 'skipped');
+    if (outcome === 'released') await cancel(target).expect(200);
+    await processReservationConflicts(operations, messages, vi.fn());
+    expect((await detail(affected)).status).toBe(outcome === 'released' ? pending : 'cancelled');
+    if (outcome === 'released') {
+      expect(await queryRows(pool, 'SELECT event_type FROM whatsapp_reservation_outbox WHERE folio = $1', [affected])).toEqual([]);
+    }
   });
 
   it('shows approved items as reserved in inventory without changing catalog availability rules', async () => {

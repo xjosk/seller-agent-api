@@ -26,7 +26,9 @@ import {
   PostgresWhatsAppReservationRepository, type ReservationApprovalConfiguration,
 } from './services/reservations/postgres-whatsapp-reservation-repository.js';
 import { S3PaymentEvidence } from './services/reservations/s3-payment-evidence.js';
-import { processReservationJobs, sendReservationNotice } from './services/reservations/whatsapp-reservation-jobs.js';
+import {
+  processReservationConflicts, processReservationJobs, sendReservationNotice,
+} from './services/reservations/whatsapp-reservation-jobs.js';
 import { WhatsAppReservationService } from './services/reservations/whatsapp-reservation.service.js';
 import { PostgresWhatsAppCatalogSelectionRepository } from './services/whatsapp/postgres-whatsapp-catalog-selection-repository.js';
 import { WhatsAppMessageService } from './services/whatsapp/whatsapp-message.service.js';
@@ -219,7 +221,9 @@ const app = createApp({
       approve: reservationRepository.approve.bind(reservationRepository),
       onApproved: (folio) => {
         void sendReservationNotice(reservationRepository, messageService, folio, 'payment_authorized')
-          .catch(() => { logUncertainNotice(folio); });
+          .catch(() => { logUncertainNotice(folio); })
+          .then(() => processReservationConflicts(reservationRepository, messageService, logUncertainNotice))
+          .catch((error: unknown) => { console.error('Reservation conflict processing failed', error); });
       },
       onPaymentConfirmed: (folio) => {
         void sendReservationNotice(reservationRepository, messageService, folio, 'payment_confirmed')

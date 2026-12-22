@@ -16,6 +16,17 @@ export async function withTransaction<T>(
 ): Promise<T> {
   const client = await pool.connect();
   try {
+    return await withClientTransaction(client, operation);
+  } finally {
+    client.release();
+  }
+}
+
+export async function withClientTransaction<T>(
+  client: PoolClient,
+  operation: (client: PoolClient) => Promise<T>,
+): Promise<T> {
+  try {
     await client.query('BEGIN');
     const result = await operation(client);
     await client.query('COMMIT');
@@ -23,8 +34,6 @@ export async function withTransaction<T>(
   } catch (error) {
     await client.query('ROLLBACK');
     throw error;
-  } finally {
-    client.release();
   }
 }
 
