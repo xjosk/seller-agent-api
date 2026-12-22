@@ -20,7 +20,7 @@ const unsupportedContentReply = 'Por ahora solo puedo responder mensajes de text
 const newSearchReply = 'Pídeme una nueva búsqueda para ver opciones.';
 const unavailableArticleReply = 'Ese artículo ya no está disponible. Puedes elegir otro número.';
 const continueReply = 'Puedes continuar con otra petición.';
-const reservationSuggestion = 'Reserva con ‘Quiero reservar’ o ‘Reservar’ 1,2,3,4';
+const reservationSuggestion = '«Reservar 1, 2» o «Apartar 1, 2» (usa los números de los artículos que quieres apartar)';
 const reservationCatalogFollowUp = `Consulta con «Detalle del 1» o «Foto del 1» usando el número del artículo.\n${reservationSuggestion}`;
 
 type SelectionRepository = Pick<PostgresWhatsAppCatalogSelectionRepository,
@@ -164,7 +164,7 @@ export class WhatsAppConversationService {
             await this.conversation.openWelcomeCatalog(threadId, {
               catalogFormat: this.catalogFeature.catalogFormat,
               ...(this.selections?.allocateNumbers ? { deferCatalogDelivery: true } : {}),
-              ...(this.reservations ? { catalogListFollowUp: reservationCatalogFollowUp } : {}),
+              catalogListFollowUp: '',
             }, async (reply) => {
               if (reply.catalogSelection) {
                 await this.sendCatalogPage(message, senderId, reply, reply.catalogSelection);
@@ -295,7 +295,7 @@ export class WhatsAppConversationService {
         if (imageKey) await this.sendPhoto(message, imageKey, caption, caption);
         else await this.messages.sendTextReply(message, caption);
       }
-      await this.messages.sendTextReply(message, followUp);
+      if (followUp) await this.messages.sendTextReply(message, followUp);
     } else {
       await this.sendLongReply(message, reply.text);
     }

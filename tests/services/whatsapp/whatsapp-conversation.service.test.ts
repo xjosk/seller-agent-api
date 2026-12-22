@@ -196,8 +196,9 @@ describe('WhatsAppConversationService', () => {
     images.download.mockResolvedValue(image);
     const options = { showOnFirstGreet: automatic, catalogFormat: format };
     const agentMessages = automatic ? { list: vi.fn().mockResolvedValue(greetings('Bienvenido')) } : undefined;
+    const reservations = { handleTurn: vi.fn().mockResolvedValue(null) };
     const service = new WhatsAppConversationService(conversation, messages, images, selections,
-      options, catalog, undefined, agentMessages);
+      options, catalog, undefined, agentMessages, reservations);
     const send = (body: string) => service.handleMessage({ ...incomingMessage, text: { body } });
 
     if (!automatic) {
@@ -206,17 +207,22 @@ describe('WhatsAppConversationService', () => {
       messages.sendTextReply.mockClear();
     }
     await send(opening);
-    if (automatic) expect(classifyInput).not.toHaveBeenCalled();
+    if (agentMessages) {
+      expect(classifyInput).not.toHaveBeenCalled();
+      expect(agentMessages.list).toHaveBeenCalledTimes(1);
+      const welcomeTexts = messages.sendTextReply.mock.calls.map(([, text]) => text);
+      expect(welcomeTexts).toHaveLength(format === 'photo' ? 4 : 3);
+      expect(welcomeTexts[0]).toBe('Bienvenido');
+      expect(welcomeTexts[1]).toContain('Resultados disponibles: 3. Página 1.');
+      expect(welcomeTexts.slice(0, -1).join('\n')).not.toContain('Consulta con «Detalle del 1»');
+      expect(welcomeTexts.at(-1)).toContain('Puedes usar estas sugerencias');
+      expect(welcomeTexts.at(-1)).toContain('• «Reservar 1, 2» o «Apartar 1, 2»');
+      expect(welcomeTexts.at(-1)).toContain('«Foto del 1» (cambia 1 por el número del artículo)');
+    } else {
+      expect(messages.sendTextReply.mock.lastCall?.[1]).toContain('Consulta con «Detalle del 1»');
+    }
     await send('Hola');
     expect(list).toHaveBeenCalledTimes(1);
-    if (agentMessages) {
-      expect(agentMessages.list).toHaveBeenCalledTimes(1);
-      expect(messages.sendTextReply.mock.calls[0]?.[1]).toBe('Bienvenido');
-      const welcomeTexts = messages.sendTextReply.mock.calls
-        .filter(([message]) => message.text?.body === opening).map(([, text]) => text);
-      expect(welcomeTexts[1]).toContain('Resultados disponibles: 3. Página 1.');
-      expect(welcomeTexts.at(-1)).toContain('Puedes usar estas sugerencias');
-    }
     expect(list).toHaveBeenCalledWith(expect.objectContaining({ page: 1, pageSize: 20, status: 'available' }));
     if (format === 'photo') {
       const openingMessage = { ...incomingMessage, text: { body: opening } };

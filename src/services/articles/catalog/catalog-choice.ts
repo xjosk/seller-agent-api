@@ -31,7 +31,7 @@ export function catalogChoice(input: string) {
 }
 
 export function reservationNumbers(text: string): readonly number[] | null {
-  const request = /^(?:quiero reservar|reservar)(?:\s+(.*))?$/.exec(normalizeCatalogChoice(text));
+  const request = /^(?:quiero )?(?:reservar|apartar)(?:\s+(.*))?$/.exec(normalizeCatalogChoice(text));
   if (!request) return null;
 
   const numbers = (request[1] ?? '').split(/\s*(?:[,;/]\s*(?:y\s+)?|\s+y\s+)\s*/)

@@ -79,7 +79,7 @@ describe.skipIf(!databaseUrl)('WhatsApp reservations with PostgreSQL', () => {
       expect(await queryRows(pool, `
         SELECT 1 FROM whatsapp_senders WHERE whatsapp_sender_id = ANY($1::text[])
       `, [senders])).toEqual([]);
-      expect(lastReply()).toMatch(/Ver catálogo.*\n.*Reserva con ‘Quiero reservar’ o ‘Reservar’ 1,2,3,4/);
+      expect(lastReply()).toMatch(/Ver catálogo.*\n• «Reservar 1, 2» o «Apartar 1, 2»/);
       listMessages.mockClear();
       await send('Sí');
       expect(await orders()).toEqual([]);

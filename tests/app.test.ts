@@ -120,7 +120,7 @@ describe('WhatsApp catalog behavior', () => {
     }).expect(200);
 
     expect(openWelcomeCatalog).toHaveBeenCalledExactlyOnceWith(
-      'whatsapp:16505551234', { catalogFormat: 'text' }, expect.any(Function),
+      'whatsapp:16505551234', { catalogFormat: 'text', catalogListFollowUp: '' }, expect.any(Function),
     );
     expect(generateFallbackReplyWithMedia).not.toHaveBeenCalled();
     expect(sendTextReply).toHaveBeenCalledTimes(3);

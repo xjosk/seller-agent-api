@@ -228,7 +228,7 @@ async function generalCatalogReply(
     ...(photo && article.images[0] ? { imageKey: article.images[0].key } : {}),
   }));
   return new AIMessage({
-    content: [header, ...entries.map(({ caption }) => caption), followUp].join('\n'),
+    content: [header, ...entries.map(({ caption }) => caption), ...(followUp ? [followUp] : [])].join('\n'),
     response_metadata: {
       guardrail_approved: true,
       general_catalog_page: result.page,
@@ -653,7 +653,8 @@ If an inventory search returns no articles, say there are no available articles 
           return { id, number, ...entry, caption: entry.caption.replace(/^\d+\./, `${String(number)}.`) };
         }).sort((left, right) => left.number - right.number);
         const selection = { ...catalogSelection, articleIds: entries.map(({ id }) => id) };
-        const text = [page.header, ...entries.map(({ caption }) => caption), page.followUp].join('\n');
+        const text = [page.header, ...entries.map(({ caption }) => caption),
+          ...(page.followUp ? [page.followUp] : [])].join('\n');
         const photos = reply.catalogPhotos ? { ...page, entries } : undefined;
         await deliver({ text, catalogSelection: selection, ...(photos ? { catalogPhotos: photos } : {}) });
         const metadata: BaseMessage['response_metadata'] = {
