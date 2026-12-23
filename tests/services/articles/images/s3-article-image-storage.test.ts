@@ -77,7 +77,15 @@ describe('S3ArticleImageStorage', () => {
       name: 'ArticleImageStorageUnavailableError',
       message: 'Article image storage is unavailable',
     }));
-    await expect(storage.upload({ key: 'x', body: Buffer.alloc(1), contentType: 'image/webp' }))
+    await expect(storage.upload({ key: 'articles/42/failure.webp', body: Buffer.alloc(1), contentType: 'image/webp' }))
       .rejects.toBeInstanceOf(ArticleImageStorageUnavailableError);
+  });
+
+  it('does not send keys outside the article prefix to S3', async () => {
+    const send = vi.fn();
+    const storage = new S3ArticleImageStorage(config, { send });
+    await expect(storage.download('payments/file.webp')).rejects.toThrow(TypeError);
+    await expect(storage.delete('articles/../file.webp')).rejects.toThrow(TypeError);
+    expect(send).not.toHaveBeenCalled();
   });
 });

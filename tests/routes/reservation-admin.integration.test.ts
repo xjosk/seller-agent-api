@@ -674,6 +674,7 @@ describe.skipIf(!databaseUrl)('reservation administration with PostgreSQL', () =
       stored = await administration.evidence(folio, payment.id);
       if (!stored) throw new Error('Missing test evidence');
       expect(stored.key).toMatch(/^payments\/[a-f0-9-]{36}$/);
+      await expect(evidence.download(`articles/1/${randomUUID()}.webp`)).rejects.toThrow();
       const anonymous = await fetch(`${storageEndpoint}/${evidenceBucket}/${stored.key}`);
       expect(anonymous.status).toBe(403);
       const path = `${endpoint}/${folio}/payments/${payment.id}/evidence`;

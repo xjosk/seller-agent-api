@@ -27,6 +27,12 @@ interface S3ClientLike {
   send(command: PutObjectCommand | DeleteObjectCommand): Promise<unknown>;
 }
 
+function requireArticleImageKey(key: string): void {
+  if (!/^articles\/[a-z0-9-]+\/[^/\\]+\.webp$/.test(key)) {
+    throw new TypeError('Invalid article image storage key');
+  }
+}
+
 export class S3ArticleImageStorage implements ArticleImageStorage {
   private readonly client: S3ClientLike;
   private readonly bucket: string;
@@ -47,6 +53,7 @@ export class S3ArticleImageStorage implements ArticleImageStorage {
   }
 
   async upload({ key, body, contentType }: ArticleImageUpload): Promise<void> {
+    requireArticleImageKey(key);
     try {
       await this.client.send(new PutObjectCommand({
         Bucket: this.bucket,
@@ -61,6 +68,7 @@ export class S3ArticleImageStorage implements ArticleImageStorage {
   }
 
   async delete(key: string): Promise<void> {
+    requireArticleImageKey(key);
     try {
       await this.client.send(new DeleteObjectCommand({ Bucket: this.bucket, Key: key }));
     } catch (error) {
@@ -69,6 +77,7 @@ export class S3ArticleImageStorage implements ArticleImageStorage {
   }
 
   async download(key: string): Promise<Buffer> {
+    requireArticleImageKey(key);
     try {
       const { Body } = await this.client.send(new GetObjectCommand({ Bucket: this.bucket, Key: key }));
       if (!Body) {
