@@ -29,6 +29,10 @@ import {
   reservationStatusSchema,
 } from './models/reservation-admin.model.js';
 import { whatsAppWebhookSchema } from './models/whatsapp-webhook.model.js';
+import {
+  conversationCommandResultSchema, conversationCommandSchema, conversationDetailSchema, conversationHistorySchema,
+  conversationIdSchema, conversationMessageSchema, conversationPageSchema, conversationSummarySchema,
+} from './models/whatsapp-conversation-admin.model.js';
 import { MAX_IMAGE_FILE_BYTES } from './services/articles/images/article-image-processor.js';
 
 function schema(model: z.ZodType, io: 'input' | 'output' = 'output') {
@@ -587,6 +591,60 @@ const customerPaths = {
   },
 };
 
+const conversationAdmin = { tags: ['Conversaciones de WhatsApp'], security: adminSecurity };
+const conversationPath = '/api/admin/whatsapp/conversations';
+const conversationId = { name: 'conversationId', in: 'path', required: true, schema: schema(conversationIdSchema) };
+const conversationPagination = [
+  { name: 'cursor', in: 'query', schema: schema(conversationIdSchema) },
+  { name: 'limit', in: 'query', schema: { type: 'integer', minimum: 1, maximum: 100, default: 20 } },
+];
+function conversationPageOperation(summary: string, item: z.ZodType, scoped = true) {
+  return {
+    ...conversationAdmin, summary,
+    parameters: scoped ? [conversationId, ...conversationPagination] : conversationPagination,
+    responses: {
+      200: response('Página de resultados en orden interno descendente.', schema(conversationPageSchema(item))),
+      400: error('Consulta inválida.'),
+      ...(scoped ? { 404: missingResource } : {}),
+      ...adminErrors,
+    },
+  };
+}
+function conversationCommandOperation(summary: string) {
+  return {
+    ...conversationAdmin, summary, parameters: [conversationId],
+    requestBody: body(schema(conversationCommandSchema, 'input'), 'Revisión esperada e ID estable de la operación.'),
+    responses: {
+      200: response('Resultado registrado y estado vigente.', schema(conversationCommandResultSchema)),
+      400: error('Comando inválido.'), 404: missingResource,
+      409: error('Revisión obsoleta o ID de operación reutilizado.'), 413: payloadTooLarge,
+      ...adminErrors,
+    },
+  };
+}
+const conversationPaths = {
+  [conversationPath]: { get: conversationPageOperation('Listar conversaciones', conversationSummarySchema, false) },
+  [`${conversationPath}/{conversationId}`]: {
+    get: {
+      ...conversationAdmin, summary: 'Consultar el estado confirmado', parameters: [conversationId],
+      responses: { 200: response('Estado de la conversación.', schema(conversationDetailSchema)),
+        404: missingResource, ...adminErrors },
+    },
+  },
+  [`${conversationPath}/{conversationId}/messages`]: {
+    get: conversationPageOperation('Consultar mensajes', conversationMessageSchema),
+  },
+  [`${conversationPath}/{conversationId}/control-history`]: {
+    get: conversationPageOperation('Consultar auditoría de control', conversationHistorySchema),
+  },
+  [`${conversationPath}/{conversationId}/take-control`]: {
+    post: conversationCommandOperation('Tomar control manual'),
+  },
+  [`${conversationPath}/{conversationId}/resume-bot`]: {
+    post: conversationCommandOperation('Devolver el control al bot'),
+  },
+};
+
 export function createOpenApiDocument(options: {
   readonly auth: boolean;
   readonly articles: boolean;
@@ -595,6 +653,7 @@ export function createOpenApiDocument(options: {
   readonly agentMessages?: boolean;
   readonly reservations?: boolean;
   readonly customers?: boolean;
+  readonly whatsAppConversations?: boolean;
 }) {
   return {
     openapi: '3.1.0',
@@ -641,6 +700,7 @@ export function createOpenApiDocument(options: {
       ...(options.agentMessages && agentMessagePaths),
       ...(options.reservations && reservationPaths),
       ...(options.customers && customerPaths),
+      ...(options.whatsAppConversations && conversationPaths),
     },
     components: {
       schemas: options.articles ? { Article: publicArticle } : {},

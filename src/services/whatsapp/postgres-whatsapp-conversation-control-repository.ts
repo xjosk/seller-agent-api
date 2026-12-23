@@ -1,4 +1,5 @@
 import type { PoolClient } from 'pg';
+import type { ConversationPageQuery } from '../../models/whatsapp-conversation-admin.model.js';
 import type { WhatsAppAuxiliaryWebhookEvent, WhatsAppContact, WhatsAppMessage } from '../../models/whatsapp-webhook.model.js';
 import { queryRows, withTransaction, type PostgresPool } from '../database/postgres-database.js';
 
@@ -31,8 +32,48 @@ export interface WhatsAppControlCommand {
   readonly reason: string;
 }
 
+export class WhatsAppControlError extends Error {
+  constructor(readonly status: 403 | 404 | 409, message: string) {
+    super(message);
+  }
+}
+
 const controlColumns = 'id, mode, revision, legacy_sender_id AS "legacySenderId"';
 const resolverColumns = `${controlColumns}, resumed_at AS "resumedAt"`;
+
+const summaryColumns = `
+  c.id, c.mode,
+  COALESCE(customer.custom_name, profile.name, sender.display_name) AS label,
+  GREATEST(c.mode_changed_at, activity.at) AS "lastActivityAt",
+  sends.started AS "startedSends", sends.uncertain AS "uncertainSends"
+`;
+const summaryJoins = `
+  LEFT JOIN whatsapp_senders sender ON sender.whatsapp_sender_id = c.legacy_sender_id
+  LEFT JOIN customers customer ON customer.whatsapp_sender_id = c.legacy_sender_id
+    AND customer.archived_at IS NULL
+  LEFT JOIN LATERAL (
+    SELECT NULLIF(btrim(e.data #>> '{contact,profile,name}'), '') AS name
+    FROM whatsapp_conversation_events e
+    WHERE e.conversation_id = c.id AND e.type = 'MESSAGE_CREATED'
+      AND NULLIF(btrim(e.data #>> '{contact,profile,name}'), '') IS NOT NULL
+    ORDER BY e.id DESC LIMIT 1
+  ) profile ON TRUE
+  CROSS JOIN LATERAL (
+    SELECT max(m.received_at) AS at
+    FROM whatsapp_conversation_messages m WHERE m.conversation_id = c.id
+  ) activity
+  CROSS JOIN LATERAL (
+    SELECT count(*) FILTER (WHERE a.state = 'STARTED')::int AS started,
+      count(*) FILTER (WHERE a.state = 'UNCERTAIN')::int AS uncertain
+    FROM whatsapp_agent_jobs j JOIN whatsapp_agent_attempts a ON a.job_id = j.id
+    WHERE j.conversation_id = c.id AND a.state IN ('STARTED', 'UNCERTAIN')
+  ) sends
+`;
+
+function page<T extends { id: string }>(rows: readonly T[], limit: number) {
+  const items = rows.slice(0, limit);
+  return { items, nextCursor: rows.length > limit ? items.at(-1)?.id ?? null : null };
+}
 
 function senderAliases(phone: string | undefined, userId: string | undefined): WhatsAppAlias[] {
   const aliases: WhatsAppAlias[] = [];
@@ -52,6 +93,62 @@ export class PostgresWhatsAppConversationControlRepository {
     private readonly pool: PostgresPool,
     readonly scope: WhatsAppScope,
   ) {}
+
+  async listAdminConversations({ cursor, limit }: ConversationPageQuery) {
+    const rows = await queryRows<{ id: string }>(this.pool, `
+      SELECT ${summaryColumns}
+      FROM whatsapp_conversations c ${summaryJoins}
+      WHERE c.business_id = $1 AND c.phone_number_id = $2 AND ($3::bigint IS NULL OR c.id < $3)
+      ORDER BY c.id DESC LIMIT $4
+    `, [this.scope.businessId, this.scope.phoneNumberId, cursor ?? null, limit + 1]);
+    return page(rows, limit);
+  }
+
+  async findAdminConversation(id: string) {
+    const [row] = await queryRows(this.pool, `
+      SELECT ${summaryColumns}, c.revision, c.pause_reason AS "pauseReason",
+        CASE WHEN c.mode = 'HUMAN_ACTIVE' THEN c.mode_changed_at END AS "pausedAt",
+        c.last_human_message_at AS "lastHumanMessageAt", c.resumed_at AS "resumedAt",
+        COALESCE(n.status, 'UNVALIDATED') AS "numberStatus", n.reason AS "numberReason"
+      FROM whatsapp_conversations c ${summaryJoins}
+      LEFT JOIN whatsapp_number_automation n ON n.business_id = c.business_id AND n.phone_number_id = c.phone_number_id
+      WHERE c.business_id = $1 AND c.phone_number_id = $2 AND c.id = $3
+    `, [this.scope.businessId, this.scope.phoneNumberId, id]);
+    return row ?? null;
+  }
+
+  listAdminMessages(id: string, query: ConversationPageQuery) {
+    return this.listAdminConversationEntries(id, query, `
+      SELECT m.id, COALESCE(m.provider_at, m.received_at) AS at, m.direction, m.origin, m.type,
+        CASE WHEN m.type = 'text' THEN m.content->>'text'
+          WHEN m.type IN ('image', 'document') THEN COALESCE(m.content->>'caption', m.content->>'text') END AS text,
+        m.decision AS status
+      FROM whatsapp_conversation_messages m
+      WHERE m.conversation_id = c.id AND ($4::bigint IS NULL OR m.id < $4)
+      ORDER BY m.id DESC LIMIT $5
+    `);
+  }
+
+  listAdminControlHistory(id: string, query: ConversationPageQuery) {
+    return this.listAdminConversationEntries(id, query, `
+      SELECT h.id, h.previous_mode AS "previousMode", h.new_mode AS "newMode",
+        h.revision, h.actor, h.reason, h.changed_at AS at
+      FROM whatsapp_conversation_control_history h
+      WHERE h.conversation_id = c.id AND ($4::bigint IS NULL OR h.id < $4)
+      ORDER BY h.id DESC LIMIT $5
+    `);
+  }
+
+  private async listAdminConversationEntries(id: string, { cursor, limit }: ConversationPageQuery, entries: string) {
+    const rows = await queryRows<{ id: string | null }>(this.pool, `
+      SELECT entry.* FROM whatsapp_conversations c
+      LEFT JOIN LATERAL (${entries}) entry ON TRUE
+      WHERE c.business_id = $1 AND c.phone_number_id = $2 AND c.id = $3
+      ORDER BY entry.id DESC
+    `, [this.scope.businessId, this.scope.phoneNumberId, id, cursor ?? null, limit + 1]);
+    if (!rows.length) return null;
+    return page(rows.filter((row): row is { id: string } => row.id !== null), limit);
+  }
 
   async recordAdministrativeNotice(
     client: PoolClient, folio: string, eventType: string, text: string, externalId: string | null,
@@ -274,22 +371,20 @@ export class PostgresWhatsAppConversationControlRepository {
         [record.id, control.id, result]);
       if (!stored) return;
 
-      await client.query(`
-        UPDATE whatsapp_conversations SET last_human_message_at = GREATEST(last_human_message_at, clock_timestamp())
-        WHERE id = $1
-      `, [control.id]);
-      if (control.mode === 'HUMAN_ACTIVE') return;
       const [updated] = await queryRows<{ revision: string }>(client, `
         UPDATE whatsapp_conversations SET mode = 'HUMAN_ACTIVE', revision = revision + 1,
-          mode_changed_at = clock_timestamp(), mode_changed_by = 'whatsapp_business_app', pause_reason = 'BUSINESS_APP'
+          last_human_message_at = GREATEST(last_human_message_at, clock_timestamp()),
+          mode_changed_at = CASE WHEN mode = 'BOT_ACTIVE' THEN clock_timestamp() ELSE mode_changed_at END,
+          mode_changed_by = CASE WHEN mode = 'BOT_ACTIVE' THEN 'whatsapp_business_app' ELSE mode_changed_by END,
+          pause_reason = COALESCE(pause_reason, 'BUSINESS_APP')
         WHERE id = $1 RETURNING revision
       `, [control.id]);
       if (!updated) throw new Error('WhatsApp echo control transition failed');
       await client.query(`
         INSERT INTO whatsapp_conversation_control_history
           (conversation_id, previous_mode, new_mode, revision, actor, reason)
-        VALUES ($1, 'BOT_ACTIVE', 'HUMAN_ACTIVE', $2, 'whatsapp_business_app', $3)
-      `, [control.id, updated.revision, result === 'ORDER_AMBIGUOUS' ? result : 'BUSINESS_APP']);
+        VALUES ($1, $2, 'HUMAN_ACTIVE', $3, 'whatsapp_business_app', $4)
+      `, [control.id, control.mode, updated.revision, result === 'ORDER_AMBIGUOUS' ? result : 'BUSINESS_APP']);
       await this.invalidateConversationWork(client, control.id, updated.revision);
     });
   }
@@ -392,25 +487,27 @@ export class PostgresWhatsAppConversationControlRepository {
     command: WhatsAppControlCommand,
     authorize: (scope: WhatsAppScope, command: WhatsAppControlCommand) => Promise<boolean>,
   ): Promise<WhatsAppControl> {
-    if (!await authorize(this.scope, command)) throw new Error('WhatsApp control command forbidden');
+    if (!await authorize(this.scope, command)) throw new WhatsAppControlError(403, 'WhatsApp control command forbidden');
     const { businessId, phoneNumberId } = this.scope;
     const { conversationId, operationId, mode, reason, actor, expectedRevision } = command;
     const request = JSON.stringify({ conversationId, mode, reason, actor, expectedRevision });
     return withTransaction(this.pool, async (client) => {
+      // Operation IDs are unique across conversations in this scope.
+      await client.query('SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))', [businessId, phoneNumberId]);
       const [control] = await queryRows<WhatsAppControl>(client, `
         SELECT ${controlColumns} FROM whatsapp_conversations
         WHERE business_id = $1 AND phone_number_id = $2 AND id = $3 FOR UPDATE
       `, [businessId, phoneNumberId, conversationId]);
-      if (!control) throw new Error('WhatsApp conversation not found');
+      if (!control) throw new WhatsAppControlError(404, 'WhatsApp conversation not found');
       const [previous] = await queryRows<{ same: boolean; result: WhatsAppControl }>(client, `
         SELECT request = $4::jsonb AS same, result FROM whatsapp_conversation_control_operations
         WHERE business_id = $1 AND phone_number_id = $2 AND operation_id = $3
       `, [businessId, phoneNumberId, operationId, request]);
       if (previous) {
-        if (!previous.same) throw new Error('WhatsApp control operation ID conflict');
+        if (!previous.same) throw new WhatsAppControlError(409, 'WhatsApp control operation ID conflict');
         return previous.result;
       }
-      if (control.revision !== expectedRevision) throw new Error('Stale WhatsApp conversation revision');
+      if (control.revision !== expectedRevision) throw new WhatsAppControlError(409, 'Stale WhatsApp conversation revision');
 
       let result = control;
       if (control.mode !== mode) {

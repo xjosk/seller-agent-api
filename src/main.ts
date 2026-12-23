@@ -317,6 +317,9 @@ const app = createApp({
     authentication: adminAuthService,
     inference: articleInferenceService,
   },
+  ...(conversationControl ? {
+    whatsAppConversationAdmin: { repository: conversationControl, authentication: adminAuthService },
+  } : {}),
   customerAdmin: {
     administration: new PostgresCustomerAdminRepository(postgresPool),
     authentication: adminAuthService,

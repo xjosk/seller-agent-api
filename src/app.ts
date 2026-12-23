@@ -15,6 +15,7 @@ import { createArticleAdminRouter } from './routes/article-admin.routes.js';
 import { createAgentMessageAdminRouter } from './routes/agent-message-admin.routes.js';
 import { createReservationAdminRouter, type ReservationPaymentAdministration } from './routes/reservation-admin.routes.js';
 import { createCustomerAdminRouter } from './routes/customer-admin.routes.js';
+import { createWhatsAppConversationAdminRouter } from './routes/whatsapp-conversation-admin.routes.js';
 import type { AgentMessageAdministrationService } from './services/agent-messages/agent-message-administration.service.js';
 import type { AdminAuthService } from './services/auth/admin-auth.service.js';
 import type { ArticleAdministrationService } from './services/articles/article-administration.service.js';
@@ -60,6 +61,10 @@ export interface CreateAppOptions {
   };
   readonly customerAdmin?: {
     readonly administration: Parameters<typeof createCustomerAdminRouter>[0];
+    readonly authentication: AdminAuthService;
+  };
+  readonly whatsAppConversationAdmin?: {
+    readonly repository: Parameters<typeof createWhatsAppConversationAdminRouter>[0];
     readonly authentication: AdminAuthService;
   };
 }
@@ -185,6 +190,12 @@ export function createApp(options: CreateAppOptions): Express {
     ));
   }
 
+  if (options.whatsAppConversationAdmin) {
+    app.use('/api/admin/whatsapp/conversations', createWhatsAppConversationAdminRouter(
+      options.whatsAppConversationAdmin.repository, options.whatsAppConversationAdmin.authentication,
+    ));
+  }
+
   const openApi = createOpenApiDocument({
     auth: options.auth !== undefined,
     articles: options.articleAdmin !== undefined,
@@ -193,6 +204,7 @@ export function createApp(options: CreateAppOptions): Express {
     agentMessages: options.agentMessageAdmin !== undefined,
     reservations: options.reservationAdmin !== undefined,
     customers: options.customerAdmin !== undefined,
+    whatsAppConversations: options.whatsAppConversationAdmin !== undefined,
   });
   const swaggerOptions = {
     customSiteTitle: 'Seller Agent API',
