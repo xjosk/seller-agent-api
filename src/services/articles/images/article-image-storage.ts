@@ -16,3 +16,10 @@ export class ArticleImageStorageUnavailableError extends Error {
     this.name = 'ArticleImageStorageUnavailableError';
   }
 }
+
+export class ArticleImageObjectNotFoundError extends Error {
+  constructor(options?: { readonly cause?: unknown }) {
+    super('Article image object not found', options);
+    this.name = 'ArticleImageObjectNotFoundError';
+  }
+}

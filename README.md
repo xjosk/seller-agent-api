@@ -46,7 +46,7 @@ S3_REGION=us-east-1
 S3_BUCKET=seller-agent-articles
 S3_ACCESS_KEY_ID=credencial-de-aplicacion
 S3_SECRET_ACCESS_KEY=secreto-de-aplicacion
-S3_PUBLIC_BASE_URL=http://localhost:9000/seller-agent-articles
+S3_PUBLIC_BASE_URL=http://localhost:3000/media/files
 ```
 
 Después ejecuta las migraciones y la aplicación:
@@ -228,9 +228,9 @@ MinIO se ejecuta como servicio S3 local en Docker; no se requiere una cuenta ni 
 docker compose -f docker-compose.dev.yaml up --build
 ```
 
-Para ejecutar solo las dependencias y la API fuera de Docker, utiliza `S3_ENDPOINT=http://localhost:9000`. Dentro de Docker Compose el endpoint interno es `http://minio:9000`. `S3_PUBLIC_BASE_URL` es independiente y debe contener el origen público **y el bucket**, por ejemplo `https://files.example.com/seller-agent-articles`. Nunca se deriva del encabezado `Host`.
+Para ejecutar solo las dependencias y la API fuera de Docker, utiliza `S3_ENDPOINT=http://localhost:9000`. Dentro de Docker Compose el endpoint interno es `http://minio:9000`. `S3_PUBLIC_BASE_URL` debe apuntar a `/media/files` en el origen de la API o del proxy del panel, por ejemplo `https://panel.example.com/media/files`. Nunca se deriva del encabezado `Host`.
 
-En producción publica únicamente el endpoint de lectura mediante un reverse proxy HTTPS hacia MinIO; no expongas el puerto `9001` de la consola. Los respaldos deben incluir PostgreSQL y `minio_data`, y restaurarse de forma coordinada para que las URLs y objetos coincidan.
+Las imágenes requieren una cookie de sesión de administrador. En producción, enruta `/media/files/articles/` a la API mediante HTTPS y configura el bucket de artículos sin acceso anónimo. Los respaldos deben incluir PostgreSQL y `minio_data` y restaurarse de forma coordinada.
 
 Cada artículo admite hasta 10 imágenes ordenadas; la primera es la portada. Se aceptan JPEG, PNG y WebP reales de hasta 5 MiB. La API aplica orientación EXIF, elimina metadata, evita ampliar imágenes pequeñas, limita la salida a 1600 × 1600 y almacena WebP. Los nombres se generan como `articles/{articleId}/{imageUuid}.webp`, ignorando el nombre original. Las respuestas y el catálogo incluyen únicamente `id`, `url`, `width` y `height`, nunca la clave S3.
 
@@ -587,7 +587,7 @@ Los hilos permanecen aislados por `thread_id`. Varias instancias pueden comparti
 
 Las pruebas reales del repositorio se habilitan con `TEST_DATABASE_URL`, que debe apuntar a una base PostgreSQL desechable con pgvector; sin esa variable se omiten únicamente esos casos de integración.
 
-Las pruebas de integración de imágenes requieren además un bucket MinIO desechable configurado con descarga pública y un usuario con permisos de lectura, escritura y borrado sobre ese bucket. Se configuran con `TEST_S3_ENDPOINT`, `TEST_S3_BUCKET`, `TEST_S3_ACCESS_KEY_ID`, `TEST_S3_SECRET_ACCESS_KEY`, `TEST_S3_PUBLIC_BASE_URL` y, opcionalmente, `TEST_S3_REGION` (por omisión `us-east-1`). Las pruebas verifican la metadata en PostgreSQL, el contenido físico de los objetos en MinIO, la descarga pública, el rechazo de escrituras anónimas y los reintentos de borrado.
+Las pruebas de integración de imágenes requieren además un bucket MinIO desechable sin acceso anónimo y un usuario con permisos de lectura, escritura y borrado sobre ese bucket. Se configuran con `TEST_S3_ENDPOINT`, `TEST_S3_BUCKET`, `TEST_S3_ACCESS_KEY_ID`, `TEST_S3_SECRET_ACCESS_KEY`, `TEST_S3_PUBLIC_BASE_URL` y, opcionalmente, `TEST_S3_REGION` (por omisión `us-east-1`). Las pruebas verifican la metadata en PostgreSQL, el contenido físico de los objetos en MinIO, la descarga autenticada por API, el rechazo del acceso anónimo y los reintentos de borrado.
 
 Para probar los comprobantes, configura también `TEST_RESERVATION_EVIDENCE_BUCKET` con un bucket privado desechable, distinto del catálogo y accesible por las mismas credenciales de prueba. La integración simula Meta y comprueba el aviso, el webhook, la deduplicación, el acceso administrativo y la lectura, escritura y eliminación del archivo privado en MinIO.
 

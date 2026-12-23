@@ -316,6 +316,7 @@ const app = createApp({
     administration: articleAdministrationService,
     authentication: adminAuthService,
     inference: articleInferenceService,
+    images: articleImageStorage,
   },
   ...(conversationControl ? {
     whatsAppConversationAdmin: { repository: conversationControl, authentication: adminAuthService },

@@ -12,6 +12,7 @@ import {
 } from './routes/whatsapp-webhook.routes.js';
 import { createFaqAdminRouter } from './routes/faq-admin.routes.js';
 import { createArticleAdminRouter } from './routes/article-admin.routes.js';
+import { createArticleImageReadRouter, type ArticleImageReader } from './routes/article-image-read.routes.js';
 import { createAgentMessageAdminRouter } from './routes/agent-message-admin.routes.js';
 import { createReservationAdminRouter, type ReservationPaymentAdministration } from './routes/reservation-admin.routes.js';
 import { createCustomerAdminRouter } from './routes/customer-admin.routes.js';
@@ -49,6 +50,7 @@ export interface CreateAppOptions {
     readonly administration: ArticleAdministrationService;
     readonly authentication: AdminAuthService;
     readonly inference?: ArticleInferenceService;
+    readonly images?: ArticleImageReader;
   };
   readonly agentMessageAdmin?: {
     readonly administration: AgentMessageAdministrationService;
@@ -144,6 +146,11 @@ export function createApp(options: CreateAppOptions): Express {
     createWhatsAppWebhookRouter(options.whatsApp, webhookService),
   );
   if (options.articleAdmin) {
+    if (options.articleAdmin.images) {
+      app.use('/media/files/articles', createArticleImageReadRouter(
+        options.articleAdmin.authentication, options.articleAdmin.images,
+      ));
+    }
     app.use(
       '/api/admin/articles',
       createArticleAdminRouter(
@@ -200,6 +207,7 @@ export function createApp(options: CreateAppOptions): Express {
     auth: options.auth !== undefined,
     articles: options.articleAdmin !== undefined,
     articleInference: options.articleAdmin?.inference !== undefined,
+    articleImageRead: options.articleAdmin?.images !== undefined,
     faqs: options.faqAdmin !== undefined,
     agentMessages: options.agentMessageAdmin !== undefined,
     reservations: options.reservationAdmin !== undefined,

@@ -64,7 +64,7 @@ afterAll(async () => {
 });
 
 describeS3('S3ArticleImageStorage with real MinIO (requires TEST_S3_*)', () => {
-  it('stores physical WebP objects accessible through the public URL without anonymous writes', async () => {
+  it('stores physical WebP objects without allowing anonymous reads or writes', async () => {
     const body = await makeWebp();
     const key = `articles/integration-${fixture}/public.webp`;
     createdKeys.push(key);
@@ -76,19 +76,18 @@ describeS3('S3ArticleImageStorage with real MinIO (requires TEST_S3_*)', () => {
     const head = await client.send(new HeadObjectCommand({ Bucket: config.bucket, Key: key }));
     expect(head).toMatchObject({
       ContentType: 'image/webp',
-      CacheControl: 'public, max-age=31536000, immutable',
+      CacheControl: 'private, no-store',
       ContentLength: body.length,
     });
     const object = await client.send(new GetObjectCommand({ Bucket: config.bucket, Key: key }));
     const bytes = object.Body ? await object.Body.transformToByteArray() : new Uint8Array();
     expect(Buffer.from(bytes)).toEqual(body);
 
-    const publicResponse = await fetch(url);
-    expect(publicResponse.status).toBe(200);
-    expect(publicResponse.headers.get('content-type')).toBe('image/webp');
-    expect(Buffer.from(await publicResponse.arrayBuffer())).toEqual(body);
+    const objectUrl = `${config.endpoint.replace(/\/+$/, '')}/${config.bucket}/${key}`;
+    const anonymousRead = await fetch(objectUrl);
+    expect(anonymousRead.status).toBe(403);
 
-    const anonymousWrite = await fetch(url, { method: 'PUT', body: 'forbidden' });
+    const anonymousWrite = await fetch(objectUrl, { method: 'PUT', body: 'forbidden' });
     expect(anonymousWrite.status).toBe(403);
   });
 

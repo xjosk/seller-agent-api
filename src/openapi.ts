@@ -9,6 +9,7 @@ import {
   updateAgentMessageSchema,
 } from './models/agent-message.model.js';
 import { articleInferenceInputSchema, articleInferenceSchema } from './models/article-inference.model.js';
+import { articleImageFilenameSchema } from './routes/article-image-read.routes.js';
 import {
   articleIdSchema,
   articleListQuerySchema,
@@ -162,9 +163,47 @@ const publicArticle = schema(z.discriminatedUnion('type', [
   smartGlassesArticleSchema.extend({ images: publicArticleImagesSchema }),
 ]));
 const articleRef = { $ref: '#/components/schemas/Article' };
-const articleResponse = response('Artículo con sus imágenes públicas.', articleRef);
+const articleResponse = response('Artículo con sus imágenes.', articleRef);
 const articleId = { name: 'id', in: 'path', required: true, schema: schema(articleIdSchema) };
 const imageId = { name: 'imageId', in: 'path', required: true, schema: schema(z.uuid()) };
+const articleImageRead = {
+  tags: ['Artículos'],
+  security: [{ cookieSession: [] }],
+  parameters: [
+    { ...articleId, name: 'articleId' },
+    { name: 'fileName', in: 'path', required: true, schema: schema(articleImageFilenameSchema) },
+  ],
+};
+const articleImageReadErrors = {
+  ...adminErrors,
+  400: error('Ruta de imagen inválida.'),
+  404: missingResource,
+  503: error('Almacenamiento de imágenes no disponible.'),
+};
+const articleImageReadPaths = {
+  '/media/files/articles/{articleId}/{fileName}': {
+    get: {
+      ...articleImageRead,
+      summary: 'Descargar una imagen privada de un artículo',
+      responses: {
+        ...articleImageReadErrors,
+        200: {
+          description: 'Imagen WebP sin caché pública.',
+          content: { 'image/webp': { schema: { type: 'string', format: 'binary' } } },
+        },
+      },
+    },
+    head: {
+      ...articleImageRead,
+      summary: 'Consultar las cabeceras de una imagen privada',
+      responses: {
+        ...Object.fromEntries(Object.entries(articleImageReadErrors).map(([status, value]) =>
+          [status, response(value.description)])),
+        200: response('Cabeceras de la imagen WebP.'),
+      },
+    },
+  },
+};
 const faqId = { name: 'id', in: 'path', required: true, schema: { type: 'string' } };
 const articleFilters = articleListQuerySchema.shape;
 const articleQuery = [
@@ -649,6 +688,7 @@ export function createOpenApiDocument(options: {
   readonly auth: boolean;
   readonly articles: boolean;
   readonly articleInference?: boolean;
+  readonly articleImageRead?: boolean;
   readonly faqs: boolean;
   readonly agentMessages?: boolean;
   readonly reservations?: boolean;
@@ -696,6 +736,7 @@ export function createOpenApiDocument(options: {
       ...(options.auth && authPaths),
       ...(options.articles && articlePaths),
       ...(options.articles && options.articleInference && articleInferencePaths),
+      ...(options.articleImageRead && articleImageReadPaths),
       ...(options.faqs && faqPaths),
       ...(options.agentMessages && agentMessagePaths),
       ...(options.reservations && reservationPaths),

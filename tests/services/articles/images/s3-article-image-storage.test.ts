@@ -1,6 +1,9 @@
-import { DeleteObjectCommand, GetObjectCommand, PutObjectCommand } from '@aws-sdk/client-s3';
+import { DeleteObjectCommand, GetObjectCommand, NoSuchKey, PutObjectCommand } from '@aws-sdk/client-s3';
 import { describe, expect, it, vi } from 'vitest';
-import { ArticleImageStorageUnavailableError } from '../../../../src/services/articles/images/article-image-storage.js';
+import {
+  ArticleImageObjectNotFoundError,
+  ArticleImageStorageUnavailableError,
+} from '../../../../src/services/articles/images/article-image-storage.js';
 import { S3ArticleImageStorage } from '../../../../src/services/articles/images/s3-article-image-storage.js';
 
 const config = {
@@ -13,7 +16,7 @@ const config = {
 };
 
 describe('S3ArticleImageStorage', () => {
-  it('uploads WebP objects to the configured MinIO bucket with immutable caching', async () => {
+  it('uploads WebP objects to the configured MinIO bucket without public caching', async () => {
     const send = vi.fn().mockResolvedValue({});
     const storage = new S3ArticleImageStorage(config, { send });
     const body = Buffer.from('webp');
@@ -27,8 +30,17 @@ describe('S3ArticleImageStorage', () => {
       Key: 'articles/42/image.webp',
       Body: body,
       ContentType: 'image/webp',
-      CacheControl: 'public, max-age=31536000, immutable',
+      CacheControl: 'private, no-store',
     });
+  });
+
+  it('distinguishes a missing image from an unavailable bucket', async () => {
+    const send = vi.fn().mockRejectedValueOnce(new NoSuchKey({ $metadata: {}, message: 'Missing key' }))
+      .mockRejectedValueOnce(new Error('Connection refused'));
+    const storage = new S3ArticleImageStorage(config, { send });
+
+    await expect(storage.download('articles/42/missing.webp')).rejects.toBeInstanceOf(ArticleImageObjectNotFoundError);
+    await expect(storage.download('articles/42/image.webp')).rejects.toBeInstanceOf(ArticleImageStorageUnavailableError);
   });
 
   it('builds public URLs independently from the internal endpoint', () => {

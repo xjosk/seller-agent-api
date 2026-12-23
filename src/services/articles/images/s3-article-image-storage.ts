@@ -1,11 +1,13 @@
 import {
   DeleteObjectCommand,
   GetObjectCommand,
+  NoSuchKey,
   PutObjectCommand,
   S3Client,
   type GetObjectCommandOutput,
 } from '@aws-sdk/client-s3';
 import {
+  ArticleImageObjectNotFoundError,
   ArticleImageStorageUnavailableError,
   type ArticleImageStorage,
   type ArticleImageUpload,
@@ -51,7 +53,7 @@ export class S3ArticleImageStorage implements ArticleImageStorage {
         Key: key,
         Body: body,
         ContentType: contentType,
-        CacheControl: 'public, max-age=31536000, immutable',
+        CacheControl: 'private, no-store',
       }));
     } catch (error) {
       throw new ArticleImageStorageUnavailableError({ cause: error });
@@ -74,6 +76,9 @@ export class S3ArticleImageStorage implements ArticleImageStorage {
       }
       return Buffer.from(await Body.transformToByteArray());
     } catch (error) {
+      if (error instanceof NoSuchKey) {
+        throw new ArticleImageObjectNotFoundError({ cause: error });
+      }
       throw new ArticleImageStorageUnavailableError({ cause: error });
     }
   }

@@ -84,7 +84,7 @@ beforeAll(async () => {
   } as unknown as AdminAuthService;
   app = createApp({
     whatsApp: { verifyToken: 'test', appSecret: 'test' },
-    articleAdmin: { administration, authentication },
+    articleAdmin: { administration, authentication, images: storage },
   });
 });
 
@@ -216,7 +216,7 @@ describeIntegration('article images end-to-end integration (requires TEST_DATABA
     const firstPhysical = await physicalObject(firstKey);
     expect(firstPhysical).toMatchObject({
       contentType: 'image/webp',
-      cacheControl: 'public, max-age=31536000, immutable',
+      cacheControl: 'private, no-store',
       format: 'webp',
       width: 30,
       height: 60,
@@ -224,10 +224,11 @@ describeIntegration('article images end-to-end integration (requires TEST_DATABA
     expect(firstPhysical.exif).toBeUndefined();
     expect(firstPhysical.orientation).toBeUndefined();
 
-    const publicDownload = await fetch(firstImage?.url ?? '');
-    expect(publicDownload.status).toBe(200);
-    expect(publicDownload.headers.get('content-type')).toBe('image/webp');
-    expect(Buffer.from(await publicDownload.arrayBuffer())).toEqual(firstPhysical.bytes);
+    const imagePath = `/media/files/${firstKey}`;
+    await request(app).get(imagePath).expect(401);
+    const download = await request(app).get(imagePath).set('Cookie', 'test-session=admin')
+      .expect(200).expect('Content-Type', 'image/webp').expect('Cache-Control', 'private, no-store');
+    expect(download.body).toEqual(firstPhysical.bytes);
 
     const readBack = await request(app).get(`/api/admin/articles/${article.id}`).expect(200);
     expect((readBack.body as PublicArticle).images).toEqual(firstArticle.images);
@@ -260,8 +261,7 @@ describeIntegration('article images end-to-end integration (requires TEST_DATABA
     const storedAfterThree = await storedImages(article.id);
     expect(storedAfterThree).toHaveLength(3);
     const secondKey = storedAfterThree[1]?.key ?? '';
-    const secondPublic = await fetch(secondImage?.url ?? '');
-    expect(secondPublic.status).toBe(200);
+    await request(app).get(`/media/files/${secondKey}`).set('Cookie', 'test-session=admin').expect(200);
 
     const replacement = await sharp({
       create: { width: 80, height: 40, channels: 3, background: { r: 1, g: 2, b: 3 } },
