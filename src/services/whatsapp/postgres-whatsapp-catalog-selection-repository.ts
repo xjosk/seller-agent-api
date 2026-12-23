@@ -1,5 +1,7 @@
 import { articleCatalogDate } from '../articles/catalog/daily-article-catalog.service.js';
-import { queryRows, type PostgresPool } from '../database/postgres-database.js';
+import type { PoolClient } from 'pg';
+import { queryRows, withTransaction, type PostgresPool } from '../database/postgres-database.js';
+import { currentWhatsAppAgentTurn, whatsappBusinessAction } from './whatsapp-agent-jobs.js';
 
 export interface WhatsAppCatalogSelection {
   readonly catalogDate: string;
@@ -19,7 +21,8 @@ export class PostgresWhatsAppCatalogSelectionRepository {
   ) {}
 
   async allocateNumbers(senderId: string, catalogDate: string, articleIds: readonly string[]): Promise<readonly string[]> {
-    const [row] = await queryRows<Pick<WhatsAppCatalogSelectionRow, 'numbered_article_ids'>>(this.pool, `
+    const [row] = await this.write('catalog:allocate', (connection) =>
+      queryRows<Pick<WhatsAppCatalogSelectionRow, 'numbered_article_ids'>>(connection, `
       INSERT INTO whatsapp_catalog_numbering (whatsapp_sender_id, catalog_date, numbered_article_ids)
       VALUES ($1, $2, ARRAY(
         SELECT id FROM unnest($3::text[]) WITH ORDINALITY AS candidate(id, position)
@@ -32,19 +35,26 @@ export class PostgresWhatsAppCatalogSelectionRepository {
         ORDER BY position
       )
       RETURNING numbered_article_ids
-    `, [senderId, catalogDate, articleIds]);
+      `, [senderId, catalogDate, articleIds]));
     if (!row) throw new Error('PostgreSQL did not return the catalog numbering');
     return row.numbered_article_ids;
   }
 
   async save(senderId: string, selection: WhatsAppCatalogSelection): Promise<void> {
-    await this.pool.query(`
+    await this.write('catalog:save', async (connection) => {
+      await connection.query(`
       INSERT INTO whatsapp_catalog_pages (whatsapp_sender_id, catalog_date, article_ids)
       VALUES ($1, $2, $3)
       ON CONFLICT (whatsapp_sender_id) DO UPDATE
       SET catalog_date = EXCLUDED.catalog_date,
           article_ids = EXCLUDED.article_ids
-    `, [senderId, selection.catalogDate, selection.articleIds]);
+      `, [senderId, selection.catalogDate, selection.articleIds]);
+    });
+  }
+
+  private write<T>(key: string, operation: (connection: PoolClient | PostgresPool) => Promise<T>): Promise<T> {
+    if (!currentWhatsAppAgentTurn()) return operation(this.pool);
+    return withTransaction(this.pool, (client) => whatsappBusinessAction(client, key, () => operation(client)));
   }
 
   async getCurrent(senderId: string): Promise<WhatsAppCatalogSelection | null> {

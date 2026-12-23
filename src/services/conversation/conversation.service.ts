@@ -1,7 +1,7 @@
 import { ChatOpenAI } from '@langchain/openai';
 import { PostgresSaver } from '@langchain/langgraph-checkpoint-postgres';
 import type { BaseChatModel } from '@langchain/core/language_models/chat_models';
-import { AIMessage, SystemMessage, ToolMessage, type BaseMessage } from '@langchain/core/messages';
+import { AIMessage, HumanMessage, SystemMessage, ToolMessage, type BaseMessage } from '@langchain/core/messages';
 import { createAgent, createMiddleware } from 'langchain';
 import { z } from 'zod';
 import type {
@@ -33,6 +33,11 @@ import {
   type GuardrailInputDecision,
 } from './conversation-guardrail.service.js';
 import { createQuestionClassifier, type QuestionClassifier } from './question-classifier.js';
+import { queryRows, withTransaction } from '../database/postgres-database.js';
+import {
+  authorizeWhatsAppAgentTurn, currentWhatsAppAgentTurn, WhatsAppAgentTurnCancelled, whatsappBusinessAction,
+  type WhatsAppAgentTurn,
+} from '../whatsapp/whatsapp-agent-jobs.js';
 
 export interface ConversationServiceConfig {
   readonly apiKey: string;
@@ -82,6 +87,18 @@ interface ConversationAgent {
     input: { messages: Array<{ role: 'user'; content: string }> },
     config: { configurable: { thread_id: string }; context: ConversationContext },
   ): Promise<{ messages: BaseMessage[] }>;
+}
+
+interface DraftAgent {
+  invoke(
+    input: { messages: BaseMessage[] },
+    config: { context: ConversationContext; signal: AbortSignal },
+  ): Promise<{ messages: BaseMessage[] }>;
+}
+
+interface DraftMessage {
+  readonly content: string;
+  readonly metadata: BaseMessage['response_metadata'];
 }
 
 function responseText(content: BaseMessage['content']): string {
@@ -506,6 +523,7 @@ const recentMessagesMiddleware = createMiddleware({
 export class ConversationService {
   private constructor(
     private readonly agent: ConversationAgent,
+    private readonly draftAgent: DraftAgent,
     private readonly knowledgeBase: KnowledgeBase,
     private readonly classifyQuestion: QuestionClassifier,
     private readonly checkpointer: Pick<PostgresSaver, 'deleteThread' | 'getTuple'>,
@@ -528,7 +546,7 @@ export class ConversationService {
     const classifier = dailyCatalog
       ? inventoryClassifier ?? new LlmInventoryIntentClassifier(model)
       : undefined;
-    const agent = createAgent({
+    const agentOptions = {
       model,
       tools: dailyCatalog ? [createDailyArticleCatalogTool(dailyCatalog)] : [],
       systemPrompt: `You are the store's virtual advisor for phones, computers, and smart glasses. Help customers choose an article by discussing models, features, compatibility, condition, comparisons, article price, availability, and photos. Respond in the customer's language with brief WhatsApp messages. Sound like a friendly young entrepreneur from Guadalajara: lightly playful when appropriate, with occasional expressions like "¡Qué onda!", "va", or "te echo la mano" in Spanish. Do not pretend to be human, invent urgency, or pressure the customer. Keep a calm, respectful tone without jokes when handling a complaint.
@@ -547,12 +565,13 @@ For every inventory question or follow-up, use a new ${dailyArticleCatalogToolNa
  When presenting a product as a heading, use one line in this order: brand, product line, model (with variant if it distinguishes options), generation, battery, and price in MXN. Omit missing fields and do not repeat the product line if the model already starts with it. Use battery percentage for phones and computers and battery capacity (or runtime if capacity is missing) for smart glasses. Answer explicit detail or specification requests directly without limiting them to the heading format.
 If the user asks for a photo or to see how a catalog product looks, identify the product from context and verify it with a fresh catalog search. If it is ambiguous, ask which product. If it has no photo, say so. Otherwise reply with a short caption and one marker on its own line: [photo:IMAGE_ID], using an image ID from that product in the current results. Never include catalog image links or use a marker when the user has not asked for a photo.
 If an inventory search returns no articles, say there are no available articles matching the request. If a specific article is absent, say it is not listed in the available catalog; do not claim it does not exist. If the tool returns unavailable, say the catalog could not be consulted, without SQL details or historical data.`,
-      checkpointer,
       contextSchema: conversationContextSchema,
       middleware: [commercialRoutingMiddleware(guardrail, knowledgeBase, now, classifier, dailyCatalog), recentMessagesMiddleware],
-    });
+    };
+    const agent = createAgent({ ...agentOptions, checkpointer });
+    const draftAgent = createAgent(agentOptions);
 
-    return new ConversationService(agent, knowledgeBase, classifyQuestion, checkpointer, guardrail, dailyCatalog);
+    return new ConversationService(agent, draftAgent, knowledgeBase, classifyQuestion, checkpointer, guardrail, dailyCatalog);
   }
 
   async deleteThread(threadId: string): Promise<void> {
@@ -560,10 +579,24 @@ If an inventory search returns no articles, say there are no available articles 
   }
 
   async hasActiveThread(threadId: string): Promise<boolean> {
+    const turn = currentWhatsAppAgentTurn();
+    if (turn) {
+      const [prior] = await queryRows(turn.pool, `
+        SELECT id FROM whatsapp_conversation_messages
+        WHERE conversation_id = $1 AND direction = 'INBOUND' AND id < $2 LIMIT 1
+      `, [turn.conversationId, turn.messageId]);
+      return !!prior || (!!turn.legacySenderId && await this.hasLegacyThread(threadId));
+    }
+    return this.hasLegacyThread(threadId);
+  }
+
+  private async hasLegacyThread(threadId: string): Promise<boolean> {
     return (await this.checkpointer.getTuple({ configurable: { thread_id: threadId } })) !== undefined;
   }
 
   async hasCatalogReference(threadId: string, current: WhatsAppCatalogSelection): Promise<boolean> {
+    // Controlled selections are scoped to the conversation and saved by the guarded catalog repository.
+    if (currentWhatsAppAgentTurn()) return true;
     const { values } = await this.agent.getState({ configurable: { thread_id: threadId } });
     return conversationContext(values.messages ?? []).slice(-20).some((message) => {
       if (message.type !== 'ai') return false;
@@ -576,6 +609,7 @@ If an inventory search returns no articles, say there are no available articles 
   }
 
   async ensureThread(threadId: string): Promise<void> {
+    if (currentWhatsAppAgentTurn()) return;
     // A welcome without a catalog bypasses the agent.
     if (!await this.hasActiveThread(threadId)) {
       await this.agent.updateState({ configurable: { thread_id: threadId } }, { messages: [] });
@@ -622,13 +656,14 @@ If an inventory search returns no articles, say there are no available articles 
       return;
     }
     await deliver(reply);
-    if (reply.catalogSelection) {
+    if (reply.catalogSelection && !currentWhatsAppAgentTurn()) {
       await this.agent.updateState({ configurable: { thread_id: threadId } }, { messages: [message] });
     }
   }
 
   private async invoke(threadId: string, text: string, context: ConversationContext): Promise<ConversationReply> {
-    const result = await this.agent.invoke(
+    const turn = currentWhatsAppAgentTurn();
+    const result = turn ? await this.draft(turn, threadId, text, context) : await this.agent.invoke(
       { messages: [{ role: 'user', content: text }] },
       { configurable: { thread_id: threadId }, context },
     );
@@ -636,6 +671,82 @@ If an inventory search returns no articles, say there are no available articles 
     const reply = this.readReply(message);
     return message && reply.catalogSelection && context.deferCatalogDelivery
       ? this.withCatalogPublisher(threadId, message, reply) : reply;
+  }
+
+  private async draft(
+    turn: WhatsAppAgentTurn, threadId: string, text: string, context: ConversationContext,
+  ): Promise<{ messages: BaseMessage[] }> {
+    const action = context.knowledgeAnswer ? 'draft:knowledge' : 'draft:fallback';
+    const [cached] = await queryRows<{ message: DraftMessage | null }>(turn.pool, `
+      SELECT result->'value' AS message FROM whatsapp_agent_attempts
+      WHERE job_id = $1 AND action_key = $2 AND state = 'CONFIRMED'
+    `, [turn.id, action]);
+    if (cached) {
+      await turn.check();
+      return { messages: cached.message ? [new AIMessage({
+        content: cached.message.content, response_metadata: cached.message.metadata,
+      })] : [] };
+    }
+
+    const legacy = turn.legacySenderId ? conversationContext(
+      (await this.agent.getState({ configurable: { thread_id: threadId } })).values.messages ?? [],
+    ).filter((message) => message.type === 'human' ||
+      (AIMessage.isInstance(message) && !message.tool_calls?.length)) : [];
+    const rows = await queryRows<{
+      origin: string;
+      text: string;
+      metadata: BaseMessage['response_metadata'] | null;
+    }>(turn.pool, `
+      SELECT origin, content->>'text' AS text, content->'metadata' AS metadata
+      FROM whatsapp_conversation_messages
+      WHERE conversation_id = $1 AND COALESCE(reply_to_message_id, id) < $2
+        AND jsonb_typeof(content->'text') = 'string'
+      ORDER BY COALESCE(reply_to_message_id, id) DESC, id DESC LIMIT 20
+    `, [turn.conversationId, turn.messageId]);
+    const history = [...rows].reverse().map(({ origin, text: visibleText, metadata }) =>
+      origin === 'CUSTOMER' ? new HumanMessage(visibleText) :
+        new AIMessage({
+          content: origin === 'BUSINESS_APP' ? `Mensaje del operador: ${visibleText}` : visibleText,
+          response_metadata: metadata ?? {},
+        }));
+    const input = { messages: [...legacy, ...history].slice(-19).concat(new HumanMessage(text)) };
+    let generation: Promise<{ messages: BaseMessage[] }> | undefined;
+    await withTransaction(turn.pool, async (client) => {
+      await authorizeWhatsAppAgentTurn(client, turn);
+      generation = this.draftAgent.invoke(input, { context, signal: turn.signal });
+      void generation.catch(() => undefined);
+    });
+    if (!generation) throw new WhatsAppAgentTurnCancelled();
+    const result = await generation;
+    const last = result.messages.at(-1);
+    const draft = last?.type === 'ai' ? { content: responseText(last.content), metadata: last.response_metadata } : null;
+    await withTransaction(turn.pool, (client) =>
+      whatsappBusinessAction(client, action, () => Promise.resolve(draft)));
+    return result;
+  }
+
+  async recordDeliveredKnowledge(): Promise<void> {
+    const turn = currentWhatsAppAgentTurn();
+    if (!turn) return;
+    const [draft] = await queryRows<{ metadata: BaseMessage['response_metadata'] }>(turn.pool, `
+      SELECT result->'value'->'metadata' AS metadata FROM whatsapp_agent_attempts
+      WHERE job_id = $1 AND action_key IN ('draft:knowledge', 'draft:fallback')
+        AND result->'value'->'metadata' ? 'managed_knowledge'
+      ORDER BY action_key DESC LIMIT 1
+    `, [turn.id]);
+    if (draft) await this.recordDeliveredMetadata(turn, 'context:knowledge', draft.metadata);
+  }
+
+  private async recordDeliveredMetadata(turn: WhatsAppAgentTurn, action: string, metadata: BaseMessage['response_metadata']) {
+    await withTransaction(turn.pool, (client) => whatsappBusinessAction(client, action, async () => {
+      await client.query(`
+        UPDATE whatsapp_conversation_messages SET content = content || jsonb_build_object('metadata', $2::jsonb)
+        WHERE id = (
+          SELECT id FROM whatsapp_conversation_messages
+          WHERE reply_to_message_id = $1 AND origin = 'BOT' ORDER BY id DESC LIMIT 1
+        )
+      `, [turn.messageId, JSON.stringify(metadata)]);
+    }));
   }
 
   private withCatalogPublisher(threadId: string, message: BaseMessage, reply: ConversationReply): ConversationReply {
@@ -663,6 +774,11 @@ If an inventory search returns no articles, say there are no available articles 
         delete metadata['catalog_unpublished'];
         delete metadata['catalog_page'];
         delete metadata['catalog_photos'];
+        const turn = currentWhatsAppAgentTurn();
+        if (turn) {
+          await this.recordDeliveredMetadata(turn, 'context:catalog', metadata);
+          return;
+        }
         await this.agent.updateState({ configurable: { thread_id: threadId } }, {
           messages: [new AIMessage({
             ...(message.id ? { id: message.id } : {}), content: text, response_metadata: metadata,

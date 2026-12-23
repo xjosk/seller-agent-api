@@ -6,7 +6,11 @@ import {
   isWhatsAppDestination, WhatsAppRequestRejected, type WhatsAppMessageService,
 } from '../whatsapp/whatsapp-message.service.js';
 
-type NoticeSender = Pick<WhatsAppMessageService, 'sendReservationNotice'>;
+interface NoticeSender {
+  readonly sendReservationNotice: (
+    ...args: Parameters<WhatsAppMessageService['sendReservationNotice']>
+  ) => ReturnType<WhatsAppMessageService['sendReservationNotice']> | Promise<void>;
+}
 
 export async function sendReservationNotice(
   repository: PostgresWhatsAppReservationRepository, messages: NoticeSender, folio: string,
@@ -15,21 +19,20 @@ export async function sendReservationNotice(
   await repository.dispatchPaymentNotice(folio, async (notice) => {
     if (!notice.chat_open || !isWhatsAppDestination(notice.destination)) return 'skipped';
     try {
+      let body: string;
       if (notice.event_type === 'request_rejected') {
-        await messages.sendReservationNotice(
-          notice.destination, `Tu solicitud de apartado #${folio} fue rechazada. Motivo: ${notice.custom_text}`,
-        );
+        body = `Tu solicitud de apartado #${folio} fue rechazada. Motivo: ${notice.custom_text}`;
       } else if (notice.event_type === 'article_unavailable') {
-        await messages.sendReservationNotice(notice.destination,
-          `No pudimos completar tu solicitud de apartado #${folio}. Ya no están disponibles: ${notice.custom_text}. `
-          + 'Vuelve a consultar el catálogo para hacer una nueva solicitud');
+        body = `No pudimos completar tu solicitud de apartado #${folio}. Ya no están disponibles: ${notice.custom_text}. `
+          + 'Vuelve a consultar el catálogo para hacer una nueva solicitud';
       } else {
-        const body = notice.event_type === 'payment_authorized'
+        const text = notice.event_type === 'payment_authorized'
           ? approvalNotice(notice)
           : `¡Confirmamos tu pago! Tu compra con folio ${folio} quedó confirmada. Gracias por tu compra.`;
-        await messages.sendReservationNotice(notice.destination, [body, notice.custom_text].filter(Boolean).join('\n'));
+        body = [text, notice.custom_text].filter(Boolean).join('\n');
       }
-      return 'sent';
+      const externalId = await messages.sendReservationNotice(notice.destination, body);
+      return { body, externalId: externalId ?? null };
     } catch (error) {
       if (error instanceof WhatsAppRequestRejected) return 'failed';
       throw error;

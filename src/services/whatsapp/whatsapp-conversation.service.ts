@@ -15,6 +15,9 @@ import type {
 } from './postgres-whatsapp-catalog-selection-repository.js';
 import type { S3ArticleImageStorage } from '../articles/images/s3-article-image-storage.js';
 import type { WhatsAppMessageService } from './whatsapp-message.service.js';
+import {
+  currentWhatsAppAgentTurn, WhatsAppAgentTurnCancelled, WhatsAppDispatchUncertain, type WhatsAppAgentTurn,
+} from './whatsapp-agent-jobs.js';
 
 const unsupportedContentReply = 'Por ahora solo puedo responder mensajes de texto.';
 const newSearchReply = 'Pídeme una nueva búsqueda para ver opciones.';
@@ -31,7 +34,7 @@ export interface WhatsAppConversationDependencies {
   readonly conversation: Pick<ConversationService,
     'tryKnowledgeReply' | 'generateFallbackReplyWithMedia' | 'openWelcomeCatalog' |
     'deleteThread' | 'hasActiveThread' | 'ensureThread'> &
-    Partial<Pick<ConversationService, 'hasCatalogReference' | 'allowsManagedText'>>;
+    Partial<Pick<ConversationService, 'hasCatalogReference' | 'allowsManagedText' | 'recordDeliveredKnowledge'>>;
   readonly messages: Pick<WhatsAppMessageService, 'sendTextReply' | 'sendImageReply'>;
   readonly images: Pick<S3ArticleImageStorage, 'download'>;
   readonly selections?: SelectionRepository;
@@ -125,14 +128,17 @@ export class WhatsAppConversationService {
     return this.queues.size;
   }
 
-  async handleMessage(message: WhatsAppMessage, contact?: WhatsAppContact): Promise<void> {
-    const senderId = message.from_user_id ?? message.from;
+  async handleMessage(message: WhatsAppMessage, contact?: WhatsAppContact, turn?: WhatsAppAgentTurn): Promise<void> {
+    const senderId = turn
+      ? turn.legacySenderId ?? `conversation:${turn.conversationId}`
+      : message.from_user_id ?? message.from;
     if (!senderId) throw new Error('Incoming WhatsApp message has no sender identifier');
     const threadId = `whatsapp:${senderId}`;
     const previousTurn = this.queues.get(threadId) ?? Promise.resolve();
     const currentTurn = previousTurn
       .catch(() => undefined)
       .then(async () => {
+        await turn?.check();
         const text = message.type === 'text' ? message.text?.body : undefined;
         const sentAt = new Date(Number(message.timestamp) * 1000);
         const reservationReply = await this.reservations?.handleTurn({
@@ -147,7 +153,7 @@ export class WhatsAppConversationService {
           messageId: message.id,
           text: text ?? '',
           currentCatalog: () => this.currentCatalog(senderId, threadId),
-          deleteThread: () => this.conversation.deleteThread(threadId),
+          deleteThread: () => turn ? Promise.resolve() : this.conversation.deleteThread(threadId),
         });
         if (reservationReply) {
           await this.sendLongReply(message, reservationReply.text);
@@ -161,6 +167,7 @@ export class WhatsAppConversationService {
           }
           await this.sendGreetings(message);
           if (this.catalogFeature.showOnFirstGreet) {
+            await turn?.check();
             await this.conversation.openWelcomeCatalog(threadId, {
               catalogFormat: this.catalogFeature.catalogFormat,
               ...(this.selections?.allocateNumbers ? { deferCatalogDelivery: true } : {}),
@@ -177,7 +184,7 @@ export class WhatsAppConversationService {
           await this.conversation.ensureThread(threadId);
           return;
         }
-        await this.processMessage(message, senderId, threadId, text);
+        await this.processMessage(message, senderId, threadId, text, turn);
       });
     this.queues.set(threadId, currentTurn);
 
@@ -216,6 +223,7 @@ export class WhatsAppConversationService {
     senderId: string,
     threadId: string,
     text: string | undefined,
+    turn?: WhatsAppAgentTurn,
   ): Promise<void> {
     if (!text?.trim()) {
       await this.messages.sendTextReply(message, unsupportedContentReply);
@@ -224,10 +232,12 @@ export class WhatsAppConversationService {
 
     const current = await this.currentCatalog(senderId, threadId);
     const photoCatalog = this.catalogFeature.catalogFormat === 'photo';
+    await turn?.check();
     const knowledgeReply = await this.conversation.tryKnowledgeReply(threadId, text);
 
     if (knowledgeReply !== null) {
       await this.sendLongReply(message, knowledgeReply);
+      if (turn) await this.conversation.recordDeliveredKnowledge?.();
       return;
     }
 
@@ -236,6 +246,7 @@ export class WhatsAppConversationService {
 
     const paginate = /^(?:muestrame )?mas opciones$/.test(normalizeCatalogChoice(text));
     const openCatalog = this.catalogFeature.matchesOpenCommand(text);
+    await turn?.check();
     const reply = this.selections || openCatalog || photoCatalog
       ? await this.conversation.generateFallbackReplyWithMedia(threadId, text, {
         ...(this.selections ? {
@@ -267,6 +278,7 @@ export class WhatsAppConversationService {
         await this.messages.sendTextReply(message, `${reply.text}\n\n${next}`);
       } else {
         await this.messages.sendTextReply(message, reply.text);
+        if (turn) await this.conversation.recordDeliveredKnowledge?.();
       }
       return;
     }
@@ -390,9 +402,11 @@ export class WhatsAppConversationService {
 
   private async sendPhoto(message: WhatsAppMessage, key: string, caption: string, failure: string): Promise<void> {
     try {
+      await currentWhatsAppAgentTurn()?.check();
       const image = await this.images.download(key);
       await this.messages.sendImageReply(message, image, caption);
-    } catch {
+    } catch (error) {
+      if (error instanceof WhatsAppAgentTurnCancelled || error instanceof WhatsAppDispatchUncertain) throw error;
       await this.messages.sendTextReply(message, failure);
     }
   }

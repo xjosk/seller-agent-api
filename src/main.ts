@@ -17,7 +17,7 @@ import {
   SemanticFaqKnowledgeBase,
 } from './services/faq/faq-knowledge-base.service.js';
 import { OpenAIFaqEmbeddingModel } from './services/faq/openai-faq-embedding-model.js';
-import { createPostgresPool } from './services/database/postgres-database.js';
+import { createPostgresPool, queryRows } from './services/database/postgres-database.js';
 import { PostgresFaqRepository } from './services/faq/postgres-faq-repository.js';
 import { PostgresArticleRepository } from './services/articles/postgres-article-repository.js';
 import { PostgresReservationAdminRepository } from './services/reservations/postgres-reservation-admin-repository.js';
@@ -31,6 +31,11 @@ import {
 } from './services/reservations/whatsapp-reservation-jobs.js';
 import { WhatsAppReservationService } from './services/reservations/whatsapp-reservation.service.js';
 import { PostgresWhatsAppCatalogSelectionRepository } from './services/whatsapp/postgres-whatsapp-catalog-selection-repository.js';
+import {
+  PostgresWhatsAppConversationControlRepository, type WhatsAppScope,
+} from './services/whatsapp/postgres-whatsapp-conversation-control-repository.js';
+import { processWhatsAppAgentJob, reconcileWhatsAppAgentAttempts } from './services/whatsapp/whatsapp-agent-jobs.js';
+import { WhatsAppConversationService } from './services/whatsapp/whatsapp-conversation.service.js';
 import { WhatsAppMessageService } from './services/whatsapp/whatsapp-message.service.js';
 import { WhatsAppPaymentReportService } from './services/whatsapp/whatsapp-payment-report.service.js';
 
@@ -119,9 +124,19 @@ const conversationService = await ConversationService.create(
   undefined,
   dailyArticleCatalog,
 );
+const whatsappPhoneNumberId = requiredEnvironmentVariable('WHATSAPP_PHONE_NUMBER_ID');
+function configureConversationControl(businessId?: string): PostgresWhatsAppConversationControlRepository | undefined {
+  if (!businessId) return undefined;
+  return new PostgresWhatsAppConversationControlRepository(postgresPool, {
+    businessId,
+    phoneNumberId: whatsappPhoneNumberId,
+  });
+}
+// SPEC 06 and SPEC 07 must supply the activation gate before a scope is enabled.
+const conversationControl = configureConversationControl();
 const messageService = new WhatsAppMessageService({
   accessToken: requiredEnvironmentVariable('WHATSAPP_ACCESS_TOKEN'),
-  phoneNumberId: requiredEnvironmentVariable('WHATSAPP_PHONE_NUMBER_ID'),
+  phoneNumberId: whatsappPhoneNumberId,
   graphApiVersion: process.env['WHATSAPP_GRAPH_API_VERSION'] ?? 'v25.0',
 });
 const authorizePayments = process.env['WHATSAPP_RESERVATION_PAYMENTS_ENABLED'] === 'true';
@@ -148,6 +163,7 @@ const reservationRepository = new PostgresWhatsAppReservationRepository(
   postgresPool, Number(process.env['WHATSAPP_RESERVATION_TTL_MINUTES'] ?? '15'),
   Number(activeLimit || '1'),
   () => loadReservationMessages('payment_confirmed'),
+  conversationControl?.recordAdministrativeNotice.bind(conversationControl),
 );
 
 function startReservationFlow(): WhatsAppReservationService {
@@ -175,27 +191,92 @@ const approvalConfiguration: ReservationApprovalConfiguration | undefined = auth
     : !evidence ? { issue: 'EVIDENCE_STORAGE_UNAVAILABLE' as const } : {}),
 } : undefined;
 const reservationAdminRepository = new PostgresReservationAdminRepository(postgresPool);
+const catalogOptions = { showOnFirstGreet: true, catalogFormat: 'photo' } as const;
+const catalogSelections = new PostgresWhatsAppCatalogSelectionRepository(postgresPool);
+const paymentReports = evidence ? new WhatsAppPaymentReportService(messageService, reservationRepository, evidence) : undefined;
+
+function startConversationControlMaintenance(scope: WhatsAppScope): void {
+  const run = async () => {
+    try {
+      await reconcileWhatsAppAgentAttempts(postgresPool, scope);
+      await paymentReports?.reconcileAgentEvidence(postgresPool);
+      const [metrics] = await queryRows(postgresPool, `
+        WITH scoped AS (
+          SELECT id, revision FROM whatsapp_conversations WHERE business_id = $1 AND phone_number_id = $2
+        ), jobs AS (
+          SELECT j.id, j.state, s.revision FROM whatsapp_agent_jobs j JOIN scoped s ON s.id = j.conversation_id
+        ), attempts AS (
+          SELECT a.state, a.result, a.revision <> j.revision AS obsolete
+          FROM whatsapp_agent_attempts a JOIN jobs j ON j.id = a.job_id WHERE a.action_key LIKE 'dispatch:%'
+        )
+        SELECT
+          (SELECT count(*) FROM whatsapp_conversation_control_history h JOIN scoped s ON s.id = h.conversation_id
+           WHERE h.previous_mode IS NOT NULL AND h.previous_mode <> h.new_mode) AS transitions,
+          (SELECT count(*) FROM whatsapp_conversation_messages m JOIN scoped s ON s.id = m.conversation_id
+           WHERE m.decision = 'SUPPRESSED_HUMAN_MODE') AS suppressed_messages,
+          (SELECT count(*) FROM jobs WHERE state = 'CANCELLED') AS cancelled_jobs,
+          (SELECT count(*) FROM attempts WHERE obsolete AND state = 'DISCARDED') AS obsolete_dispatches,
+          (SELECT count(*) FROM attempts WHERE state = 'UNCERTAIN') AS uncertain_attempts,
+          (SELECT count(*) FROM attempts WHERE result->>'overlap' = 'true') AS potential_overlaps
+      `, [scope.businessId, scope.phoneNumberId]);
+      console.info(JSON.stringify({ event: 'whatsapp.control.metrics', ...metrics }));
+    } catch {
+      console.error(JSON.stringify({ event: 'whatsapp.control.maintenance.failed' }));
+    } finally {
+      setTimeout(() => { void run(); }, 30_000).unref();
+    }
+  };
+  void run();
+}
+
+if (conversationControl) {
+  const handler = new WhatsAppConversationService(
+    conversationService, messageService, articleImageStorage, catalogSelections, catalogOptions,
+    dailyArticleCatalog, faqRepository, agentMessageAdministrationService, reservations,
+  );
+  const scope = conversationControl.scope;
+  const run = async () => {
+    let processed = false;
+    try {
+      processed = await processWhatsAppAgentJob(postgresPool, scope, async (message, contact, turn) => {
+        if (!await paymentReports?.handle(message)) await handler.handleMessage(message, contact, turn);
+      }, (outcome) => {
+        console.info(JSON.stringify({ event: 'whatsapp.agent.job.result', ...outcome }));
+      });
+    } catch {
+      console.error(JSON.stringify({ event: 'whatsapp.agent.worker.failed' }));
+    } finally {
+      setTimeout(() => { void run(); }, processed ? 0 : 1000).unref();
+    }
+  };
+  startConversationControlMaintenance(scope);
+  void run();
+}
+
 const app = createApp({
   auth: auth,
-  catalog: {
-    showOnFirstGreet: true,
-    catalogFormat: 'photo',
-  },
+  catalog: catalogOptions,
   whatsApp: {
     verifyToken: requiredEnvironmentVariable('WHATSAPP_VERIFY_TOKEN'),
     appSecret: requiredEnvironmentVariable('WHATSAPP_APP_SECRET'),
   },
+  ...(conversationControl ? {
+    durableWhatsAppWebhook: {
+      repository: conversationControl,
+      hasActiveThread: (threadId: string) => conversationService.hasActiveThread(threadId),
+    },
+  } : {}),
   whatsAppConversation: {
     conversation: conversationService,
     messages: messageService,
     images: articleImageStorage,
-    selections: new PostgresWhatsAppCatalogSelectionRepository(postgresPool),
+    selections: catalogSelections,
     catalog: dailyArticleCatalog,
     faqs: faqRepository,
     agentMessages: agentMessageAdministrationService,
     reservations,
   },
-  ...(evidence ? { whatsAppPaymentReports: new WhatsAppPaymentReportService(messageService, reservationRepository, evidence) } : {}),
+  ...(paymentReports ? { whatsAppPaymentReports: paymentReports } : {}),
   faqAdmin: {
     administration: faqAdministrationService,
     authentication: adminAuthService,

@@ -8,6 +8,7 @@ import type {
   EvidenceMediaType, PaymentReportIdentity, ReportOutcome, WhatsAppPaymentReports,
 } from '../whatsapp/whatsapp-payment-report.service.js';
 import { isWhatsAppDestination } from '../whatsapp/whatsapp-message.service.js';
+import { whatsappBusinessAction } from '../whatsapp/whatsapp-agent-jobs.js';
 
 type CleanupReason = 'confirmed' | 'cancelled' | 'unavailable';
 export type ReservationDecision = 'confirm' | 'cancel' | null;
@@ -48,6 +49,8 @@ export interface PaymentNotice extends NoticeDelivery {
 type ReservationNotice = PaymentNotice
   | (NoticeDelivery & { event_type: 'payment_confirmed' })
   | (NoticeDelivery & { event_type: 'request_rejected' | 'article_unavailable'; custom_text: string });
+
+type NoticeResult = 'sent' | 'failed' | 'skipped' | { body: string; externalId: string | null };
 
 interface Confirmation {
   readonly article_ids: string[];
@@ -193,6 +196,9 @@ export class PostgresWhatsAppReservationRepository implements WhatsAppPaymentRep
     private readonly pool: PostgresPool, private readonly ttlMinutes = 15,
     private readonly activeLimit = Number.MAX_SAFE_INTEGER,
     private readonly loadConfirmationMessages?: () => Promise<string | undefined>,
+    private readonly recordAdministrativeNotice?: (
+      client: PoolClient, folio: string, event: ReservationNoticeEvent, body: string, externalId: string | null,
+    ) => Promise<void>,
   ) {
     if (!Number.isSafeInteger(ttlMinutes) || ttlMinutes < 1 || ttlMinutes > 2147483647) {
       throw new Error('Reservation TTL must be a positive integer number of minutes');
@@ -281,7 +287,7 @@ export class PostgresWhatsAppReservationRepository implements WhatsAppPaymentRep
 
   async record(identity: PaymentReportIdentity, evidenceKey: string, mediaType: EvidenceMediaType, receivedAt?: Date) {
     const { folio, senderId, messageId } = identity;
-    return retryTransaction(this.pool, async (client) => {
+    return retryTransaction(this.pool, (client) => whatsappBusinessAction(client, 'payment:record', async () => {
       const order = await lockOrder(client, folio, senderId);
       if (!order) return;
       const review = order.status === 'awaiting_payment' && !order.expired;
@@ -317,7 +323,7 @@ export class PostgresWhatsAppReservationRepository implements WhatsAppPaymentRep
         FROM whatsapp_reservation_payments WHERE message_id = $1
       `, [messageId, senderId]);
       return { outcome, evidenceKey };
-    });
+    }));
   }
 
   async decidePayment(
@@ -597,7 +603,7 @@ export class PostgresWhatsAppReservationRepository implements WhatsAppPaymentRep
         SET cleanup_reason = 'confirmed', confirmation_message_id = $2 WHERE whatsapp_sender_id = $1
       `, [senderId, messageId]);
       return acquisitionOutcome(order, true);
-    }, true);
+    }, true, selection === undefined ? 'reservation:read-selection' : 'reservation:advance');
     if (outcome !== undefined) return outcome;
     if (selection === undefined) return { kind: 'resolve_selection' };
     return typeof selection === 'string' ? { kind: selection } : null;
@@ -615,7 +621,7 @@ export class PostgresWhatsAppReservationRepository implements WhatsAppPaymentRep
       await deleteThread();
       await client.query('DELETE FROM whatsapp_catalog_pages WHERE whatsapp_sender_id = $1', [senderId]);
       await client.query('DELETE FROM whatsapp_reservation_confirmations WHERE whatsapp_sender_id = $1', [senderId]);
-    });
+    }, false, 'reservation:cleanup');
   }
 
   async expireBatch(limit = 50): Promise<number> {
@@ -721,7 +727,7 @@ export class PostgresWhatsAppReservationRepository implements WhatsAppPaymentRep
   }
 
   async dispatchPaymentNotice(
-    folio: string, send: (notice: ReservationNotice) => Promise<'sent' | 'failed' | 'skipped'>,
+    folio: string, send: (notice: ReservationNotice) => Promise<NoticeResult>,
     event: ReservationNoticeEvent = 'payment_authorized',
   ): Promise<boolean> {
     const client = await this.pool.connect();
@@ -749,7 +755,7 @@ export class PostgresWhatsAppReservationRepository implements WhatsAppPaymentRep
   }
 
   private async dispatchNotice(
-    client: PoolClient, folio: string, send: (notice: ReservationNotice) => Promise<'sent' | 'failed' | 'skipped'>,
+    client: PoolClient, folio: string, send: (notice: ReservationNotice) => Promise<NoticeResult>,
     event: ReservationNoticeEvent,
   ): Promise<boolean> {
     // Persist an uncertain result before performing any external side effect. A crash cannot trigger a blind resend.
@@ -773,7 +779,11 @@ export class PostgresWhatsAppReservationRepository implements WhatsAppPaymentRep
            OR ($2 IN ('request_rejected', 'article_unavailable') AND orders.status = 'cancelled'
              AND outbox.custom_text IS NOT NULL))
       `, [folio, event]);
-      const state = notice ? await send(notice) : 'skipped';
+      const result = notice ? await send(notice) : 'skipped';
+      const state = typeof result === 'string' ? result : 'sent';
+      if (typeof result !== 'string') {
+        await this.recordAdministrativeNotice?.(client, folio, event, result.body, result.externalId);
+      }
       await client.query(`
         UPDATE whatsapp_reservation_outbox SET delivery_state = $3 WHERE folio = $1 AND event_type = $2
       `, [folio, event, state]);
@@ -784,7 +794,7 @@ export class PostgresWhatsAppReservationRepository implements WhatsAppPaymentRep
   async resolve(
     folio: string, target: 'expired' | 'cancelled', actor: string, operationId: string, senderId?: string,
   ): Promise<'changed' | 'unchanged' | 'conflict' | 'not_found'> {
-    return retryTransaction(this.pool, async (client) => {
+    return retryTransaction(this.pool, (client) => whatsappBusinessAction(client, 'reservation:resolve', async () => {
       const order = await lockOrder(client, folio, senderId);
       if (!order) return 'not_found';
       if (order.status === target) return 'unchanged';
@@ -808,7 +818,7 @@ export class PostgresWhatsAppReservationRepository implements WhatsAppPaymentRep
         SELECT folio, $4, $5, now, $3, $6, $2 FROM changed
       `, [folio, target, reason, operationId, actor, order.status]);
       return result.rowCount === 1 ? 'changed' : 'conflict';
-    });
+    }));
   }
 
   private withSender<T>(
@@ -816,8 +826,10 @@ export class PostgresWhatsAppReservationRepository implements WhatsAppPaymentRep
     createSender: boolean,
     operation: (client: PoolClient) => Promise<T>,
     retry = false,
+    key?: string,
   ): Promise<T | undefined> {
-    return (retry ? retryTransaction : withTransaction)(this.pool, async (client) => {
+    return (retry ? retryTransaction : withTransaction)(this.pool, (client) => whatsappBusinessAction(
+      client, key ?? 'reservation:sender', async () => {
       if (createSender) {
         await client.query(`
           INSERT INTO whatsapp_senders (whatsapp_sender_id) VALUES ($1) ON CONFLICT DO NOTHING
@@ -827,6 +839,7 @@ export class PostgresWhatsAppReservationRepository implements WhatsAppPaymentRep
         SELECT 1 FROM whatsapp_senders WHERE whatsapp_sender_id = $1 FOR UPDATE
       `, [senderId]);
       return sender ? operation(client) : undefined;
-    });
+      },
+    ));
   }
 }

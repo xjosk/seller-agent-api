@@ -1,0 +1,318 @@
+import type { PoolClient } from 'pg';
+import type { WhatsAppContact, WhatsAppMessage } from '../../models/whatsapp-webhook.model.js';
+import { queryRows, withTransaction, type PostgresPool } from '../database/postgres-database.js';
+
+export interface WhatsAppScope {
+  readonly businessId: string;
+  readonly phoneNumberId: string;
+}
+
+export interface WhatsAppAlias {
+  readonly kind: 'BSUID' | 'PHONE';
+  readonly value: string;
+}
+
+type Mode = 'BOT_ACTIVE' | 'HUMAN_ACTIVE';
+
+export interface WhatsAppControl {
+  readonly id: string;
+  readonly mode: Mode;
+  readonly revision: string;
+  readonly legacySenderId: string | null;
+}
+
+export interface WhatsAppControlCommand {
+  readonly conversationId: string;
+  readonly expectedRevision: string;
+  readonly operationId: string;
+  readonly actor: string;
+  readonly mode: Mode;
+  readonly reason: string;
+}
+
+const controlColumns = 'id, mode, revision, legacy_sender_id AS "legacySenderId"';
+
+interface InboundEvent {
+  readonly message: WhatsAppMessage;
+  readonly contact: WhatsAppContact | undefined;
+  readonly eligible: boolean;
+}
+
+export class PostgresWhatsAppConversationControlRepository {
+  constructor(
+    private readonly pool: PostgresPool,
+    readonly scope: WhatsAppScope,
+  ) {}
+
+  async recordAdministrativeNotice(
+    client: PoolClient, folio: string, eventType: string, text: string, externalId: string | null,
+  ): Promise<void> {
+    const { businessId, phoneNumberId } = this.scope;
+    const [event] = await queryRows<{ id: string; conversation_id: string | null }>(client, `
+      INSERT INTO whatsapp_conversation_events
+        (business_id, phone_number_id, conversation_id, type, semantic_key, data, result)
+      SELECT $1, $2, c.id, 'ADMIN_NOTIFICATION', $3,
+        jsonb_build_object('senderId', o.whatsapp_sender_id, 'text', $4::text, 'externalId', $5::text), 'CONFIRMED'
+      FROM whatsapp_reservation_orders o
+      LEFT JOIN whatsapp_conversations c ON c.business_id = $1 AND c.phone_number_id = $2 AND (
+        c.legacy_sender_id = o.whatsapp_sender_id OR 'conversation:' || c.id::text = o.whatsapp_sender_id
+      )
+      WHERE o.folio = $6
+      ON CONFLICT DO NOTHING RETURNING id, conversation_id
+    `, [businessId, phoneNumberId, `${folio}:${eventType}`, text, externalId, folio]);
+    if (event?.conversation_id) {
+      await this.writeAdministrativeMessages(client, event.conversation_id, [event.id]);
+    }
+  }
+
+  private async writeAdministrativeMessages(client: PoolClient, conversationId: string, events: readonly string[]) {
+    await client.query(`
+      INSERT INTO whatsapp_conversation_messages
+        (conversation_id, meta_message_id, direction, origin, type, content, received_at, decision)
+      SELECT $1, data->>'externalId', 'OUTBOUND', 'ADMIN_NOTIFICATION', 'text',
+        jsonb_build_object('text', data->>'text'), received_at, 'CONFIRMED'
+      FROM whatsapp_conversation_events WHERE id = ANY($2::bigint[])
+      ON CONFLICT (conversation_id, meta_message_id) DO NOTHING
+    `, [conversationId, events]);
+  }
+
+  receiveMessage(
+    { message, contact, eligible }: InboundEvent,
+    hasActiveThread: (threadId: string) => Promise<boolean>,
+  ): Promise<boolean> {
+    return withTransaction(this.pool, async (client) => {
+      const { businessId, phoneNumberId } = this.scope;
+      const data = JSON.stringify({ message, contact });
+      const [event] = await queryRows<{ id: string }>(client, `
+        INSERT INTO whatsapp_conversation_events
+          (business_id, phone_number_id, type, semantic_key, data, result)
+        VALUES ($1, $2, 'MESSAGE_CREATED', $3, $4, 'RECEIVED')
+        ON CONFLICT DO NOTHING RETURNING id
+      `, [businessId, phoneNumberId, message.id, data]);
+      if (!event) return false;
+      const aliases: WhatsAppAlias[] = [];
+      if (message.from_user_id) aliases.push({ kind: 'BSUID', value: message.from_user_id });
+      if (message.from) aliases.push({ kind: 'PHONE', value: message.from });
+      const control = await this.resolve(client, aliases, async (identifiers) => {
+        const phones = identifiers.filter(({ kind }) => kind === 'PHONE').map(({ value }) => value);
+        const userIds = identifiers.filter(({ kind }) => kind === 'BSUID').map(({ value }) => value);
+        const values = [...phones, ...userIds];
+        const records = await queryRows<{ sender_id: string }>(client, `
+          SELECT whatsapp_sender_id AS sender_id FROM whatsapp_senders
+          WHERE whatsapp_sender_id NOT LIKE 'conversation:%' AND
+            (whatsapp_sender_id = ANY($1) OR phone_number = ANY($2) OR meta_user_id = ANY($3))
+          UNION SELECT whatsapp_sender_id FROM whatsapp_catalog_pages WHERE whatsapp_sender_id = ANY($1)
+          UNION SELECT whatsapp_sender_id FROM whatsapp_catalog_numbering WHERE whatsapp_sender_id = ANY($1)
+        `, [values, phones, userIds]);
+        const senderIds = new Set(records.map(({ sender_id }) => sender_id));
+        for (const value of values) {
+          if (await hasActiveThread(`whatsapp:${value}`)) senderIds.add(value);
+        }
+        if (senderIds.size > 0 || aliases.length !== 1) return { senderIds: [...senderIds], ambiguous: false };
+        const [schema] = await queryRows<{ checkpoints: string | null }>(client,
+          "SELECT to_regclass('checkpoints')::text AS checkpoints");
+        const [unlinked] = await queryRows<{ present: boolean }>(client, `
+          SELECT EXISTS (
+            SELECT 1 FROM (
+              SELECT whatsapp_sender_id FROM whatsapp_senders
+              UNION SELECT whatsapp_sender_id FROM whatsapp_catalog_pages
+              UNION SELECT whatsapp_sender_id FROM whatsapp_catalog_numbering
+              ${schema?.checkpoints ? `UNION SELECT substr(thread_id, length('whatsapp:') + 1)
+                FROM checkpoints WHERE thread_id LIKE 'whatsapp:%'` : ''}
+            ) legacy LEFT JOIN whatsapp_senders s USING (whatsapp_sender_id)
+            WHERE legacy.whatsapp_sender_id NOT LIKE 'conversation:%'
+              AND CASE WHEN $3 = 'PHONE' THEN s.phone_number IS NULL AND legacy.whatsapp_sender_id !~ '^[0-9]+$'
+                ELSE s.meta_user_id IS NULL AND legacy.whatsapp_sender_id ~ '^[0-9]+$' END
+              AND NOT EXISTS (
+                SELECT 1 FROM whatsapp_conversations c
+                WHERE c.business_id = $1 AND c.phone_number_id = $2
+                  AND c.legacy_sender_id = legacy.whatsapp_sender_id
+              )
+          ) AS present
+        `, [businessId, phoneNumberId, aliases[0]?.kind]);
+        return { senderIds: [], ambiguous: unlinked?.present === true };
+      });
+      const decision = !control ? 'IDENTITY_UNRESOLVED' : control.mode === 'HUMAN_ACTIVE'
+        ? 'SUPPRESSED_HUMAN_MODE' : eligible ? 'QUEUED' : 'INELIGIBLE';
+      if (control) {
+        if (control.legacySenderId) {
+          const linked = await queryRows<{ id: string }>(client, `
+            UPDATE whatsapp_conversation_events SET conversation_id = $1
+            WHERE business_id = $2 AND phone_number_id = $3 AND conversation_id IS NULL
+              AND type = 'ADMIN_NOTIFICATION' AND data->>'senderId' = $4 RETURNING id
+          `, [control.id, businessId, phoneNumberId, control.legacySenderId]);
+          if (linked.length) await this.writeAdministrativeMessages(client, control.id, linked.map(({ id }) => id));
+        }
+        const providerAt = new Date(Number(message.timestamp) * 1000);
+        const [stored] = await queryRows<{ id: string }>(client, `
+          INSERT INTO whatsapp_conversation_messages
+            (conversation_id, meta_message_id, direction, origin, type, content, provider_at, decision)
+          VALUES ($1, $2, 'INBOUND', 'CUSTOMER', $3, $4, $5, $6) RETURNING id
+        `, [control.id, message.id, message.type, JSON.stringify(message.text ? { text: message.text.body } :
+          message.image ?? message.document ?? null),
+          Number.isFinite(providerAt.getTime()) ? providerAt : null, decision]);
+        if (decision === 'QUEUED') {
+          if (!stored) throw new Error('WhatsApp message was not persisted');
+          await client.query(`
+            INSERT INTO whatsapp_agent_jobs (conversation_id, message_id, expected_revision)
+            VALUES ($1, $2, $3)
+          `, [control.id, stored.id, control.revision]);
+        }
+      }
+      await client.query('UPDATE whatsapp_conversation_events SET conversation_id = $2, result = $3 WHERE id = $1',
+        [event.id, control?.id ?? null, decision]);
+      return true;
+    });
+  }
+
+  async receiveDeliveryStatus(id: string, status: string, timestamp: string, data: unknown): Promise<void> {
+    const { businessId, phoneNumberId } = this.scope;
+    await this.pool.query(`
+      INSERT INTO whatsapp_conversation_events
+        (business_id, phone_number_id, type, semantic_key, data, result)
+      VALUES ($1, $2, 'DELIVERY_STATUS', $3, $4, 'RECORDED')
+      ON CONFLICT DO NOTHING
+    `, [businessId, phoneNumberId, JSON.stringify([id, status, timestamp]), JSON.stringify(data)]);
+  }
+
+  materialize(aliases: readonly WhatsAppAlias[], findLegacy: (aliases: readonly WhatsAppAlias[]) => Promise<{
+    readonly senderIds: readonly string[];
+    readonly ambiguous: boolean;
+  }>): Promise<WhatsAppControl | null> {
+    return withTransaction(this.pool, (client) => this.resolve(client, aliases, findLegacy));
+  }
+
+  async resolve(
+    client: PoolClient,
+    aliases: readonly WhatsAppAlias[],
+    findLegacy: Parameters<PostgresWhatsAppConversationControlRepository['materialize']>[1],
+  ): Promise<WhatsAppControl | null> {
+    if (!aliases.length) return null;
+    const { businessId, phoneNumberId } = this.scope;
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))', [businessId, phoneNumberId]);
+    const matches = await queryRows<WhatsAppControl>(client, `
+      SELECT ${controlColumns} FROM whatsapp_conversations
+      WHERE id IN (
+        SELECT conversation_id FROM whatsapp_conversation_aliases
+        JOIN unnest($3::text[], $4::text[]) AS input(input_kind, input_value)
+          ON kind = input_kind AND value = input_value
+        WHERE business_id = $1 AND phone_number_id = $2
+      ) FOR UPDATE
+    `, [businessId, phoneNumberId, aliases.map(({ kind }) => kind), aliases.map(({ value }) => value)]);
+    if (matches.length > 1) return null;
+
+    const [known] = await queryRows<{ count: string }>(client, `
+      SELECT count(*) FROM whatsapp_conversation_aliases
+      JOIN unnest($3::text[], $4::text[]) AS input(input_kind, input_value)
+        ON kind = input_kind AND value = input_value
+      WHERE business_id = $1 AND phone_number_id = $2
+    `, [businessId, phoneNumberId, aliases.map(({ kind }) => kind), aliases.map(({ value }) => value)]);
+    if (matches[0] && Number(known?.count) === aliases.length) return matches[0];
+    const legacy = await findLegacy(aliases);
+    const ownedElsewhere = await queryRows<{ legacy_sender_id: string }>(client, `
+      SELECT legacy_sender_id FROM whatsapp_conversations WHERE legacy_sender_id = ANY($1::text[])
+        AND (business_id, phone_number_id) <> ($2, $3)
+    `, [legacy.senderIds, businessId, phoneNumberId]);
+    const otherSenderIds = new Set(ownedElsewhere.map(({ legacy_sender_id }) => legacy_sender_id));
+    const legacyIds = [...new Set(legacy.senderIds)].filter((id) => !otherSenderIds.has(id));
+    let [control] = matches;
+    if (legacyIds.length > 1 || legacy.ambiguous ||
+      (control && legacyIds.length === 1 && control.legacySenderId !== legacyIds[0])) return null;
+
+    if (!control) {
+      const requestedLegacy = legacyIds[0] ?? null;
+      const create = (senderId: string | null) => queryRows<WhatsAppControl>(client, `
+        INSERT INTO whatsapp_conversations (
+          business_id, phone_number_id, customer_id, legacy_sender_id, mode, mode_changed_by, pause_reason
+        ) VALUES ($1, $2, gen_random_uuid()::text, $3, $4, 'system', $5)
+        ON CONFLICT (legacy_sender_id) DO NOTHING
+        RETURNING ${controlColumns}
+      `, [businessId, phoneNumberId, senderId, senderId === null ? 'BOT_ACTIVE' : 'HUMAN_ACTIVE',
+        senderId === null ? null : 'EXISTING_CHAT']);
+      let [created] = await create(requestedLegacy);
+      if (!created) {
+        [control] = await queryRows<WhatsAppControl>(client, `
+          SELECT ${controlColumns} FROM whatsapp_conversations
+          WHERE business_id = $1 AND phone_number_id = $2 AND legacy_sender_id = $3 FOR UPDATE
+        `, [businessId, phoneNumberId, requestedLegacy]);
+        // Legacy storage is unscoped and can only be adopted by one conversation.
+        if (!control) [created] = await create(null);
+      }
+      if (created) {
+        await client.query(`
+          INSERT INTO whatsapp_conversation_control_history (conversation_id, new_mode, revision, actor, reason)
+          VALUES ($1, $2, 0, 'system', $3)
+        `, [created.id, created.mode, created.legacySenderId === null ? null : 'EXISTING_CHAT']);
+        control = created;
+      }
+      if (!control) throw new Error('WhatsApp conversation could not be materialized');
+    }
+
+    for (const { kind, value } of aliases) {
+      await client.query(`
+        INSERT INTO whatsapp_conversation_aliases (business_id, phone_number_id, kind, value, conversation_id)
+        VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING
+      `, [businessId, phoneNumberId, kind, value, control.id]);
+    }
+    return control;
+  }
+
+  async changeMode(
+    command: WhatsAppControlCommand,
+    authorize: (scope: WhatsAppScope, command: WhatsAppControlCommand) => Promise<boolean>,
+  ): Promise<WhatsAppControl> {
+    if (!await authorize(this.scope, command)) throw new Error('WhatsApp control command forbidden');
+    const { businessId, phoneNumberId } = this.scope;
+    const { conversationId, operationId, mode, reason, actor, expectedRevision } = command;
+    const request = JSON.stringify({ conversationId, mode, reason, actor, expectedRevision });
+    return withTransaction(this.pool, async (client) => {
+      const [control] = await queryRows<WhatsAppControl>(client, `
+        SELECT ${controlColumns} FROM whatsapp_conversations
+        WHERE business_id = $1 AND phone_number_id = $2 AND id = $3 FOR UPDATE
+      `, [businessId, phoneNumberId, conversationId]);
+      if (!control) throw new Error('WhatsApp conversation not found');
+      const [previous] = await queryRows<{ same: boolean; result: WhatsAppControl }>(client, `
+        SELECT request = $4::jsonb AS same, result FROM whatsapp_conversation_control_operations
+        WHERE business_id = $1 AND phone_number_id = $2 AND operation_id = $3
+      `, [businessId, phoneNumberId, operationId, request]);
+      if (previous) {
+        if (!previous.same) throw new Error('WhatsApp control operation ID conflict');
+        return previous.result;
+      }
+      if (control.revision !== expectedRevision) throw new Error('Stale WhatsApp conversation revision');
+
+      let result = control;
+      if (control.mode !== mode) {
+        const [updated] = await queryRows<WhatsAppControl>(client, `
+          UPDATE whatsapp_conversations SET
+            mode = $2, revision = revision + 1, mode_changed_at = now(), mode_changed_by = $3,
+            pause_reason = CASE WHEN $2 = 'HUMAN_ACTIVE' THEN $4 ELSE NULL END,
+            resumed_at = CASE WHEN $2 = 'BOT_ACTIVE' THEN now() ELSE resumed_at END
+          WHERE id = $1 RETURNING ${controlColumns}
+        `, [conversationId, mode, actor, reason]);
+        if (!updated) throw new Error('WhatsApp conversation update failed');
+        result = updated;
+        await client.query(`
+          INSERT INTO whatsapp_conversation_control_history
+            (conversation_id, previous_mode, new_mode, revision, actor, reason, operation_id)
+          VALUES ($1, $2, $3, $4, $5, $6, $7)
+        `, [conversationId, control.mode, mode, updated.revision, actor, reason, operationId]);
+        await client.query(`
+          UPDATE whatsapp_agent_jobs SET state = 'CANCELLED'
+          WHERE conversation_id = $1 AND expected_revision < $2 AND state IN ('PENDING', 'RUNNING')
+        `, [conversationId, updated.revision]);
+        await client.query(`
+          UPDATE whatsapp_agent_attempts a SET state = 'DISCARDED', updated_at = now()
+          FROM whatsapp_agent_jobs j
+          WHERE a.job_id = j.id AND j.conversation_id = $1 AND a.revision < $2 AND a.state = 'PREPARED'
+        `, [conversationId, updated.revision]);
+      }
+      await client.query(`
+        INSERT INTO whatsapp_conversation_control_operations
+          (business_id, phone_number_id, conversation_id, operation_id, request, result)
+        VALUES ($1, $2, $3, $4, $5, $6)
+      `, [businessId, phoneNumberId, conversationId, operationId, request, JSON.stringify(result)]);
+      return result;
+    });
+  }
+}

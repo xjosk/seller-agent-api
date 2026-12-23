@@ -59,6 +59,7 @@ export function createWhatsAppWebhookRouter(
       return;
     }
 
+    // The durable flow commits the event and any resulting job before acknowledging Meta.
     const result = await webhookService.process(parsedPayload.data);
 
     response.status(200).json({

@@ -26,7 +26,7 @@ import {
   WhatsAppConversationService,
   type WhatsAppConversationDependencies,
 } from './services/whatsapp/whatsapp-conversation.service.js';
-import { WhatsAppWebhookService } from './services/whatsapp/whatsapp-webhook.service.js';
+import { WhatsAppWebhookService, type DurableWhatsAppWebhook } from './services/whatsapp/whatsapp-webhook.service.js';
 import type { WhatsAppPaymentReportService } from './services/whatsapp/whatsapp-payment-report.service.js';
 
 export interface CreateAppOptions {
@@ -34,6 +34,7 @@ export interface CreateAppOptions {
   readonly onWhatsAppMessage?: WhatsAppMessageHandler;
   readonly whatsAppConversation?: WhatsAppConversationDependencies;
   readonly whatsAppPaymentReports?: Pick<WhatsAppPaymentReportService, 'handle'>;
+  readonly durableWhatsAppWebhook?: DurableWhatsAppWebhook;
   readonly catalog?: CatalogFeatureOptions;
   readonly auth?: Auth;
   readonly cors?: {
@@ -107,7 +108,9 @@ export function createApp(options: CreateAppOptions): Express {
     ?? (options.whatsAppConversation
       ? conversationHandler(options.whatsAppConversation, options.catalog)
       : () => undefined);
-  const webhookService = new WhatsAppWebhookService(messageHandler, options.whatsAppPaymentReports);
+  const webhookService = new WhatsAppWebhookService(
+    messageHandler, options.whatsAppPaymentReports, options.durableWhatsAppWebhook,
+  );
   const configuredOrigins = options.cors?.allowedOrigins
     ?? (process.env['CORS_ALLOWED_ORIGINS'] ?? '').split(',');
   const allowedOrigins = new Set(

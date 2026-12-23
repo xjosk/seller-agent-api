@@ -1,0 +1,364 @@
+import { randomUUID } from 'node:crypto';
+import { describe, expect, it } from 'vitest';
+import { AIMessage, fakeModel } from 'langchain';
+import sharp from 'sharp';
+import { createPostgresPool, migratePostgres, queryRows, type PostgresPool } from '../../../src/services/database/postgres-database.js';
+import { ConversationService } from '../../../src/services/conversation/conversation.service.js';
+import { PostgresWhatsAppReservationRepository } from '../../../src/services/reservations/postgres-whatsapp-reservation-repository.js';
+import { sendReservationNotice } from '../../../src/services/reservations/whatsapp-reservation-jobs.js';
+import { PostgresWhatsAppConversationControlRepository } from '../../../src/services/whatsapp/postgres-whatsapp-conversation-control-repository.js';
+import { PostgresWhatsAppCatalogSelectionRepository } from '../../../src/services/whatsapp/postgres-whatsapp-catalog-selection-repository.js';
+import { processWhatsAppAgentJob, WhatsAppAgentTurnCancelled } from '../../../src/services/whatsapp/whatsapp-agent-jobs.js';
+import { WhatsAppConversationService } from '../../../src/services/whatsapp/whatsapp-conversation.service.js';
+import { WhatsAppMessageService } from '../../../src/services/whatsapp/whatsapp-message.service.js';
+
+const databaseUrl = process.env['TEST_DATABASE_URL'];
+const describePostgres = databaseUrl ? describe : describe.skip;
+
+async function clearScope(pool: PostgresPool, businessId: string) {
+  const ids = 'SELECT id FROM whatsapp_conversations WHERE business_id = $1';
+  await pool.query(`DELETE FROM whatsapp_agent_attempts WHERE job_id IN (
+    SELECT id FROM whatsapp_agent_jobs WHERE conversation_id IN (${ids}))`, [businessId]);
+  for (const table of ['whatsapp_agent_jobs', 'whatsapp_conversation_messages', 'whatsapp_conversation_aliases',
+    'whatsapp_conversation_control_history', 'whatsapp_conversation_control_operations']) {
+    await pool.query(`DELETE FROM ${table} WHERE conversation_id IN (${ids})`, [businessId]);
+  }
+  await pool.query('DELETE FROM whatsapp_conversation_events WHERE business_id = $1', [businessId]);
+  await pool.query('DELETE FROM whatsapp_conversations WHERE business_id = $1', [businessId]);
+}
+
+describePostgres('WhatsApp conversation control', () => {
+  it('traces an in-flight reply across a takeover and blocks the next fragment', async () => {
+    if (!databaseUrl) return;
+    const pool = createPostgresPool(databaseUrl);
+    const scope = { businessId: randomUUID(), phoneNumberId: 'test-number' };
+    const repository = new PostgresWhatsAppConversationControlRepository(pool, scope);
+    let signalEntered: (() => void) | undefined;
+    let finishSend: ((response: Response) => void) | undefined;
+    const entered = new Promise<void>((resolve) => { signalEntered = resolve; });
+    const respond = new Promise<Response>((resolve) => { finishSend = resolve; });
+    let sends = 0;
+    const messages = new WhatsAppMessageService(
+      { accessToken: 'unused', phoneNumberId: scope.phoneNumberId, graphApiVersion: 'test' },
+      async () => {
+        sends++;
+        signalEntered?.();
+        return respond;
+      },
+    );
+    const inbound = { id: randomUUID(), from: '525599001234', from_user_id: 'MX.TestFragment', type: 'text', timestamp: '1' };
+    try {
+      await migratePostgres(pool);
+      const receive = () => repository.receiveMessage({ message: inbound, contact: undefined, eligible: true },
+        () => Promise.resolve(false));
+      expect((await Promise.all([receive(), receive()])).sort()).toEqual([false, true]);
+      const worker = processWhatsAppAgentJob(pool, scope, async (message) => {
+        await messages.sendTextReply(message, 'first');
+        await messages.sendTextReply(message, 'second');
+      });
+      try {
+        await Promise.race([entered, worker.then(() => { throw new Error('No dispatch started'); })]);
+        expect(await processWhatsAppAgentJob(pool, scope, () => Promise.reject(new Error('Concurrent worker')))).toBe(false);
+        const [control] = await queryRows<{ id: string; revision: string }>(pool,
+          'SELECT id, revision FROM whatsapp_conversations WHERE business_id = $1', [scope.businessId]);
+        if (!control) throw new Error('Missing conversation');
+        await repository.changeMode({
+          conversationId: control.id, expectedRevision: control.revision, mode: 'HUMAN_ACTIVE',
+          actor: 'operator', reason: 'test', operationId: randomUUID(),
+        }, () => Promise.resolve(true));
+      } finally {
+        finishSend?.(Response.json({ messages: [{ id: randomUUID() }] }));
+        await worker;
+      }
+      expect(sends).toBe(1);
+      const attempts = await queryRows(pool, `
+        SELECT a.state, a.result->'overlap' AS overlap FROM whatsapp_agent_attempts a
+        JOIN whatsapp_agent_jobs j ON j.id = a.job_id JOIN whatsapp_conversations c ON c.id = j.conversation_id
+        WHERE c.business_id = $1 ORDER BY a.action_key
+      `, [scope.businessId]);
+      expect(attempts).toEqual([{ state: 'CONFIRMED', overlap: true }, { state: 'DISCARDED', overlap: null }]);
+    } finally {
+      try {
+        await clearScope(pool, scope.businessId);
+      } finally {
+        await pool.end();
+      }
+    }
+  });
+
+  it('retains the legacy history and human interval without adding discarded generations to the next turn', async () => {
+    if (!databaseUrl) return;
+    const pool = createPostgresPool(databaseUrl);
+    const scope = { businessId: randomUUID(), phoneNumberId: 'test-number' };
+    const repository = new PostgresWhatsAppConversationControlRepository(pool, scope);
+    const sender = '525512345679';
+    const selections = new PostgresWhatsAppCatalogSelectionRepository(pool, () => new Date('2026-12-22T16:00:00Z'));
+    const thread = `whatsapp:${sender}`;
+    const legacy = 'Historial anterior al piloto';
+    const human = 'Mensaje durante la atención humana';
+    const discarded = 'Borrador que no salió';
+    let generationStarted: (() => void) | undefined;
+    let unblock: (() => void) | undefined;
+    const generating = new Promise<void>((resolve) => { generationStarted = resolve; });
+    const blocked = new Promise<void>((resolve) => { unblock = resolve; });
+    const model = fakeModel()
+      .respond(new AIMessage(legacy))
+      .respond(new AIMessage(discarded))
+      .respond((messages) => {
+        const contents = messages.map(({ content }) => content);
+        expect(contents).toContain(legacy);
+        expect(contents).toContain(human);
+        expect(contents).not.toContain(discarded);
+        return new AIMessage('Respuesta del nuevo turno');
+      });
+    const conversation = await ConversationService.create({ apiKey: 'test', model: 'test', databaseUrl },
+      model, undefined, undefined, undefined, undefined, {
+        classifyInput: () => Promise.resolve('article'),
+        validateOutput: async ({ candidate }) => {
+          if (candidate === discarded) {
+            generationStarted?.();
+            await blocked;
+          }
+          return 'approved';
+        },
+        validatePhoto: () => Promise.resolve('unavailable'),
+      });
+    const receive = async (body: string) => repository.receiveMessage({
+      message: { id: randomUUID(), from: sender, type: 'text', timestamp: '1', text: { body } },
+      contact: undefined, eligible: true,
+    }, (id) => conversation.hasActiveThread(id));
+    try {
+      await migratePostgres(pool);
+      await conversation.generateReply(thread, 'Consulta anterior');
+      const previousSelection = { catalogDate: '2026-12-22', articleIds: ['product-1', 'product-2', 'product-3'] };
+      await selections.allocateNumbers(sender, previousSelection.catalogDate, previousSelection.articleIds);
+      await selections.save(sender, previousSelection);
+      await receive('Mensaje inicial del piloto');
+      const [initial] = await queryRows<{ id: string; mode: string; revision: string }>(pool, `
+        SELECT id, mode, revision FROM whatsapp_conversations WHERE business_id = $1
+      `, [scope.businessId]);
+      expect(initial?.mode).toBe('HUMAN_ACTIVE');
+      if (!initial) throw new Error('Missing conversation');
+      const change = (mode: 'HUMAN_ACTIVE' | 'BOT_ACTIVE', expectedRevision: string) => repository.changeMode({
+        conversationId: initial.id, mode, expectedRevision, actor: 'operator', reason: 'test',
+        operationId: randomUUID(),
+      }, () => Promise.resolve(true));
+      const resumed = await change('BOT_ACTIVE', initial.revision);
+      await receive('Generar durante el primer turno');
+      const first = processWhatsAppAgentJob(pool, scope, async (message) => {
+        await conversation.generateReply(thread, message.text?.body ?? '');
+      });
+      try {
+        await Promise.race([generating, first.then(() => { throw new Error('No generation started'); })]);
+        const taken = await change('HUMAN_ACTIVE', resumed.revision);
+        await receive(human);
+        await change('BOT_ACTIVE', taken.revision);
+      } finally {
+        unblock?.();
+        await first;
+      }
+      expect(await processWhatsAppAgentJob(pool, scope, () => Promise.reject(new Error('Unexpected job')))).toBe(false);
+      await receive('Nueva consulta');
+      let reply: string | undefined;
+      await processWhatsAppAgentJob(pool, scope, async (message) => {
+        reply = await conversation.generateReply(thread, message.text?.body ?? '');
+      });
+      expect(reply).toBe('Respuesta del nuevo turno');
+      expect(await conversation.hasActiveThread(thread)).toBe(true);
+
+      const lookedUp: string[] = [];
+      const replies: string[] = [];
+      const handler = new WhatsAppConversationService(conversation, {
+        sendTextReply: (_message, text) => { replies.push(text); return Promise.resolve(); },
+        sendImageReply: () => Promise.reject(new Error('Unexpected photo upload')),
+      }, {
+        download: () => Promise.reject(new Error('Unexpected image download')),
+      }, selections, undefined, {
+        findCurrentById: (id) => { lookedUp.push(id); return Promise.resolve(null); },
+      });
+      for (const text of ['Foto del 3', 'Ver foto']) {
+        await receive(text);
+        await processWhatsAppAgentJob(pool, scope, (message, contact, turn) => handler.handleMessage(message, contact, turn));
+      }
+      expect(lookedUp).toEqual(['product-3']);
+      expect(replies.at(-1)).toContain('Escribe «Foto del N»');
+    } finally {
+      try {
+        await conversation.deleteThread(thread);
+        await clearScope(pool, scope.businessId);
+        await pool.query('DELETE FROM whatsapp_catalog_pages WHERE whatsapp_sender_id = $1', [sender]);
+        await pool.query('DELETE FROM whatsapp_catalog_numbering WHERE whatsapp_sender_id = $1', [sender]);
+      } finally {
+        await pool.end();
+      }
+    }
+  });
+
+  it('discards a prepared photo and rejects a business write after takeover during media preparation', async () => {
+    if (!databaseUrl) return;
+    const pool = createPostgresPool(databaseUrl);
+    const scope = { businessId: randomUUID(), phoneNumberId: 'test-number' };
+    const repository = new PostgresWhatsAppConversationControlRepository(pool, scope);
+    const inbound = { id: randomUUID(), from: '525512345680', from_user_id: 'MX.TestPhoto', type: 'text', timestamp: '1' };
+    let startUpload: (() => void) | undefined;
+    let finishUpload: (() => void) | undefined;
+    const uploading = new Promise<void>((resolve) => { startUpload = resolve; });
+    const release = new Promise<void>((resolve) => { finishUpload = resolve; });
+    let sends = 0;
+    const messages = new WhatsAppMessageService(
+      { accessToken: 'unused', phoneNumberId: scope.phoneNumberId, graphApiVersion: 'test' },
+      async (url) => {
+        if (typeof url === 'string' && url.endsWith('/media')) {
+          startUpload?.();
+          await release;
+          return Response.json({ id: 'media-id' });
+        }
+        sends++;
+        return Response.json({ messages: [{ id: randomUUID() }] });
+      },
+    );
+    try {
+      await migratePostgres(pool);
+      await repository.receiveMessage({ message: inbound, contact: undefined, eligible: true },
+        () => Promise.resolve(false));
+      const image = await sharp({ create: { width: 1, height: 1, channels: 3, background: '#fff' } }).png().toBuffer();
+      const worker = processWhatsAppAgentJob(pool, scope, async (message) => {
+        await expect(messages.sendImageReply(message, image, 'Foto del 3')).rejects.toBeInstanceOf(WhatsAppAgentTurnCancelled);
+        await expect(new PostgresWhatsAppCatalogSelectionRepository(pool).save(scope.businessId,
+          { catalogDate: '2026-12-22', articleIds: ['product-3'] })).rejects.toBeInstanceOf(WhatsAppAgentTurnCancelled);
+      });
+      try {
+        await Promise.race([uploading, worker.then(() => { throw new Error('No media upload started'); })]);
+        const [control] = await queryRows<{ id: string; revision: string }>(pool,
+          'SELECT id, revision FROM whatsapp_conversations WHERE business_id = $1', [scope.businessId]);
+        if (!control) throw new Error('Missing conversation');
+        await repository.changeMode({
+          conversationId: control.id, expectedRevision: control.revision, mode: 'HUMAN_ACTIVE',
+          actor: 'operator', reason: 'test', operationId: randomUUID(),
+        }, () => Promise.resolve(true));
+      } finally {
+        finishUpload?.();
+        await worker;
+      }
+      expect(sends).toBe(0);
+      expect(await queryRows(pool, 'SELECT 1 FROM whatsapp_catalog_pages WHERE whatsapp_sender_id = $1',
+        [scope.businessId])).toEqual([]);
+      expect(await queryRows(pool, `
+        SELECT a.state FROM whatsapp_agent_attempts a
+        JOIN whatsapp_agent_jobs j ON j.id = a.job_id JOIN whatsapp_conversations c ON c.id = j.conversation_id
+        WHERE c.business_id = $1
+      `, [scope.businessId])).toEqual([{ state: 'DISCARDED' }]);
+    } finally {
+      try {
+        await clearScope(pool, scope.businessId);
+      } finally {
+        await pool.end();
+      }
+    }
+  });
+
+  it('does not resend either a confirmed fragment or a fragment that timed out on recovery', async () => {
+    if (!databaseUrl) return;
+    const pool = createPostgresPool(databaseUrl);
+    const scope = { businessId: randomUUID(), phoneNumberId: 'test-number' };
+    const repository = new PostgresWhatsAppConversationControlRepository(pool, scope);
+    const inbound = { id: randomUUID(), from: '525512345681', from_user_id: 'MX.TestRecovery', type: 'text', timestamp: '1' };
+    let sends = 0;
+    const messages = new WhatsAppMessageService(
+      { accessToken: 'unused', phoneNumberId: scope.phoneNumberId, graphApiVersion: 'test' },
+      () => {
+        sends++;
+        return sends === 1 ? Promise.resolve(Response.json({ messages: [{ id: randomUUID() }] })) :
+          Promise.reject(new DOMException('Timed out', 'TimeoutError'));
+      },
+    );
+    try {
+      await migratePostgres(pool);
+      await repository.receiveMessage({ message: inbound, contact: undefined, eligible: true },
+        () => Promise.resolve(false));
+      const dispatch = async () => {
+        await messages.sendTextReply(inbound, 'confirmed fragment');
+        await messages.sendTextReply(inbound, 'uncertain fragment');
+      };
+      await processWhatsAppAgentJob(pool, scope, dispatch);
+      await pool.query(`
+        UPDATE whatsapp_agent_jobs j SET state = 'RUNNING', available_at = now()
+        FROM whatsapp_conversations c WHERE c.id = j.conversation_id AND c.business_id = $1
+      `, [scope.businessId]);
+      await processWhatsAppAgentJob(pool, scope, dispatch);
+      expect(sends).toBe(2);
+      expect(await queryRows(pool, `
+        SELECT a.state FROM whatsapp_agent_attempts a
+        JOIN whatsapp_agent_jobs j ON j.id = a.job_id JOIN whatsapp_conversations c ON c.id = j.conversation_id
+        WHERE c.business_id = $1 ORDER BY a.action_key
+      `, [scope.businessId])).toEqual([{ state: 'CONFIRMED' }, { state: 'UNCERTAIN' }]);
+    } finally {
+      try {
+        await clearScope(pool, scope.businessId);
+      } finally {
+        await pool.end();
+      }
+    }
+  });
+
+  it('keeps administrative notices during human control and does not link the legacy thread to another scope', async () => {
+    if (!databaseUrl) return;
+    const pool = createPostgresPool(databaseUrl);
+    const scope = { businessId: randomUUID(), phoneNumberId: 'test-number' };
+    const otherScope = { businessId: randomUUID(), phoneNumberId: 'other-number' };
+    const repository = new PostgresWhatsAppConversationControlRepository(pool, scope);
+    const otherRepository = new PostgresWhatsAppConversationControlRepository(pool, otherScope);
+    const sender = '525512345682';
+    const externalId = randomUUID();
+    let folio: string | undefined;
+    try {
+      await migratePostgres(pool);
+      await pool.query('INSERT INTO whatsapp_senders (whatsapp_sender_id) VALUES ($1)', [sender]);
+      const [order] = await queryRows<{ folio: string }>(pool, `
+        INSERT INTO whatsapp_reservation_orders
+          (whatsapp_sender_id, article_ids, article_names, confirmation_message_id, status, cancelled_at, cancellation_reason)
+        VALUES ($1, ARRAY['product-3'], ARRAY['Product 3'], $2, 'cancelled', now(), 'request_rejected')
+        RETURNING folio
+      `, [sender, randomUUID()]);
+      folio = order?.folio;
+      if (!folio) throw new Error('Missing reservation order');
+      await pool.query(`
+        INSERT INTO whatsapp_reservation_outbox (folio, event_type, destination, custom_text, chat_received_at)
+        VALUES ($1, 'request_rejected', $2, 'motivo de prueba', now())
+      `, [folio, sender]);
+      const aliases = [{ kind: 'PHONE', value: sender }] as const;
+      const lookup = () => Promise.resolve({ senderIds: [sender], ambiguous: false });
+      const control = await repository.materialize(aliases, lookup);
+      expect(control).toMatchObject({ mode: 'HUMAN_ACTIVE', legacySenderId: sender });
+      expect(await otherRepository.materialize(aliases, lookup)).toMatchObject({
+        mode: 'BOT_ACTIVE', legacySenderId: null,
+      });
+
+      const reservations = new PostgresWhatsAppReservationRepository(
+        pool, undefined, undefined, undefined, repository.recordAdministrativeNotice.bind(repository),
+      );
+      await sendReservationNotice(reservations, {
+        sendReservationNotice: (destination, body) => {
+          expect(destination).toBe(sender);
+          expect(body).toContain('motivo de prueba');
+          return Promise.resolve(externalId);
+        },
+      }, folio, 'request_rejected');
+      expect(await queryRows(pool, `
+        SELECT m.origin, m.meta_message_id, c.mode
+        FROM whatsapp_conversation_messages m JOIN whatsapp_conversations c ON c.id = m.conversation_id
+        WHERE c.business_id = $1
+      `, [scope.businessId])).toEqual([{ origin: 'ADMIN_NOTIFICATION', meta_message_id: externalId, mode: 'HUMAN_ACTIVE' }]);
+    } finally {
+      try {
+        await clearScope(pool, scope.businessId);
+        await clearScope(pool, otherScope.businessId);
+        await pool.query('DELETE FROM whatsapp_reservation_outbox WHERE folio = $1', [folio ?? null]);
+        await pool.query('DELETE FROM whatsapp_reservation_orders WHERE folio = $1', [folio ?? null]);
+        await pool.query('DELETE FROM whatsapp_senders WHERE whatsapp_sender_id = $1', [sender]);
+      } finally {
+        await pool.end();
+      }
+    }
+  });
+});
