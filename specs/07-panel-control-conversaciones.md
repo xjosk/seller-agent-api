@@ -1,6 +1,6 @@
 # SPEC 07 — Bandeja y control de conversaciones de WhatsApp
 
-> **Estado:** Borrador  
+> **Estado:** Aprobado  
 > **Fecha:** 2026-12-22  
 > **Depende de:** SPEC 05 — Control persistente de conversaciones de WhatsApp  
 > **Objetivo:** Permitir que un administrador consulte una conversación y tome o devuelva su control desde el panel existente.
