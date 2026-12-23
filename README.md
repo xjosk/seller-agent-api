@@ -311,7 +311,7 @@ Para probar una instalación nueva, arranca PostgreSQL y MinIO con `docker-compo
 
 En **Mensajes personalizados** puedes escribir texto libre para **Saludando** (`greeting`), **Pedido reservado** (`reserved`) y **Pago confirmado** (`payment_confirmed`). Puedes incluir instrucciones de pago en el saludo, al aprobar el apartado o en ninguno. Si hay varios mensajes para un evento, se respeta el orden del panel.
 
-El aviso de aprobación incluye folio, artículos, importe en MXN, hora límite de Ciudad de México y cómo adjuntar el comprobante (imagen o PDF con `Folio <folio>` en el pie). El aviso de pago confirma la compra e incluye el folio. El texto personalizado se añade al aviso correspondiente si está configurado.
+El aviso de aprobación incluye folio, artículos, importe en MXN, hora límite de Ciudad de México y cómo adjuntar el comprobante: envía una foto JPEG o PNG de hasta 5 MB con el folio exacto del aviso en el pie de foto. Los adjuntos enviados como documento se rechazan. Los PDF registrados anteriormente siguen disponibles en el panel. El aviso de pago confirma la compra e incluye el folio. El texto personalizado se añade al aviso correspondiente si está configurado.
 
 La aprobación y la confirmación se registran aunque no haya texto personalizado o el chat esté cerrado. Los avisos se envían solo dentro de la ventana de WhatsApp. La cola marca como omitido un aviso sin destino válido, con el chat cerrado o que perdió vigencia antes del envío. Un rechazo de Meta se registra como fallido; un resultado incierto no se reenvía automáticamente.
 

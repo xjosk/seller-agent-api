@@ -285,6 +285,16 @@ export class PostgresWhatsAppReservationRepository implements WhatsAppPaymentRep
     `, [key])).length > 0;
   }
 
+  async suggestFolio(senderId: string): Promise<string | undefined> {
+    const candidates = await queryRows<{ folio: string }>(this.pool, `
+      SELECT folio::text
+      FROM whatsapp_reservation_orders
+      WHERE whatsapp_sender_id = $1 AND status IN ('awaiting_payment', 'expired')
+      LIMIT 2
+    `, [senderId]);
+    return candidates.length === 1 ? candidates[0]?.folio : undefined;
+  }
+
   async record(identity: PaymentReportIdentity, evidenceKey: string, mediaType: EvidenceMediaType, receivedAt?: Date) {
     const { folio, senderId, messageId } = identity;
     return retryTransaction(this.pool, (client) => whatsappBusinessAction(client, 'payment:record', async () => {

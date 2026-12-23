@@ -78,10 +78,10 @@ export class WhatsAppReservationService {
         const { folio, status } = outcome.order;
         const descriptions: Record<string, string> = {
           pending: 'Pendiente de aprobación. Espera el aviso del administrador y no transfieras dinero todavía.',
-          awaiting_payment: 'Esperando comprobante. Consulta el aviso de aprobación vigente.',
+          awaiting_payment: `Esperando comprobante. Envíalo como foto y escribe «Folio ${folio}» en el pie de foto.`,
           payment_review: 'Pago en revisión. No hagas otra transferencia.',
           confirmed: 'Venta confirmada.',
-          expired: `Vencida. No transfieras. Si ya transferiste, envía el comprobante con «Folio ${folio}» para conciliación.`,
+          expired: `Vencida. No transfieras. Si ya transferiste, envía el comprobante como foto con «Folio ${folio}» en el pie de foto para conciliación.`,
           cancelled: 'Cancelada. No transfieras dinero.',
         };
         return { text: `Folio ${folio}: ${descriptions[status] ?? 'No transfieras dinero.'}` };

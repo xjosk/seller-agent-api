@@ -529,7 +529,7 @@ const reservationPaths = {
       parameters: [reservationFolio, { ...reservationFolio, name: 'paymentId' }],
       responses: {
         200: {
-          description: 'Archivo adjunto privado.',
+          description: 'Comprobante privado: JPEG o PNG para nuevos registros. Los PDF se conservan para consultas históricas.',
           content: Object.fromEntries(['image/jpeg', 'image/png', 'application/pdf'].map(
             (type) => [type, { schema: { type: 'string', format: 'binary' } }],
           )),

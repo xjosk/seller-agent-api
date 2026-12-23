@@ -299,7 +299,7 @@ describe.skipIf(!databaseUrl)('reservation administration with PostgreSQL', () =
     expect(messages.sendReservationNotice).toHaveBeenCalledExactlyOnceWith('525512345678', expect.any(String));
     const [, body] = messages.sendReservationNotice.mock.calls[0] ?? [];
     expect(body).toMatch(new RegExp(`^Apartado ${target}: .+\\.\\nTotal: \\$100\\.00 MXN\\.\\nPaga antes de .+`));
-    expect(body).toContain(`Envía una imagen o PDF antes del vencimiento con «Folio ${target}» en el pie.`);
+    expect(body).toContain(`escribe «Folio ${target}» en el pie de foto.`);
     expect(await detail(target)).toMatchObject({ noticeStatus: 'sent' });
     await operations.processConflictBatch();
   });
@@ -687,6 +687,29 @@ describe.skipIf(!databaseUrl)('reservation administration with PostgreSQL', () =
         await expect(evidence.download(stored.key)).rejects.toThrow();
       }
     }
+  });
+
+  it('only suggests an unambiguous folio for the sender and preserves historical PDFs', async () => {
+    const sender = 'receipt-suggestion';
+    await pool.query('INSERT INTO whatsapp_senders (whatsapp_sender_id) VALUES ($1)', [sender]);
+    const operations = new PostgresWhatsAppReservationRepository(pool);
+    expect(await operations.suggestFolio(sender)).toBeUndefined();
+    const first = await payable(await article(), sender);
+    expect(await operations.suggestFolio(sender)).toBe(first);
+    const second = await payable(await article(), sender);
+    expect(await operations.suggestFolio(sender)).toBeUndefined();
+    expect(await operations.lookup({ senderId: 'with-contact', folio: first, messageId: randomUUID() }))
+      .toBeUndefined();
+
+    const payment = await report(first, randomUUID(), randomUUID(), sender);
+    await pool.query(`UPDATE whatsapp_reservation_payments SET evidence_media_type = 'application/pdf' WHERE id = $1`,
+      [payment.id]);
+    await request(app).get(`${endpoint}/${first}/payments/${payment.id}/evidence`)
+      .expect(200)
+      .expect('Content-Type', 'application/pdf')
+      .expect('Content-Disposition', `attachment; filename="comprobante-${payment.id}.pdf"`)
+      .expect('Cache-Control', 'private, no-store');
+    await request(app).get(`${endpoint}/${second}/payments/${payment.id}/evidence`).expect(404);
   });
 
   it('rolls back a verified payment and inventory update if sale auditing fails', async () => {

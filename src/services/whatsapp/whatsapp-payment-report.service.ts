@@ -8,7 +8,7 @@ import { InvalidWhatsAppMediaError, type WhatsAppMessageService } from './whatsa
 import { queryRows, withTransaction, type PostgresPool } from '../database/postgres-database.js';
 import { currentWhatsAppAgentTurn, WhatsAppAgentTurnCancelled, whatsappBusinessAction } from './whatsapp-agent-jobs.js';
 
-export type EvidenceMediaType = 'image/jpeg' | 'image/png' | 'application/pdf';
+export type EvidenceMediaType = 'image/jpeg' | 'image/png';
 export type ReportOutcome = 'payment_review' | 'reconciliation_required';
 
 export interface PaymentReportIdentity {
@@ -19,6 +19,7 @@ export interface PaymentReportIdentity {
 
 export interface WhatsAppPaymentReports {
   lookup(identity: PaymentReportIdentity): Promise<{ outcome?: ReportOutcome } | undefined>;
+  suggestFolio(senderId: string): Promise<string | undefined>;
   record(identity: PaymentReportIdentity, evidenceKey: string, mediaType: EvidenceMediaType, receivedAt?: Date):
     Promise<{ outcome: ReportOutcome; evidenceKey: string } | undefined>;
   referencesEvidence(evidenceKey: string): Promise<boolean>;
@@ -33,13 +34,19 @@ const reportReplies: Record<ReportOutcome, string> = {
   payment_review: 'Recibimos tu comprobante. El pago está pendiente de revisión.',
   reconciliation_required: 'Registramos tu comprobante para conciliación.',
 };
-const unknownFolio = 'No encontramos ese folio para tu cuenta.';
+const unknownFolio = 'Ese folio no coincide con una reserva de tu cuenta.';
 
-async function detectEvidence(body: Buffer, type: string): Promise<EvidenceMediaType> {
+function photoInstructions(folio?: string): string {
+  const caption = folio
+    ? `Escribe «Folio ${folio}» en el pie de foto.`
+    : 'Copia en el pie de foto la indicación con tu folio del aviso de aprobación de la reserva que pagaste.';
+  return `Envía el comprobante como foto JPEG o PNG de hasta 5 MB. ${caption}`;
+}
+
+async function detectEvidence(body: Buffer): Promise<EvidenceMediaType> {
   try {
     const mediaType = (await fileTypeFromBuffer(body))?.mime;
-    if (type === 'document' && mediaType === 'application/pdf') return mediaType;
-    if (type === 'image' && (mediaType === 'image/jpeg' || mediaType === 'image/png')) {
+    if (mediaType === 'image/jpeg' || mediaType === 'image/png') {
       await sharp(body, { failOn: 'error', limitInputPixels: MAX_INPUT_PIXELS }).raw().toBuffer();
       return mediaType;
     }
@@ -88,7 +95,8 @@ export class WhatsAppPaymentReportService {
     const folio = reservationFolioSchema.safeParse(media?.caption?.trim().match(/^folio\s+(\d+)$/i)?.[1]);
     if (!senderId) return true;
     if (!media || !folio.success) {
-      await this.messages.sendTextReply(message, 'Adjunta la imagen o el PDF con el texto «Folio 123», usando tu folio.');
+      const suggested = await this.reports.suggestFolio(senderId);
+      await this.messages.sendTextReply(message, photoInstructions(suggested));
       return true;
     }
 
@@ -96,8 +104,14 @@ export class WhatsAppPaymentReportService {
     const lookup = await this.reports.lookup(identity).catch(() => {
       throw new Error('Payment evidence processing failed (lookup)');
     });
-    if (!lookup || lookup.outcome) {
-      await this.messages.sendTextReply(message, lookup?.outcome ? reportReplies[lookup.outcome] : unknownFolio);
+    if (!lookup || message.type === 'document') {
+      const suggested = lookup ? folio.data : await this.reports.suggestFolio(senderId);
+      const prefix = lookup ? 'Los documentos no se aceptan como comprobante.' : unknownFolio;
+      await this.messages.sendTextReply(message, `${prefix} ${photoInstructions(suggested)}`);
+      return true;
+    }
+    if (lookup.outcome) {
+      await this.messages.sendTextReply(message, reportReplies[lookup.outcome]);
       return true;
     }
 
@@ -106,7 +120,7 @@ export class WhatsAppPaymentReportService {
     try {
       await turn?.check();
       const body = await this.messages.downloadMedia(media.id, MAX_IMAGE_FILE_BYTES);
-      const mediaType = await detectEvidence(body, message.type);
+      const mediaType = await detectEvidence(body);
       const allocateKey = () => Promise.resolve(`payments/${randomUUID()}`);
       const key = turn ? await withTransaction(turn.pool, (client) =>
         whatsappBusinessAction(client, 'payment:evidence-key', allocateKey)) : await allocateKey();
@@ -136,7 +150,7 @@ export class WhatsAppPaymentReportService {
       // Transport and storage exceptions may contain private URLs and object keys.
       // eslint-disable-next-line preserve-caught-error
       if (!(error instanceof InvalidWhatsAppMediaError)) throw new Error(`Payment evidence processing failed (${stage})`);
-      reply = 'Envía una imagen JPEG o PNG, o un PDF de hasta 5 MB.';
+      reply = photoInstructions(folio.data);
     }
     await this.messages.sendTextReply(message, reply);
     return true;

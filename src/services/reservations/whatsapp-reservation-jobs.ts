@@ -46,7 +46,7 @@ function approvalNotice(notice: PaymentNotice): string {
     `Apartado ${reference}: ${articles}.`,
     `Total: $${amount} MXN.`,
     `Paga antes de ${deadline} (hora de Ciudad de México).`,
-    `Envía una imagen o PDF antes del vencimiento con «Folio ${reference}» en el pie.`,
+    `Envía el comprobante como foto JPEG o PNG de hasta 5 MB antes del vencimiento y escribe «Folio ${reference}» en el pie de foto.`,
   ].join('\n');
 }
 
