@@ -68,6 +68,35 @@ Respuesta:
 { "status": "ok" }
 ```
 
+## Piloto de WhatsApp Business Coexistence
+
+Coexistence se configura para un negocio y un número por despliegue. Aplica primero la migración `014_whatsapp_number_automation.sql` y configura `WHATSAPP_COEXISTENCE_BUSINESS_ID` (identidad del negocio), `WHATSAPP_COEXISTENCE_WABA_ID` (cuenta de mensajería autorizada) y `WHATSAPP_PHONE_NUMBER_ID` (número autorizado). Conserva el secreto y token de verificación del webhook ya configurados. Con ambos IDs de Coexistence presentes, el primer arranque crea un registro `UNVALIDATED`: acepta y registra eventos autorizados, pero no programa respuestas del agente. Dejar ambos IDs vacíos selecciona el flujo anterior; no los quites para pausar un piloto.
+
+### Validación con el propietario
+
+1. El propietario autoriza la prueba con el número real y dos consumidores. Confirma con él qué mensajes de saludo o ausencia están configurados y cuáles dispositivos vinculados se probarán. Si falta el alta, sigue el [flujo de Meta para Coexistence](https://developers.facebook.com/documentation/business-messaging/whatsapp/embedded-signup/onboarding-business-app-users).
+2. En Meta, confirma `is_on_biz_app=true` y `platform_type=CLOUD_API` para el número, y comprueba en App Dashboard los campos `messages`, `smb_message_echoes`, `account_update`, `history` y `smb_app_state_sync`. Comprueba con `GET /<WABA_ID>/subscribed_apps` que figura la app esperada y revisa cualquier override del callback.
+3. Con el agente bloqueado, comprueba que el webhook firmado recibe entrantes, ecos del teléfono principal y ecos de cada dispositivo vinculado compatible. Un eco debe aparecer una sola vez e intervenir solo en el chat destinatario. Para probar respuestas del agente, usa un piloto controlado: verifica el segundo chat, la toma y devolución desde el panel de la SPEC 07 y el bloqueo y recuperación del número. Confirma con evidencia del proveedor cómo se ordenan los eventos respecto de la devolución. Mientras el orden siga sin poder acreditarse, un eco nuevo ambiguo toma o conserva el control humano y los entrantes posteriores a una devolución quedan guardados sin respuesta.
+4. En producción, habilita solo después del piloto completo, los controles de la SPEC 07 y el visto bueno del propietario.
+
+### Bloqueo, alerta y recuperación
+
+El equipo técnico consulta la fila de `whatsapp_number_automation` por negocio, WABA y número, y usa su `version` actual en la operación. Para bloquear, ejecuta con parámetros vinculados:
+
+```sql
+SELECT set_whatsapp_number_automation($1, $2, $3, $4, 'BLOCKED', $5, $6);
+```
+
+Parámetros, en orden: negocio, WABA, número, versión esperada, motivo y actor. Una versión obsoleta devuelve error; vuelve a leer la fila antes de decidir si repites la operación. El bloqueo invalida trabajos e intentos pendientes de versiones anteriores. Un envío ya iniciado puede terminar: revisa `potential_overlaps` en `whatsapp.control.metrics`. La diferencia `echo_timestamp_delta_seconds` es un indicador operativo, no una prueba de orden.
+
+Configura en la plataforma de logs una alerta para `whatsapp.automation.blocked` dirigida al operador técnico. Usa `whatsapp.webhook.ingestion_failed`, los conflictos de orden y los eventos de desconexión que muestra Meta para investigar. La ausencia de ecos por sí sola no confirma una avería. Si la prueba controlada o las señales de Meta confirman la pérdida, bloquea el número y mantén el bloqueo hasta revalidar las suscripciones, el callback y los ecos reales desde la app y dispositivos compatibles.
+
+Para rehabilitar, usa la misma función con `ENABLED`, una versión actual, el motivo de revalidación y el operador responsable. No se reactivan los trabajos invalidados ni se devuelven al agente los chats en `HUMAN_ACTIVE`.
+
+### Rollback
+
+Primero bloquea el número y confirma el estado `BLOCKED`. Si la versión anterior no respeta ese bloqueo, detén todo procesamiento del agente antes de reemplazarla y mantenlo detenido mientras no pueda respetar los controles persistentes. Conserva las tablas de conversaciones, eventos, mensajes, trabajos, intentos y auditoría. No elimines la migración ni reactives la automatización para volver a desplegar.
+
 ## Documentación interactiva de la API
 
 - [Swagger UI](http://localhost:3000/api-docs/) permite explorar y probar las rutas de estado, sesión, WhatsApp, artículos, imágenes y FAQs.

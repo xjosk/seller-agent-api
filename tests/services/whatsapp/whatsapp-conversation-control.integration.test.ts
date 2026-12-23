@@ -15,6 +15,13 @@ import { WhatsAppMessageService } from '../../../src/services/whatsapp/whatsapp-
 const databaseUrl = process.env['TEST_DATABASE_URL'];
 const describePostgres = databaseUrl ? describe : describe.skip;
 
+async function enableTestScope(pool: PostgresPool, scope: { businessId: string; phoneNumberId: string }) {
+  await pool.query(`
+    INSERT INTO whatsapp_number_automation (business_id, waba_id, phone_number_id, status, reason, actor)
+    VALUES ($1, 'test-waba', $2, 'ENABLED', 'test fixture', 'test')
+  `, [scope.businessId, scope.phoneNumberId]);
+}
+
 async function clearScope(pool: PostgresPool, businessId: string) {
   const ids = 'SELECT id FROM whatsapp_conversations WHERE business_id = $1';
   await pool.query(`DELETE FROM whatsapp_agent_attempts WHERE job_id IN (
@@ -25,9 +32,60 @@ async function clearScope(pool: PostgresPool, businessId: string) {
   }
   await pool.query('DELETE FROM whatsapp_conversation_events WHERE business_id = $1', [businessId]);
   await pool.query('DELETE FROM whatsapp_conversations WHERE business_id = $1', [businessId]);
+  await pool.query('DELETE FROM whatsapp_number_automation WHERE business_id = $1', [businessId]);
 }
 
 describePostgres('WhatsApp conversation control', () => {
+  it('deduplicates a BSUID echo across resume and invalidates other pending jobs on number block', async () => {
+    if (!databaseUrl) return;
+    const pool = createPostgresPool(databaseUrl);
+    const scope = { businessId: randomUUID(), phoneNumberId: 'test-number' };
+    const repository = new PostgresWhatsAppConversationControlRepository(pool, scope);
+    const noLegacy = () => Promise.resolve(false);
+    try {
+      await migratePostgres(pool);
+      await enableTestScope(pool, scope);
+      for (const from_user_id of ['MX.ConsumerA', 'MX.ConsumerB']) {
+        await repository.receiveMessage({
+          message: { id: randomUUID(), from_user_id, type: 'text', timestamp: '1' },
+          contact: undefined, eligible: true,
+        }, noLegacy);
+      }
+      const echo = { kind: 'BUSINESS_APP', message: {
+        id: randomUUID(), to_user_id: 'MX.ConsumerA', type: 'text', timestamp: '1',
+      } } as const;
+      await repository.receiveAuxiliaryEvent(echo, noLegacy);
+      const [paused] = await queryRows<{ id: string; revision: string }>(pool, `
+        SELECT id, revision FROM whatsapp_conversations WHERE business_id = $1 AND mode = 'HUMAN_ACTIVE'
+      `, [scope.businessId]);
+      if (!paused) throw new Error('Missing paused conversation');
+      await repository.changeMode({
+        conversationId: paused.id, expectedRevision: paused.revision, mode: 'BOT_ACTIVE',
+        actor: 'operator', reason: 'test', operationId: randomUUID(),
+      }, () => Promise.resolve(true));
+      await repository.receiveAuxiliaryEvent(echo, noLegacy);
+      expect(await queryRows(pool, 'SELECT mode FROM whatsapp_conversations WHERE id = $1', [paused.id]))
+        .toEqual([{ mode: 'BOT_ACTIVE' }]);
+      expect(await queryRows(pool, 'SELECT id FROM whatsapp_conversation_messages WHERE meta_message_id = $1', [echo.message.id]))
+        .toHaveLength(1);
+      expect(await queryRows(pool, `
+        SELECT j.state FROM whatsapp_agent_jobs j JOIN whatsapp_conversations c ON c.id = j.conversation_id
+        WHERE c.business_id = $1 AND j.state = 'PENDING'
+      `, [scope.businessId])).toEqual([{ state: 'PENDING' }]);
+      await pool.query("SELECT set_whatsapp_number_automation($1, 'test-waba', $2, 0, 'BLOCKED', 'test block', 'test')",
+        [scope.businessId, scope.phoneNumberId]);
+      await pool.query("SELECT set_whatsapp_number_automation($1, 'test-waba', $2, 1, 'ENABLED', 'test revalidation', 'test')",
+        [scope.businessId, scope.phoneNumberId]);
+      expect(await processWhatsAppAgentJob(pool, scope, () => Promise.reject(new Error('Obsolete job ran')))).toBe(false);
+    } finally {
+      try {
+        await clearScope(pool, scope.businessId);
+      } finally {
+        await pool.end();
+      }
+    }
+  });
+
   it('traces an in-flight reply across a takeover and blocks the next fragment', async () => {
     if (!databaseUrl) return;
     const pool = createPostgresPool(databaseUrl);
@@ -49,6 +107,7 @@ describePostgres('WhatsApp conversation control', () => {
     const inbound = { id: randomUUID(), from: '525599001234', from_user_id: 'MX.TestFragment', type: 'text', timestamp: '1' };
     try {
       await migratePostgres(pool);
+      await enableTestScope(pool, scope);
       const receive = () => repository.receiveMessage({ message: inbound, contact: undefined, eligible: true },
         () => Promise.resolve(false));
       expect((await Promise.all([receive(), receive()])).sort()).toEqual([false, true]);
@@ -123,12 +182,27 @@ describePostgres('WhatsApp conversation control', () => {
         },
         validatePhoto: () => Promise.resolve('unavailable'),
       });
-    const receive = async (body: string) => repository.receiveMessage({
-      message: { id: randomUUID(), from: sender, type: 'text', timestamp: '1', text: { body } },
-      contact: undefined, eligible: true,
-    }, (id) => conversation.hasActiveThread(id));
+    const receive = async (body: string, simulateVerifiedOrder = false) => {
+      const messageId = randomUUID();
+      await repository.receiveMessage({
+        message: { id: messageId, from: sender, type: 'text', timestamp: '1', text: { body } },
+        contact: undefined, eligible: true,
+      }, (id) => conversation.hasActiveThread(id));
+      if (!simulateVerifiedOrder) return;
+      // Exercise the SPEC 05 worker with a job whose post-resume order was independently verified.
+      // Ingestion must first suppress it because this fixture has no provider ordering evidence.
+      const queued = await pool.query(`
+        INSERT INTO whatsapp_agent_jobs (conversation_id, message_id, expected_revision, expected_number_version)
+        SELECT c.id, m.id, c.revision, n.version
+        FROM whatsapp_conversations c JOIN whatsapp_conversation_messages m ON m.conversation_id = c.id
+        JOIN whatsapp_number_automation n ON n.business_id = c.business_id AND n.phone_number_id = c.phone_number_id
+        WHERE c.business_id = $1 AND m.meta_message_id = $2 AND m.decision = 'INELIGIBLE'
+      `, [scope.businessId, messageId]);
+      expect(queued.rowCount).toBe(1);
+    };
     try {
       await migratePostgres(pool);
+      await enableTestScope(pool, scope);
       await conversation.generateReply(thread, 'Consulta anterior');
       const previousSelection = { catalogDate: '2026-12-22', articleIds: ['product-1', 'product-2', 'product-3'] };
       await selections.allocateNumbers(sender, previousSelection.catalogDate, previousSelection.articleIds);
@@ -144,7 +218,7 @@ describePostgres('WhatsApp conversation control', () => {
         operationId: randomUUID(),
       }, () => Promise.resolve(true));
       const resumed = await change('BOT_ACTIVE', initial.revision);
-      await receive('Generar durante el primer turno');
+      await receive('Generar durante el primer turno', true);
       const first = processWhatsAppAgentJob(pool, scope, async (message) => {
         await conversation.generateReply(thread, message.text?.body ?? '');
       });
@@ -158,7 +232,7 @@ describePostgres('WhatsApp conversation control', () => {
         await first;
       }
       expect(await processWhatsAppAgentJob(pool, scope, () => Promise.reject(new Error('Unexpected job')))).toBe(false);
-      await receive('Nueva consulta');
+      await receive('Nueva consulta', true);
       let reply: string | undefined;
       await processWhatsAppAgentJob(pool, scope, async (message) => {
         reply = await conversation.generateReply(thread, message.text?.body ?? '');
@@ -177,7 +251,7 @@ describePostgres('WhatsApp conversation control', () => {
         findCurrentById: (id) => { lookedUp.push(id); return Promise.resolve(null); },
       });
       for (const text of ['Foto del 3', 'Ver foto']) {
-        await receive(text);
+        await receive(text, true);
         await processWhatsAppAgentJob(pool, scope, (message, contact, turn) => handler.handleMessage(message, contact, turn));
       }
       expect(lookedUp).toEqual(['product-3']);
@@ -219,6 +293,7 @@ describePostgres('WhatsApp conversation control', () => {
     );
     try {
       await migratePostgres(pool);
+      await enableTestScope(pool, scope);
       await repository.receiveMessage({ message: inbound, contact: undefined, eligible: true },
         () => Promise.resolve(false));
       const image = await sharp({ create: { width: 1, height: 1, channels: 3, background: '#fff' } }).png().toBuffer();
@@ -274,6 +349,7 @@ describePostgres('WhatsApp conversation control', () => {
     );
     try {
       await migratePostgres(pool);
+      await enableTestScope(pool, scope);
       await repository.receiveMessage({ message: inbound, contact: undefined, eligible: true },
         () => Promise.resolve(false));
       const dispatch = async () => {

@@ -1,6 +1,6 @@
 import express, { Router } from 'express';
 import type { RequestHandler } from 'express';
-import { whatsAppWebhookSchema } from '../models/whatsapp-webhook.model.js';
+import { whatsAppWebhookEnvelopeSchema } from '../models/whatsapp-webhook.model.js';
 import { isValidWhatsAppSignature } from '../services/whatsapp/whatsapp-signature.service.js';
 import type { WhatsAppWebhookService } from '../services/whatsapp/whatsapp-webhook.service.js';
 
@@ -53,14 +53,21 @@ export function createWhatsAppWebhookRouter(
       return;
     }
 
-    const parsedPayload = whatsAppWebhookSchema.safeParse(jsonBody);
+    const parsedPayload = whatsAppWebhookEnvelopeSchema.safeParse(jsonBody);
     if (!parsedPayload.success) {
       response.status(400).json({ error: 'Invalid WhatsApp webhook payload' });
       return;
     }
 
     // The durable flow commits the event and any resulting job before acknowledging Meta.
-    const result = await webhookService.process(parsedPayload.data);
+    let result;
+    try {
+      result = await webhookService.process(parsedPayload.data);
+    } catch {
+      console.error(JSON.stringify({ event: 'whatsapp.webhook.ingestion_failed' }));
+      response.status(500).json({ error: 'Webhook processing unavailable' });
+      return;
+    }
 
     response.status(200).json({
       status: 'received',

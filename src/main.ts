@@ -125,15 +125,28 @@ const conversationService = await ConversationService.create(
   dailyArticleCatalog,
 );
 const whatsappPhoneNumberId = requiredEnvironmentVariable('WHATSAPP_PHONE_NUMBER_ID');
-function configureConversationControl(businessId?: string): PostgresWhatsAppConversationControlRepository | undefined {
-  if (!businessId) return undefined;
-  return new PostgresWhatsAppConversationControlRepository(postgresPool, {
-    businessId,
-    phoneNumberId: whatsappPhoneNumberId,
-  });
+const whatsappBusinessId = process.env['WHATSAPP_COEXISTENCE_BUSINESS_ID']?.trim();
+const whatsappWabaId = process.env['WHATSAPP_COEXISTENCE_WABA_ID']?.trim();
+if (Boolean(whatsappBusinessId) !== Boolean(whatsappWabaId)) {
+  throw new Error('Configure both WhatsApp Coexistence business and WABA IDs');
 }
-// SPEC 06 and SPEC 07 must supply the activation gate before a scope is enabled.
-const conversationControl = configureConversationControl();
+const conversationControl = whatsappBusinessId && whatsappWabaId
+  ? new PostgresWhatsAppConversationControlRepository(postgresPool, {
+    businessId: whatsappBusinessId,
+    phoneNumberId: whatsappPhoneNumberId,
+  })
+  : undefined;
+if (conversationControl) {
+  await postgresPool.query(`
+    INSERT INTO whatsapp_number_automation (business_id, waba_id, phone_number_id, reason, actor)
+    VALUES ($1, $2, $3, 'PILOT_NOT_VALIDATED', 'deployment')
+    ON CONFLICT DO NOTHING
+  `, [whatsappBusinessId, whatsappWabaId, whatsappPhoneNumberId]);
+  const [configured] = await queryRows(postgresPool, `
+    SELECT 1 FROM whatsapp_number_automation WHERE business_id = $1 AND waba_id = $2 AND phone_number_id = $3
+  `, [whatsappBusinessId, whatsappWabaId, whatsappPhoneNumberId]);
+  if (!configured) throw new Error('WhatsApp Coexistence WABA does not match the persisted scope');
+}
 const messageService = new WhatsAppMessageService({
   accessToken: requiredEnvironmentVariable('WHATSAPP_ACCESS_TOKEN'),
   phoneNumberId: whatsappPhoneNumberId,
@@ -196,8 +209,16 @@ const catalogSelections = new PostgresWhatsAppCatalogSelectionRepository(postgre
 const paymentReports = evidence ? new WhatsAppPaymentReportService(messageService, reservationRepository, evidence) : undefined;
 
 function startConversationControlMaintenance(scope: WhatsAppScope): void {
+  let lastAlertedVersion: string | undefined;
   const run = async () => {
     try {
+      const [number] = await queryRows<{ status: string; version: string }>(postgresPool, `
+        SELECT status, version FROM whatsapp_number_automation WHERE business_id = $1 AND phone_number_id = $2
+      `, [scope.businessId, scope.phoneNumberId]);
+      if (number?.status === 'BLOCKED' && number.version !== lastAlertedVersion) {
+        console.error(JSON.stringify({ event: 'whatsapp.automation.blocked', version: number.version }));
+        lastAlertedVersion = number.version;
+      }
       await reconcileWhatsAppAgentAttempts(postgresPool, scope);
       await paymentReports?.reconcileAgentEvidence(postgresPool);
       const [metrics] = await queryRows(postgresPool, `
@@ -217,7 +238,12 @@ function startConversationControlMaintenance(scope: WhatsAppScope): void {
           (SELECT count(*) FROM jobs WHERE state = 'CANCELLED') AS cancelled_jobs,
           (SELECT count(*) FROM attempts WHERE obsolete AND state = 'DISCARDED') AS obsolete_dispatches,
           (SELECT count(*) FROM attempts WHERE state = 'UNCERTAIN') AS uncertain_attempts,
-          (SELECT count(*) FROM attempts WHERE result->>'overlap' = 'true') AS potential_overlaps
+          (SELECT count(*) FROM attempts WHERE result->>'overlap' = 'true') AS potential_overlaps,
+          (SELECT count(*) FROM whatsapp_conversation_events WHERE business_id = $1 AND phone_number_id = $2
+            AND result = 'ORDER_AMBIGUOUS') AS echo_order_conflicts,
+          (SELECT max(extract(epoch FROM (received_at - provider_at)))
+           FROM whatsapp_conversation_messages m JOIN scoped s ON s.id = m.conversation_id
+           WHERE m.origin = 'BUSINESS_APP' AND m.received_at >= now() - interval '5 minutes') AS echo_timestamp_delta_seconds
       `, [scope.businessId, scope.phoneNumberId]);
       console.info(JSON.stringify({ event: 'whatsapp.control.metrics', ...metrics }));
     } catch {
@@ -260,9 +286,10 @@ const app = createApp({
     verifyToken: requiredEnvironmentVariable('WHATSAPP_VERIFY_TOKEN'),
     appSecret: requiredEnvironmentVariable('WHATSAPP_APP_SECRET'),
   },
-  ...(conversationControl ? {
+  ...(conversationControl && whatsappWabaId ? {
     durableWhatsAppWebhook: {
       repository: conversationControl,
+      wabaId: whatsappWabaId,
       hasActiveThread: (threadId: string) => conversationService.hasActiveThread(threadId),
     },
   } : {}),

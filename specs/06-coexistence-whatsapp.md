@@ -1,6 +1,6 @@
 # SPEC 06 — Handoff por ecos de WhatsApp Business Coexistence
 
-> **Estado:** Borrador  
+> **Estado:** Aprobado  
 > **Fecha:** 2026-12-22  
 > **Depende de:** SPEC 05 — Control persistente de conversaciones de WhatsApp  
 > **Objetivo:** Pausar al agente cuando el negocio envíe un mensaje nuevo desde WhatsApp Business, conservando el número y el historial de la conversación.
@@ -76,3 +76,13 @@ Cambio de número, importación histórica, grupos, gestión multinegocio, cambi
 - [Webhook `smb_message_echoes`](https://developers.facebook.com/documentation/business-messaging/whatsapp/webhooks/reference/smb_message_echoes/)
 - [Webhook `messages`](https://developers.facebook.com/documentation/business-messaging/whatsapp/webhooks/reference/messages)
 - [Business-scoped user IDs](https://developers.facebook.com/documentation/business-messaging/whatsapp/business-scoped-user-ids)
+
+## Verificación documental de Meta (paso 1)
+
+- **Elegibilidad.** El número debe estar en uso en WhatsApp Business app (versión 2.24.17 o posterior) y el integrador debe ser Tech Provider o Solution Partner. Para una conexión existente, comprobar `is_on_biz_app=true` y `platform_type=CLOUD_API` en el `phone_number_id` autorizado. Aun con esos valores, la recepción de ecos se verifica con el número real.
+- **Embedded Signup, si hace falta.** Usar session logging. En v4, seleccionar `whatsapp_business_app_onboarding`; en v5 está habilitado por defecto. El propietario confirma la conexión en la app. En `FINISH_WHATSAPP_BUSINESS_APP_ONBOARDING`, comprobar los IDs devueltos y canjear el código en el servidor; omitir el registro del número porque ya está registrado. Si se requiere un alta nueva, revisar con el propietario el plazo de 24 horas que documenta Meta para iniciar la sincronización y su opción de no compartir historial; la SPEC 06 no lo importa.
+- **Permisos y suscripciones.** La [guía de Embedded Signup](https://developers.facebook.com/documentation/business-messaging/whatsapp/embedded-signup/overview#permissions) indica `whatsapp_business_management` y `whatsapp_business_messaging`, con acceso avanzado aprobado para uso con clientes en modo live. En App Dashboard, revisar `messages` y los campos adicionales `smb_message_echoes`, `history`, `smb_app_state_sync` y `account_update`. Suscribir también la app a la cuenta autorizada (`POST /<WABA_ID>/subscribed_apps`) y comprobar su presencia y el callback efectivo (`GET /<WABA_ID>/subscribed_apps` y configuración de overrides, si los hay).
+- **Eventos e identidad.** En `messages`, distinguir `messages[]` de `statuses[]`. El eco usa `message_echoes[]`, `metadata.phone_number_id` y el destinatario `to_user_id` o `to`, que puede omitirse si el teléfono no está disponible. `edit` y `revoke` apuntan al mensaje afectado mediante `original_message_id`; un `message_echoes[]` dentro de `history` sigue siendo histórico. Los cambios de BSUID llegan como mensajes `system` (`user_changed_number` o `user_changed_user_id`, con el BSUID previo cuando está disponible), no como una suscripción separada. `account_update` puede informar `PARTNER_REMOVED` mediante `value.waba_info.waba_id` sin los metadatos de número del flujo de mensajes.
+- **Orden.** El contrato de ecos describe `timestamp` como la hora en que se disparó el webhook. La documentación revisada no establece una garantía que permita compararlo con la hora local de una devolución de control. Hasta validar una evidencia fiable en el piloto, aplicar la regla conservadora de eventos de orden ambiguo.
+
+**Pendiente con el propietario:** confirmar la elegibilidad y si necesita onboarding, revisar los mensajes nativos de saludo y ausencia, identificar y volver a vincular los dispositivos compatibles si el alta los desvincula, y autorizar la prueba con el número real y dos consumidores. Meta excluye WhatsApp para Windows y WearOS de los clientes vinculados compatibles.

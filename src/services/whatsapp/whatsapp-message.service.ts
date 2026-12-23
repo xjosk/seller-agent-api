@@ -119,8 +119,19 @@ export class WhatsAppMessageService {
     form.set('messaging_product', 'whatsapp');
     form.set('type', 'image/jpeg');
     form.set('file', new Blob([Uint8Array.from(jpeg)], { type: 'image/jpeg' }), 'photo.jpg');
-    await currentWhatsAppAgentTurn()?.check();
-    const response = await this.post('media', { body: form });
+    const turn = currentWhatsAppAgentTurn();
+    let upload: Promise<Response> | undefined;
+    if (turn) {
+      await withTransaction(turn.pool, async (client) => {
+        await authorizeWhatsAppAgentTurn(client, turn);
+        upload = this.post('media', { body: form });
+        void upload.catch(() => undefined);
+      });
+    } else {
+      upload = this.post('media', { body: form });
+    }
+    if (!upload) throw new WhatsAppAgentTurnCancelled();
+    const response = await upload;
     const { id } = mediaUploadSchema.parse(await response.json());
 
     return { type: 'image', image: { id, caption } };
@@ -142,10 +153,10 @@ export class WhatsAppMessageService {
     const attempt = await withTransaction(pool, async (client) => {
       await authorizeWhatsAppAgentTurn(client, turn);
       await client.query(`
-        INSERT INTO whatsapp_agent_attempts (job_id, action_key, revision, state, result)
-        VALUES ($1, $2, $3, 'PREPARED', jsonb_build_object('intent', $4::jsonb))
+        INSERT INTO whatsapp_agent_attempts (job_id, action_key, revision, state, result, expected_number_version)
+        VALUES ($1, $2, $3, 'PREPARED', jsonb_build_object('intent', $4::jsonb), $5)
         ON CONFLICT DO NOTHING
-      `, [id, key, revision, serialized]);
+      `, [id, key, revision, serialized, turn.numberVersion]);
       const [stored] = await queryRows<{ state: string; matches: boolean; failure: string | null }>(client, `
         SELECT state, result->'intent' = $3::jsonb AS matches, result->>'failure' AS failure
         FROM whatsapp_agent_attempts WHERE job_id = $1 AND action_key = $2
@@ -160,11 +171,11 @@ export class WhatsAppMessageService {
     }).catch(async (error: unknown) => {
       if (error instanceof WhatsAppAgentTurnCancelled) {
         await pool.query(`
-          INSERT INTO whatsapp_agent_attempts (job_id, action_key, revision, state, result)
-          SELECT j.id, $2, $3, 'DISCARDED', jsonb_build_object('failure', 'STALE')
+          INSERT INTO whatsapp_agent_attempts (job_id, action_key, revision, state, result, expected_number_version)
+          SELECT j.id, $2, $3, 'DISCARDED', jsonb_build_object('failure', 'STALE'), $4
           FROM whatsapp_agent_jobs j JOIN whatsapp_conversations c ON c.id = j.conversation_id
           WHERE j.id = $1 AND c.revision <> $3 ON CONFLICT DO NOTHING
-        `, [id, key, revision]);
+        `, [id, key, revision, turn.numberVersion]);
       }
       throw error;
     });
@@ -179,9 +190,11 @@ export class WhatsAppMessageService {
         await client.query(`
           UPDATE whatsapp_agent_attempts a SET state = $3, external_id = $4, updated_at = now(),
             result = a.result || jsonb_build_object(
-              'overlap', a.revision <> c.revision AND $3 <> 'DISCARDED', 'failure', $6::text
+              'overlap', (a.revision <> c.revision OR a.expected_number_version <> n.version)
+                AND $3 <> 'DISCARDED', 'failure', $6::text
             )
-          FROM whatsapp_conversations c WHERE c.id = $5 AND a.job_id = $1 AND a.action_key = $2
+          FROM whatsapp_conversations c JOIN whatsapp_number_automation n USING (business_id, phone_number_id)
+          WHERE c.id = $5 AND a.job_id = $1 AND a.action_key = $2
         `, [id, key, state, externalId, conversationId, failure ?? null]);
         if (state !== 'CONFIRMED') return;
         await client.query(`
