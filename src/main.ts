@@ -63,12 +63,15 @@ const apiKey = requiredEnvironmentVariable('OPENAI_API_KEY');
 const postgresPool = createPostgresPool(databaseUrl);
 const faqRepository = new PostgresFaqRepository(postgresPool);
 const articleRepository = new PostgresArticleRepository(postgresPool);
-const articleImageStorage = new S3ArticleImageStorage({
+const s3 = {
   endpoint: requiredEnvironmentVariable('S3_ENDPOINT'),
   region: process.env['S3_REGION'] ?? 'us-east-1',
   bucket: requiredEnvironmentVariable('S3_BUCKET'),
   accessKeyId: requiredEnvironmentVariable('S3_ACCESS_KEY_ID'),
   secretAccessKey: requiredEnvironmentVariable('S3_SECRET_ACCESS_KEY'),
+};
+const articleImageStorage = new S3ArticleImageStorage({
+  ...s3,
   publicBaseUrl: requiredEnvironmentVariable('S3_PUBLIC_BASE_URL'),
 });
 const articleImageDeletions = new ArticleImageDeletionService(
@@ -154,15 +157,8 @@ const messageService = new WhatsAppMessageService({
 });
 const authorizePayments = process.env['WHATSAPP_RESERVATION_PAYMENTS_ENABLED'] === 'true';
 const receivingAccountId = process.env['WHATSAPP_RESERVATION_RECEIVING_ACCOUNT_ID']?.trim();
-const evidenceBucket = process.env['WHATSAPP_RESERVATION_EVIDENCE_BUCKET']?.trim();
 const activeLimit = process.env['WHATSAPP_RESERVATION_ACTIVE_LIMIT']?.trim();
-const evidence = evidenceBucket && evidenceBucket !== process.env['S3_BUCKET'] ? new S3PaymentEvidence({
-  bucket: evidenceBucket,
-  endpoint: requiredEnvironmentVariable('S3_ENDPOINT'),
-  region: process.env['S3_REGION'] ?? 'us-east-1',
-  accessKeyId: requiredEnvironmentVariable('S3_ACCESS_KEY_ID'),
-  secretAccessKey: requiredEnvironmentVariable('S3_SECRET_ACCESS_KEY'),
-}) : undefined;
+const evidence = new S3PaymentEvidence(s3);
 const agentMessageAdministrationService = new AgentMessageAdministrationService(
   new PostgresAgentMessageRepository(postgresPool),
 );
@@ -201,12 +197,12 @@ const reservations = startReservationFlow();
 const approvalConfiguration: ReservationApprovalConfiguration | undefined = authorizePayments ? {
   loadMessages: () => loadReservationMessages('reserved'),
   ...(!receivingAccountId ? { issue: 'RECEIVING_ACCOUNT_UNAVAILABLE' as const }
-    : !evidence ? { issue: 'EVIDENCE_STORAGE_UNAVAILABLE' as const } : {}),
+    : {}),
 } : undefined;
 const reservationAdminRepository = new PostgresReservationAdminRepository(postgresPool);
 const catalogOptions = { showOnFirstGreet: true, catalogFormat: 'photo' } as const;
 const catalogSelections = new PostgresWhatsAppCatalogSelectionRepository(postgresPool);
-const paymentReports = evidence ? new WhatsAppPaymentReportService(messageService, reservationRepository, evidence) : undefined;
+const paymentReports = new WhatsAppPaymentReportService(messageService, reservationRepository, evidence);
 
 function startConversationControlMaintenance(scope: WhatsAppScope): void {
   let lastAlertedVersion: string | undefined;
@@ -220,7 +216,7 @@ function startConversationControlMaintenance(scope: WhatsAppScope): void {
         lastAlertedVersion = number.version;
       }
       await reconcileWhatsAppAgentAttempts(postgresPool, scope);
-      await paymentReports?.reconcileAgentEvidence(postgresPool);
+      await paymentReports.reconcileAgentEvidence(postgresPool);
       const [metrics] = await queryRows(postgresPool, `
         WITH scoped AS (
           SELECT id, revision FROM whatsapp_conversations WHERE business_id = $1 AND phone_number_id = $2
@@ -265,7 +261,7 @@ if (conversationControl) {
     let processed = false;
     try {
       processed = await processWhatsAppAgentJob(postgresPool, scope, async (message, contact, turn) => {
-        if (!await paymentReports?.handle(message)) await handler.handleMessage(message, contact, turn);
+        if (!await paymentReports.handle(message)) await handler.handleMessage(message, contact, turn);
       }, (outcome) => {
         console.info(JSON.stringify({ event: 'whatsapp.agent.job.result', ...outcome }));
       });
@@ -303,7 +299,7 @@ const app = createApp({
     agentMessages: agentMessageAdministrationService,
     reservations,
   },
-  ...(paymentReports ? { whatsAppPaymentReports: paymentReports } : {}),
+  whatsAppPaymentReports: paymentReports,
   faqAdmin: {
     administration: faqAdministrationService,
     authentication: adminAuthService,
@@ -347,7 +343,7 @@ const app = createApp({
       },
       ...(approvalConfiguration ? { approvalConfiguration } : {}),
       evidenceMetadata: reservationAdminRepository,
-      ...(evidence ? { evidenceStorage: evidence } : {}),
+      evidenceStorage: evidence,
     },
   },
 });

@@ -11,7 +11,7 @@ import { createArticleSchema, updateArticleSchema } from '../../src/models/artic
 const image = {
   id: '7f58d44d-93f8-45ed-a2a4-e08a8dbd2e52',
   key: 'articles/42/7f58d44d-93f8-45ed-a2a4-e08a8dbd2e52.webp',
-  url: 'https://files.example.com/seller-agent-articles/articles/42/image.webp',
+  url: 'https://files.example.com/media/files/articles/42/image.webp',
   width: 1600,
   height: 1200,
 };

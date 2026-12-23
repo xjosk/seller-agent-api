@@ -9,10 +9,10 @@ import { S3ArticleImageStorage } from '../../../../src/services/articles/images/
 const config = {
   endpoint: 'http://minio:9000',
   region: 'us-east-1',
-  bucket: 'seller-agent-articles',
+  bucket: 'seller-agent-bucket',
   accessKeyId: 'application-key',
   secretAccessKey: 'application-secret',
-  publicBaseUrl: 'https://files.example.com/seller-agent-articles/',
+  publicBaseUrl: 'https://files.example.com/media/files/',
 };
 
 describe('S3ArticleImageStorage', () => {
@@ -26,7 +26,7 @@ describe('S3ArticleImageStorage', () => {
     const command = send.mock.calls[0]?.[0] as PutObjectCommand;
     expect(command).toBeInstanceOf(PutObjectCommand);
     expect(command.input).toEqual({
-      Bucket: 'seller-agent-articles',
+      Bucket: 'seller-agent-bucket',
       Key: 'articles/42/image.webp',
       Body: body,
       ContentType: 'image/webp',
@@ -46,7 +46,7 @@ describe('S3ArticleImageStorage', () => {
   it('builds public URLs independently from the internal endpoint', () => {
     const storage = new S3ArticleImageStorage(config, { send: vi.fn() });
     expect(storage.publicUrl('articles/42/a b.webp')).toBe(
-      'https://files.example.com/seller-agent-articles/articles/42/a%20b.webp',
+      'https://files.example.com/media/files/articles/42/a%20b.webp',
     );
   });
 

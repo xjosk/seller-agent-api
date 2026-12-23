@@ -13,6 +13,7 @@ services:
     environment:
       DATABASE_URL: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-seller_agent}
       S3_ENDPOINT: http://minio:9000
+      S3_BUCKET: ${S3_BUCKET:-seller-agent-bucket}
       S3_PUBLIC_BASE_URL: http://localhost:${PORT:-3000}/media/files
       PORT: 3000
     depends_on:
@@ -73,35 +74,60 @@ services:
     environment:
       MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minio-root}
       MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minio-root-password}
-      S3_BUCKET: ${S3_BUCKET:-}
-      WHATSAPP_RESERVATION_EVIDENCE_BUCKET: ${WHATSAPP_RESERVATION_EVIDENCE_BUCKET:-}
+      S3_BUCKET: ${S3_BUCKET:-seller-agent-bucket}
       S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:-}
       S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:-}
     entrypoint: ['/bin/sh', '-c']
     command:
       - |
         set -e
-        evidence_bucket=$$WHATSAPP_RESERVATION_EVIDENCE_BUCKET
-        if [ "$$evidence_bucket" = "$$S3_BUCKET" ]; then
-          echo 'Payment evidence requires a separate private bucket' >&2
+        mc alias set local http://minio:9000 "$$MINIO_ROOT_USER" "$$MINIO_ROOT_PASSWORD"
+        mc mb --ignore-existing "local/$$S3_BUCKET"
+
+        # Read the complete inventory before processing it so a listing error cannot be ignored.
+        mc ls --json local > /tmp/minio-buckets.jsonl
+        printf '%s\n' '{"Version":"2012-10-17","Statement":[]}' > /tmp/empty-bucket-policy.json
+        found_project_bucket=false
+        while IFS= read -r entry; do
+          case "$$entry" in
+            '{"status":"success","type":"folder",'*'"key":"'*'/"'*) ;;
+            *) echo 'Unexpected entry in MinIO bucket inventory' >&2; exit 1 ;;
+          esac
+          bucket=$${entry#*'"key":"'}
+          bucket=$${bucket%%/'"'*}
+          case "$$bucket" in
+            ''|*[!a-z0-9.-]*) echo 'Invalid bucket name in MinIO inventory' >&2; exit 1 ;;
+          esac
+          if [ "$$bucket" = "$$S3_BUCKET" ]; then
+            found_project_bucket=true
+          fi
+          policy=$$(mc anonymous get-json --json "local/$$bucket")
+          case "$$policy" in
+            *'"anonymous":'*)
+              # Setting "none" at the root alone leaves prefix-level rules in place.
+              mc anonymous set-json /tmp/empty-bucket-policy.json "local/$$bucket"
+              mc anonymous set none "local/$$bucket"
+              policy=$$(mc anonymous get-json --json "local/$$bucket")
+              ;;
+          esac
+          case "$$policy" in
+            *'"permission":"private"'*) ;;
+            *) echo "MinIO bucket $$bucket is not private" >&2; exit 1 ;;
+          esac
+          case "$$policy" in
+            *'"anonymous":'*) echo "MinIO bucket $$bucket still has a bucket policy" >&2; exit 1 ;;
+          esac
+        done < /tmp/minio-buckets.jsonl
+        if [ "$$found_project_bucket" != true ]; then
+          echo 'Project bucket missing from MinIO inventory' >&2
           exit 1
         fi
 
-        mc alias set local http://minio:9000 "$$MINIO_ROOT_USER" "$$MINIO_ROOT_PASSWORD"
-        mc mb --ignore-existing "local/$$S3_BUCKET"
-        mc anonymous set none "local/$$S3_BUCKET"
-        printf '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:ListBucket","s3:GetBucketLocation"],"Resource":["arn:aws:s3:::%s"]},{"Effect":"Allow","Action":["s3:PutObject","s3:GetObject","s3:DeleteObject"],"Resource":["arn:aws:s3:::%s/*"]}]}' "$$S3_BUCKET" "$$S3_BUCKET" > /tmp/articles-policy.json
-        mc admin user add local "$$S3_ACCESS_KEY_ID" "$$S3_SECRET_ACCESS_KEY" || true
-        mc admin policy create local seller-agent-articles-rw /tmp/articles-policy.json
-        mc admin policy attach local seller-agent-articles-rw --user "$$S3_ACCESS_KEY_ID"
-
-        if [ -n "$$evidence_bucket" ]; then
-          mc mb --ignore-existing "local/$$evidence_bucket"
-          mc anonymous set none "local/$$evidence_bucket"
-          printf '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:PutObject","s3:GetObject","s3:DeleteObject"],"Resource":["arn:aws:s3:::%s/*"]}]}' "$$evidence_bucket" > /tmp/payment-evidence-policy.json
-          mc admin policy create local seller-agent-payment-evidence-rw /tmp/payment-evidence-policy.json
-          mc admin policy attach local seller-agent-payment-evidence-rw --user "$$S3_ACCESS_KEY_ID"
-        fi
+        # ListBucket lets S3 distinguish a missing object from an access denial.
+        printf '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetBucketLocation","s3:ListBucket"],"Resource":["arn:aws:s3:::%s"]},{"Effect":"Allow","Action":["s3:PutObject","s3:GetObject","s3:DeleteObject"],"Resource":["arn:aws:s3:::%s/articles/*","arn:aws:s3:::%s/payments/*"]}]}' "$$S3_BUCKET" "$$S3_BUCKET" "$$S3_BUCKET" > /tmp/seller-agent-policy.json
+        mc admin user add local "$$S3_ACCESS_KEY_ID" "$$S3_SECRET_ACCESS_KEY"
+        mc admin policy create local seller-agent-rw /tmp/seller-agent-policy.json
+        mc admin policy attach local seller-agent-rw --user "$$S3_ACCESS_KEY_ID"
     networks:
       - agent-network
 

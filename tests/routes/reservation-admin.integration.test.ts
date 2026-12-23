@@ -26,7 +26,7 @@ const customersEndpoint = '/api/admin/customers';
 const pending = 'pending';
 const actor = 'integration-admin@example.com';
 const timestamp = '2026-12-20T12:00:00.000Z';
-const evidenceBucket = process.env['TEST_RESERVATION_EVIDENCE_BUCKET'];
+const evidenceBucket = process.env['TEST_S3_BUCKET'];
 
 describe.skipIf(!databaseUrl)('reservation administration with PostgreSQL', () => {
   const namespace = `reservation_admin_${randomUUID().replaceAll('-', '')}`;
@@ -673,6 +673,7 @@ describe.skipIf(!databaseUrl)('reservation administration with PostgreSQL', () =
       if (!payment) throw new Error('Missing test payment');
       stored = await administration.evidence(folio, payment.id);
       if (!stored) throw new Error('Missing test evidence');
+      expect(stored.key).toMatch(/^payments\/[a-f0-9-]{36}$/);
       const anonymous = await fetch(`${storageEndpoint}/${evidenceBucket}/${stored.key}`);
       expect(anonymous.status).toBe(403);
       const path = `${endpoint}/${folio}/payments/${payment.id}/evidence`;

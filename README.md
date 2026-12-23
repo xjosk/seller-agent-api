@@ -28,7 +28,6 @@ WHATSAPP_GRAPH_API_VERSION=v25.0
 WHATSAPP_RESERVATION_TTL_MINUTES=15
 WHATSAPP_RESERVATION_PAYMENTS_ENABLED=false
 WHATSAPP_RESERVATION_RECEIVING_ACCOUNT_ID=
-WHATSAPP_RESERVATION_EVIDENCE_BUCKET=
 WHATSAPP_RESERVATION_ACTIVE_LIMIT=
 OPENAI_API_KEY=tu-clave-de-openai
 OPENAI_MODEL=el-modelo-de-openai
@@ -43,7 +42,7 @@ MINIO_ROOT_USER=un-usuario-root-seguro
 MINIO_ROOT_PASSWORD=un-password-root-seguro
 S3_ENDPOINT=http://localhost:9000
 S3_REGION=us-east-1
-S3_BUCKET=seller-agent-articles
+S3_BUCKET=seller-agent-bucket
 S3_ACCESS_KEY_ID=credencial-de-aplicacion
 S3_SECRET_ACCESS_KEY=secreto-de-aplicacion
 S3_PUBLIC_BASE_URL=http://localhost:3000/media/files
@@ -222,7 +221,7 @@ Cada creación, actualización o eliminación exitosa registra JSON con `event: 
 
 ### Imágenes de artículos con MinIO
 
-MinIO se ejecuta como servicio S3 local en Docker; no se requiere una cuenta ni credenciales de AWS. `@aws-sdk/client-s3` solo actúa como cliente del protocolo. El volumen `minio_data` conserva los objetos al recrear el contenedor y `minio-init` crea el bucket, habilita exclusivamente descargas anónimas y configura un usuario de aplicación con permisos limitados. Las credenciales root se reservan para esa inicialización y administración.
+MinIO se ejecuta como servicio S3 local en Docker. `minio-init` crea un bucket privado por proyecto (`seller-agent-bucket` por defecto), comprueba la privacidad de todos los buckets de la instancia y concede al usuario de la API acceso a `articles/` y `payments/`. Las imágenes se guardan en `articles/<id>/<uuid>.webp`; los comprobantes, directamente en `payments/<uuid>`. Las credenciales root se reservan para inicialización y administración.
 
 ```bash
 docker compose -f docker-compose.dev.yaml up --build
@@ -300,12 +299,11 @@ El cliente selecciona números del catálogo y revisa los dispositivos exactos. 
 
 Un administrador aprueba desde el panel. La aprobación comprueba el pedido completo, congela el importe en MXN y encola el aviso al chat original en una sola transacción. Si falta un artículo o una vía de aviso, la solicitud sigue pendiente. `WHATSAPP_RESERVATION_TTL_MINUTES` define el plazo para recibir el comprobante (15 minutos por defecto, desde la aprobación). Un reporte a tiempo mantiene el apartado en revisión. Si no llega a tiempo, los artículos vendibles reaparecen al vencer aunque la tarea periódica todavía no haya cerrado el folio.
 
-Para probar una instalación nueva, arranca PostgreSQL y MinIO con `docker-compose.dev.yaml`. El servicio `minio-init` provisiona ambos buckets en la misma instancia y la API aplica las migraciones al arrancar. Si ejecutas la API fuera de Docker, aplica las migraciones con `pnpm migrate` sobre una base vacía y configura `S3_ENDPOINT` para acceder a esa instancia. Arranca con `WHATSAPP_RESERVATION_PAYMENTS_ENABLED=false` y configura:
+Para probar una instalación nueva, arranca PostgreSQL y MinIO con `docker-compose.dev.yaml`. El servicio `minio-init` provisiona el bucket privado del proyecto y la API aplica las migraciones al arrancar. Si ejecutas la API fuera de Docker, aplica las migraciones con `pnpm migrate` sobre una base vacía y configura `S3_ENDPOINT` para acceder a esa instancia. Arranca con `WHATSAPP_RESERVATION_PAYMENTS_ENABLED=false` y configura:
 
 | Variable | Uso |
 |---|---|
 | `WHATSAPP_RESERVATION_RECEIVING_ACCOUNT_ID` | Alias interno estable de la cuenta receptora; no es la CLABE ni una credencial. La API lo registra al confirmar y valida el valor si un cliente antiguo lo envía. |
-| `WHATSAPP_RESERVATION_EVIDENCE_BUCKET` | Bucket privado de S3/MinIO en la misma instancia que el catálogo, separado de `S3_BUCKET`. En Compose, `minio-init` deniega el acceso anónimo y concede lectura, escritura y borrado a las credenciales `S3_*` de la API. |
 | `WHATSAPP_RESERVATION_ACTIVE_LIMIT` | Máximo por remitente al aprobar (1 por defecto), contando apartados vigentes y pagos en revisión. Las solicitudes pendientes no cuentan. |
 | `RESERVATION_REVIEW_SLA_HOURS` | Horas para alertar de una revisión demorada en el panel. Define la meta operativa del negocio al compilarlo con `--dart-define`; el valor por defecto es 24. La alerta no libera el apartado. |
 
@@ -589,7 +587,7 @@ Las pruebas reales del repositorio se habilitan con `TEST_DATABASE_URL`, que deb
 
 Las pruebas de integración de imágenes requieren además un bucket MinIO desechable sin acceso anónimo y un usuario con permisos de lectura, escritura y borrado sobre ese bucket. Se configuran con `TEST_S3_ENDPOINT`, `TEST_S3_BUCKET`, `TEST_S3_ACCESS_KEY_ID`, `TEST_S3_SECRET_ACCESS_KEY`, `TEST_S3_PUBLIC_BASE_URL` y, opcionalmente, `TEST_S3_REGION` (por omisión `us-east-1`). Las pruebas verifican la metadata en PostgreSQL, el contenido físico de los objetos en MinIO, la descarga autenticada por API, el rechazo del acceso anónimo y los reintentos de borrado.
 
-Para probar los comprobantes, configura también `TEST_RESERVATION_EVIDENCE_BUCKET` con un bucket privado desechable, distinto del catálogo y accesible por las mismas credenciales de prueba. La integración simula Meta y comprueba el aviso, el webhook, la deduplicación, el acceso administrativo y la lectura, escritura y eliminación del archivo privado en MinIO.
+La integración de comprobantes usa el mismo `TEST_S3_BUCKET` y las mismas credenciales. Simula Meta y comprueba el aviso, el webhook, la deduplicación, el acceso administrativo y la lectura, escritura y eliminación del archivo privado en MinIO.
 
 La confirmación deduplica la orden por remitente e ID de mensaje. Un webhook repetido conserva el folio y el plazo, y no vuelve a enviar una autorización ya despachada. Los estados `sent`, `delivered`, `read`, etc. se reconocen con HTTP 200 sin ejecutar lógica conversacional.
 

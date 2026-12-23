@@ -600,7 +600,7 @@ describePostgres('PostgresArticleRepository image transactions (requires TEST_DA
   const makeImage = (articleId: string, id = randomUUID()) => ({
     id,
     key: `articles/${articleId}/${id}.webp`,
-    url: `http://localhost:9000/seller-agent-articles/articles/${articleId}/${id}.webp`,
+    url: `http://localhost:3000/media/files/articles/${articleId}/${id}.webp`,
     width: 1600,
     height: 1200,
   });
